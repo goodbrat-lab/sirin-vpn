@@ -42,14 +42,15 @@ if command -v jq &>/dev/null; then
     jq --arg newId "$NEW_SHORT_ID" --arg oldId "$CURRENT_SHORT_ID" '
       .inbounds |= map(
         if .streamSettings.realitySettings? then
-          .streamSettings.realitySettings.shortIds = [$newId, $oldId, ""]
+          .streamSettings.realitySettings.shortIds = [$newId, $oldId]
         else
           .
         end
       )
     ' "$XRAY_CONFIG" > "$TMP_JSON"
     mv "$TMP_JSON" "$XRAY_CONFIG"
-    chmod 644 "$XRAY_CONFIG"
+    chown 0:65532 "$XRAY_CONFIG" 2>/dev/null || true
+    chmod 640 "$XRAY_CONFIG"
   fi
 elif command -v python3 &>/dev/null; then
   python3 -c "
@@ -61,10 +62,12 @@ for ib in cfg.get('inbounds', []):
     if 'shortIds' in rs:
         old_ids = [x for x in rs['shortIds'] if x]
         old_primary = old_ids[0] if old_ids else ''
-        rs['shortIds'] = ['$NEW_SHORT_ID'] + ([old_primary] if old_primary else []) + ['']
+        rs['shortIds'] = ['$NEW_SHORT_ID'] + ([old_primary] if old_primary else [])
 with open('$XRAY_CONFIG', 'w') as f:
     json.dump(cfg, f, indent=2)
 "
+  chown 0:65532 "$XRAY_CONFIG" 2>/dev/null || true
+  chmod 640 "$XRAY_CONFIG"
 fi
 
 # 3. Update sirinapi.toml with the new short ID

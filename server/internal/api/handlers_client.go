@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"time"
 
@@ -218,13 +217,8 @@ func (s *Server) HandleParams(w http.ResponseWriter, r *http.Request) {
 				log.Printf("[WARN] /v1/params: client %s has unknown or disabled relay_id=%d, fallback to direct NL", c.UUID, effectiveRelayID)
 				isRelayClient = false
 			}
-		} else if effectiveRelayID == 1 {
-			// Fallback если relays storage не инициализирован
-			if s.cfg.Relay1Host != "" {
-				vlessHost = s.cfg.Relay1Host
-			} else {
-				vlessHost = net.IPv4(185, 182, 65, 219).String()
-			}
+		} else if effectiveRelayID == 1 && s.cfg.Relay1Host != "" {
+			vlessHost = s.cfg.Relay1Host
 			isRelayClient = true
 		}
 	}

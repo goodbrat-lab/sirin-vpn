@@ -63,7 +63,11 @@ func (t *tunDevice) ReadBatch() []byte {
 	default:
 	}
 
-	buf := make([]byte, 2+t.mtuVal)
+	readCap := t.mtuVal
+	if readCap < 2048 {
+		readCap = 2048
+	}
+	buf := make([]byte, 2+readCap)
 	n, err := t.file.Read(buf[2:])
 	if err != nil || n <= 0 {
 		return nil

@@ -15,7 +15,7 @@ import (
 	"sirin/engine/desktop"
 )
 
-var Version = "2.2.1"
+var Version = "2.3.0"
 
 func main() {
 	configPath := flag.String("config", "/etc/sirin/client.toml", "путь к конфигурационному файлу TOML")
@@ -179,18 +179,32 @@ func main() {
 	}()
 
 	doneCh := make(chan struct{})
+	var extMu sync.Mutex
 	var antiDPIServer *AntiDPIServer
+	var antiDPIDNS *AntiDPIDNSServer
 	var psnProxyServer *PSNProxyServer
 	var directWANDNS *DirectWANDNSServer
 	var splitDomainDNS *SplitDomainDNSServer
 	var forceVPNActive bool
+	var directWANActive bool
 	var dohCanaryActive bool
 
 	stopDnsExtensions := func() {
+		extMu.Lock()
+		defer extMu.Unlock()
 		changed := false
+		if antiDPIDNS != nil {
+			antiDPIDNS.Stop()
+			antiDPIDNS = nil
+		}
 		if directWANDNS != nil {
 			directWANDNS.Stop()
 			directWANDNS = nil
+		}
+		if directWANActive {
+			removeDnsmasqDropIn(directWANDnsmasqFilename)
+			directWANActive = false
+			changed = true
 		}
 		if splitDomainDNS != nil {
 			removeDnsmasqDropIn(splitDomainDnsmasqFile)
@@ -242,12 +256,19 @@ func main() {
 				}
 				tunnelReady.Store(true)
 				routeMu.Unlock()
+
+				extMu.Lock()
 				needDnsmasqRestart := false
 				var warmDomains []string
+				var warmADDomains []string
 				// Повторный "ready" (переподключение туннеля): останавливаем прежние серверы
 				if psnProxyServer != nil {
 					psnProxyServer.Stop()
 					psnProxyServer = nil
+				}
+				if antiDPIDNS != nil {
+					antiDPIDNS.Stop()
+					antiDPIDNS = nil
 				}
 				if directWANDNS != nil {
 					directWANDNS.Stop()
@@ -258,28 +279,44 @@ func main() {
 					splitDomainDNS = nil
 				}
 				var psnCfg *PSNProxyConfig
-				if sp := cfg.GetServiceProxyConfig(); sp != nil && sp.Enabled != nil && *sp.Enabled {
-					psnCfg = sp.ToPSNProxyConfig()
+				if cfg.IsServiceProxyEnabled() {
+					psnCfg = cfg.GetServiceProxyConfig().ToPSNProxyConfig()
+				}
+				hasPlayStationInFV := false
+				var fvDomains []string
+				if cfg.IsForceVPNEnabled() {
+					fvDomains = cfg.ForceVPN.ResolveTargetDomains()
+					for _, svc := range cfg.ForceVPN.Services {
+						if svc == "playstation" || svc == "all" {
+							hasPlayStationInFV = true
+							break
+						}
+					}
 				}
 				// Запускаем DNS-форвардер для прямых загрузок игр PS5 (dl.playstation.net -> WAN 0x2),
-				// если не выбран режим проксирования загрузок и не отключён RuDirect («Максимальная приватность»).
-				wantDirectDL := cfg.SplitTunnel != nil && cfg.SplitTunnel.UseRuDirect != nil && *cfg.SplitTunnel.UseRuDirect
-				if psnCfg != nil && psnCfg.IncludeDownloads {
-					wantDirectDL = false
-				}
+				// если он действительно нужен (активен PSN/ServiceProxy без include_downloads или playstation в ForceVPN).
+				wantDirectDL := cfg.SplitTunnel != nil && cfg.SplitTunnel.UseRuDirect != nil && *cfg.SplitTunnel.UseRuDirect &&
+					((psnCfg != nil && !psnCfg.IncludeDownloads && len(psnCfg.Excludes()) > 0) || hasPlayStationInFV)
+				// Убираем «осиротевший» drop-in от прошлого запуска (если процесс был убит)
+				removeDnsmasqDropIn(psnProxyDnsmasqFilename)
+				removeDnsmasqDropIn(directWANDnsmasqFilename)
+				removeDnsmasqDropIn(dnsFilterDnsmasqFilename)
+				removeDnsmasqDropIn(splitDomainDnsmasqFile)
+				removeDnsmasqDropIn(dohCanaryDnsmasqFilename)
+				removeDnsmasqDropIn(antiDPIDnsmasqFilename)
+				removeDnsmasqDropIn(forceVPNDnsmasqFilename)
+				needDnsmasqRestart = true
+
 				if wantDirectDL {
 					directWANDNS = NewDirectWANDNSServer(DefaultDirectWANDNSPort)
 					if err := directWANDNS.Start(ctx); err != nil {
 						log.Printf("[directwan] Внимание: не удалось запустить DNS-форвардер загрузок: %v", err)
 						directWANDNS = nil
+					} else if hasPlayStationInFV && psnCfg == nil {
+						_ = WriteDnsmasqDirectWANDL()
+						directWANActive = true
 					}
 				}
-				// Убираем «осиротевший» drop-in от прошлого запуска (если процесс был убит)
-				removeDnsmasqDropIn(psnProxyDnsmasqFilename)
-				removeDnsmasqDropIn(dnsFilterDnsmasqFilename)
-				removeDnsmasqDropIn(splitDomainDnsmasqFile)
-				removeDnsmasqDropIn(dohCanaryDnsmasqFilename)
-				needDnsmasqRestart = true
 				if cfg.GetOpSecOptions().BlockDoH {
 					_ = writeDnsmasqDropIn(dohCanaryDnsmasqFilename, BuildDnsmasqDoHCanaryContent())
 					dohCanaryActive = true
@@ -314,21 +351,40 @@ func main() {
 						go psnProxyServer.SelfCheck(ctx)
 					}
 				}
+				fvSet := make(map[string]bool, len(fvDomains))
+				for _, d := range fvDomains {
+					fvSet[d] = true
+				}
 				if cfg.IsAntiDPIEnabled() {
 					adCfg := cfg.GetAntiDPIConfig()
 					antiDPIServer = NewAntiDPIServer(adCfg)
 					if err := antiDPIServer.Start(ctx); err != nil {
 						log.Printf("[antidpi] Внимание: не удалось запустить Anti-DPI сервер: %v", err)
+						antiDPIServer = nil
 					} else {
-						adDomains := adCfg.GetTargetDomains()
-						_ = WriteDnsmasqAntiDPI(adDomains)
-						warmDomains = append(warmDomains, adDomains...)
-						needDnsmasqRestart = true
+						rawAD := adCfg.GetTargetDomains()
+						var adDomains []string
+						for _, d := range rawAD {
+							if fvSet[d] || (psnCfg != nil && psnCfg.IsPSNHost(d)) {
+								continue
+							}
+							adDomains = append(adDomains, d)
+						}
+						if len(adDomains) > 0 {
+							antiDPIDNS = NewAntiDPIDNSServer(DefaultAntiDPIDNSPort)
+							if err := antiDPIDNS.Start(ctx); err != nil {
+								log.Printf("[antidpi] Внимание: не удалось запустить DNS-форвардер Anti-DPI: %v", err)
+								antiDPIDNS = nil
+							} else {
+								_ = WriteDnsmasqAntiDPI(adDomains)
+								warmADDomains = append(warmADDomains, adDomains...)
+								needDnsmasqRestart = true
+							}
+						}
 					}
 				}
 				if cfg.IsForceVPNEnabled() {
 					fvOpts := cfg.GetForceVPNOptions()
-					fvDomains := cfg.ForceVPN.ResolveTargetDomains()
 					if psnProxyServer != nil && psnCfg != nil {
 						// Домены PSN обслуживает PSN-прокси — убираем их из ForceVPN
 						fvDomains = psnCfg.FilterOutPSNDomains(fvDomains)
@@ -345,17 +401,26 @@ func main() {
 				if needDnsmasqRestart {
 					restartDnsmasq()
 				}
+				curDirectWANDNS := directWANDNS
+				curSplitDomainDNS := splitDomainDNS
+				curPSNProxy := psnProxyServer
+				curAntiDPIDNS := antiDPIDNS
+				extMu.Unlock()
+
 				if len(warmDomains) > 0 {
 					go warmForceVPNDomains(ctx, warmDomains)
 				}
-				if psnProxyServer != nil {
-					go psnProxyServer.Warm(ctx)
+				if curAntiDPIDNS != nil && len(warmADDomains) > 0 {
+					go curAntiDPIDNS.Warm(ctx, warmADDomains)
 				}
-				if directWANDNS != nil {
-					go directWANDNS.Warm(ctx)
+				if curPSNProxy != nil {
+					go curPSNProxy.Warm(ctx)
 				}
-				if splitDomainDNS != nil {
-					go splitDomainDNS.Warm(ctx)
+				if curDirectWANDNS != nil {
+					go curDirectWANDNS.Warm(ctx)
+				}
+				if curSplitDomainDNS != nil {
+					go curSplitDomainDNS.Warm(ctx)
 				}
 			case "log":
 				// Логи выводятся в реальном времени через desktopCfg.LogFunc
@@ -381,6 +446,7 @@ func main() {
 		stopDnsExtensions()
 		routeMu.Lock()
 		cleanupRouting(cfg, tun, serverHosts, curWan)
+		cleanupKillSwitch()
 		routeMu.Unlock()
 		handle.Stop()
 		cancel()

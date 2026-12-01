@@ -36,12 +36,20 @@ func (l *ipRateLimiter) allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// Периодическая очистка устаревших записей (раз в 5 минут)
-	if now.Sub(l.lastGC) > 5*time.Minute {
+	// Периодическая очистка устаревших записей и защита от OOM
+	const maxBuckets = 50000
+	if now.Sub(l.lastGC) > time.Minute || len(l.buckets) >= maxBuckets {
 		for k, b := range l.buckets {
-			if now.Sub(b.lastSeen) > 10*time.Minute {
+			if now.Sub(b.lastSeen) > 5*time.Minute {
 				delete(l.buckets, k)
 			}
+		}
+		// Если после очистки по TTL всё ещё переполнено — вытесняем лишние записи
+		for k := range l.buckets {
+			if len(l.buckets) < maxBuckets*4/5 {
+				break
+			}
+			delete(l.buckets, k)
 		}
 		l.lastGC = now
 	}
@@ -77,12 +85,18 @@ func clientIP(r *http.Request) string {
 	}
 	if host == "127.0.0.1" || host == "::1" {
 		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			return xri
+			if parsed := net.ParseIP(xri); parsed != nil {
+				return parsed.String()
+			}
 		}
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			// Берём самый правый валидный IP (добавленный доверенным прокси, а не подделанный клиентом)
 			parts := strings.Split(xff, ",")
-			if first := strings.TrimSpace(parts[0]); first != "" {
-				return first
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if parsed := net.ParseIP(cand); parsed != nil && !parsed.IsLoopback() {
+					return parsed.String()
+				}
 			}
 		}
 	}

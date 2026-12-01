@@ -2,6 +2,7 @@
 # run_all_scenarios.sh — запускает все 4 сценария + baseline
 set -euo pipefail
 
+GATEWAY_IP="${GATEWAY_IP:-198.51.100.1}"
 cd /opt/testbench
 mkdir -p /opt/testbench/logs
 
@@ -19,7 +20,7 @@ echo "========================================="
 ./scenario_1_block_udp.sh
 ./test_vless_direct.sh  # должен работать (fallback)
 echo "UDP check:"
-sudo ip netns exec testbench timeout 3 nc -zu 94.183.159.114 56005 2>&1 | head -2 || true
+sudo ip netns exec testbench timeout 3 nc -zu "$GATEWAY_IP" 56005 2>&1 | head -2 || true
 
 echo ""
 echo "========================================="
@@ -28,7 +29,7 @@ echo "========================================="
 ./scenario_reset.sh
 ./scenario_2_block_sni.sh
 echo "TCP 443 check (must fail):"
-sudo ip netns exec testbench curl -k --max-time 3 https://94.183.159.114/ 2>&1 | head -3 || true
+sudo ip netns exec testbench curl -k --max-time 3 "https://${GATEWAY_IP}/" 2>&1 | head -3 || true
 
 echo ""
 echo "========================================="

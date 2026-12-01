@@ -110,3 +110,10 @@ func (l *rawLink) InjectJunk(payloadLen int) error {
 	}
 	return l.pc.InjectJunk(l.raddr, payloadLen)
 }
+
+func (l *rawLink) Rekey(txKey, rxKey []byte) error {
+	if l.pc == nil {
+		return nil
+	}
+	return l.pc.Rekey(txKey, rxKey)
+}

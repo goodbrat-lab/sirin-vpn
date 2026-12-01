@@ -258,14 +258,19 @@ func (m *Manager) handleCallback(c tele.Context) error {
 		return nil
 	}
 
-	RespondSafe(c)
+	// Внимание: RespondSafe вызывается в конце или в конкретных ветках,
+	// чтобы не погасить popup-алерты RespondAlert в обработчиках.
 
 	switch category {
+	case "stars_buy", "my_stars":
+		return m.bot.HandleCallback(c)
 	case "noop":
 		if action == "first" {
 			RespondAlert(c, "Уже первая страница")
 		} else if action == "last" {
 			RespondAlert(c, "Уже последняя страница")
+		} else {
+			RespondSafe(c)
 		}
 		return nil
 
@@ -647,6 +652,14 @@ func (m *Manager) handleCallback(c tele.Context) error {
 		}
 
 	default:
+		if c.Callback() != nil {
+			d := c.Callback().Data
+			if strings.HasPrefix(d, "my_unbind:") || strings.HasPrefix(d, "my_dev:") ||
+				strings.HasPrefix(d, "my_qr:") || strings.HasPrefix(d, "my_stars:") ||
+				strings.HasPrefix(d, "stars_buy:") {
+				return m.bot.HandleCallback(c)
+			}
+		}
 		log.Printf("[CALLBACK UNHANDLED] category=%q action=%q args=%v raw=%q unique=%q",
 			category, action, args, c.Callback().Data, c.Callback().Unique)
 		RespondAlert(c, "Неизвестная команда")
@@ -680,12 +693,22 @@ func (m *Manager) handleText(c tele.Context) error {
 		case "ticket_diag_create":
 			return m.HandleCreateTicketFromDiag(c, text)
 		case "ticket_user_reply":
+			ts := m.bot.TicketsStorage()
+			if ts == nil {
+				return c.Send("❌ Хранилище тикетов недоступно.")
+			}
 			ticketID, _ := strconv.Atoi(state.ClientID)
-			_, err := m.bot.TicketsStorage().AddMessage(ticketID, tickets.SenderUser, text)
+			existing, ok := ts.GetByID(ticketID)
+			if !ok || (existing.TelegramID != c.Sender().ID && !m.bot.IsAdmin(c.Sender().ID)) {
+				m.fsm.Clear(c.Sender().ID)
+				return c.Send("⛔ Тикет не найден или доступ запрещён.")
+			}
+			t, err := ts.AddMessage(ticketID, tickets.SenderUser, text)
 			if err != nil {
 				return c.Send("❌ " + err.Error())
 			}
 			m.fsm.Clear(c.Sender().ID)
+			m.notifyAdminsTicketReply(t, text)
 			_ = c.Send("✅ Ваше сообщение отправлено в поддержку!")
 			return m.ShowUserTicketCard(c, ticketID, false)
 		case "ticket_admin_reply":

@@ -15,8 +15,15 @@ type Node struct {
 	Host      string
 	Port      int
 	DTLS      bool
-	Transport string // "udp" (умолчание), "tcp" или "tls"
-	SNI       string // для tls-ступени
+	Transport string   // "udp" (умолчание), "tcp", "tls", "vless" или "xhttp"
+	SNI       string   // для tls/vless/xhttp-ступени
+	SNIs      []string // список запасных SNI для Reality
+	PBK       string   // Reality public key (base64url)
+	SID       string   // Reality short ID (hex)
+	Path      string   // путь для xhttp
+	Mode      string   // режим xhttp ("stream-one", "auto" и т.д.)
+	CDNHost   string   // хост за CDN (:authority / Host при фронтинге)
+	UUID      string   // явный VLESS UUID узла (опционально)
 }
 
 // Relay — объект relay ответа. Target — только IPv4-литерал без порта
@@ -63,12 +70,19 @@ const (
 func ParseAnswer(raw []byte) (*Answer, error) {
 	var m struct {
 		Entries []struct {
-			ID        string `json:"id"`
-			Host      string `json:"host"`
-			Port      int    `json:"port"`
-			DTLS      bool   `json:"dtls"`
-			Transport string `json:"transport"`
-			SNI       string `json:"sni"`
+			ID        string   `json:"id"`
+			Host      string   `json:"host"`
+			Port      int      `json:"port"`
+			DTLS      bool     `json:"dtls"`
+			Transport string   `json:"transport"`
+			SNI       string   `json:"sni"`
+			SNIs      []string `json:"snis"`
+			PBK       string   `json:"pbk"`
+			SID       string   `json:"sid"`
+			Path      string   `json:"path"`
+			Mode      string   `json:"mode"`
+			CDNHost   string   `json:"cdn_host"`
+			UUID      string   `json:"uuid"`
 		} `json:"entries"`
 		Relay      map[string]interface{} `json:"relay"`
 		Ladder     map[string]interface{} `json:"ladder"`
@@ -94,7 +108,21 @@ func ParseAnswer(raw []byte) (*Answer, error) {
 		if e.Host == "" || e.Port <= 0 {
 			continue
 		}
-		n := Node{ID: e.ID, Host: e.Host, Port: e.Port, DTLS: e.DTLS, Transport: e.Transport, SNI: e.SNI}
+		n := Node{
+			ID:        e.ID,
+			Host:      e.Host,
+			Port:      e.Port,
+			DTLS:      e.DTLS,
+			Transport: e.Transport,
+			SNI:       e.SNI,
+			SNIs:      e.SNIs,
+			PBK:       e.PBK,
+			SID:       e.SID,
+			Path:      e.Path,
+			Mode:      e.Mode,
+			CDNHost:   e.CDNHost,
+			UUID:      e.UUID,
+		}
 		if n.ID == "" {
 			n.ID = fmt.Sprintf("%s:%d", e.Host, e.Port)
 		}
@@ -141,7 +169,7 @@ func ladderInt(l map[string]interface{}, name string, def, min, max int) int {
 // Ошибки: Refused/Incompatible/Unavailable приходят как *Error, пустой
 // ответ — ErrNoNodes.
 func (c *Client) Fetch(ctx context.Context, key string) (*Answer, error) {
-	q := map[string]string{"transports": "udp,tcp,tls"}
+	q := map[string]string{"transports": "udp,tcp,tls,vless,xhttp"}
 	if key != "" {
 		q["key"] = key
 	}

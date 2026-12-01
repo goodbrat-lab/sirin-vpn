@@ -2,19 +2,59 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
 	"sirin/engine"
 )
 
-const defaultVlessUUID = "5f26ebc3-6eb0-45fb-a490-c8c92b86b644"
+func resolveVLESSUUID(entryUUID string) string {
+	if u := strings.TrimSpace(entryUUID); u != "" {
+		return u
+	}
+	if u := strings.TrimSpace(os.Getenv("SIRIN_VLESS_UUID")); u != "" {
+		return u
+	}
+	return "00000000-0000-0000-0000-000000000000"
+}
+
+func parseDeadDropPublicKey(raw string) ed25519.PublicKey {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if b, err := hex.DecodeString(raw); err == nil && len(b) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(b)
+	}
+	if b, err := base64.StdEncoding.DecodeString(raw); err == nil && len(b) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(b)
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(raw); err == nil && len(b) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(b)
+	}
+	return nil
+}
+
+func redactURLQuery(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	if u.RawQuery != "" {
+		u.RawQuery = "redacted"
+	}
+	return u.String()
+}
 
 type ParamsResponse struct {
 	Version int `json:"version"`
@@ -42,6 +82,7 @@ type ParamsEntry struct {
 	Host       string   `json:"host"`
 	Port       int      `json:"port"`
 	DTLS       bool     `json:"dtls"`
+	UUID       string   `json:"uuid,omitempty"`
 	SNI        string   `json:"sni"`
 	SNIs       []string `json:"snis"`
 	PBK        string   `json:"pbk"`
@@ -105,6 +146,11 @@ func buildLadder(cfg *Config) (*engine.Ladder, string, []string, error) {
 
 	cachePath := cfg.GetParamsCachePath()
 	fetcher := NewDeadDropFetcher(cachePath)
+	if pub := parseDeadDropPublicKey(cfg.DeadDropPublicKey); pub != nil {
+		fetcher.PublicKey = pub
+	} else if pub := parseDeadDropPublicKey(os.Getenv("SIRIN_DEAD_DROP_PUBKEY")); pub != nil {
+		fetcher.PublicKey = pub
+	}
 
 	var resp *ParamsResponse
 	var err error
@@ -192,7 +238,7 @@ func fetchOneParamsURL(client *http.Client, u string) (*ParamsResponse, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("status %d from %s", resp.StatusCode, u)
+		return nil, fmt.Errorf("status %d from %s", resp.StatusCode, redactURLQuery(u))
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -249,7 +295,7 @@ func buildFromParams(resp *ParamsResponse, fallbackGw string, wlCfg WhitelistFal
 				entry.ID,
 				entry.Host,
 				int32(entry.Port),
-				defaultVlessUUID,
+				resolveVLESSUUID(entry.UUID),
 				entry.PBK,
 				entry.SID,
 				entry.SNI,
@@ -268,13 +314,13 @@ func buildFromParams(resp *ParamsResponse, fallbackGw string, wlCfg WhitelistFal
 			target := "127.0.0.1:56006"
 			path := entry.Path
 			if path == "" {
-				path = "/s1r1nxhttp2026k"
+				path = "/api/v2/stream"
 			}
 			err := ladder.AddXHTTP(
 				entry.ID,
 				entry.Host,
 				int32(entry.Port),
-				defaultVlessUUID,
+				resolveVLESSUUID(entry.UUID),
 				entry.PBK,
 				entry.SID,
 				entry.SNI,
@@ -411,7 +457,7 @@ func buildFromStatic(entries []LadderEntry, fallbackGw string, wlCfg WhitelistFa
 				entry.Name,
 				entry.Host,
 				int32(entry.Port),
-				defaultVlessUUID,
+				resolveVLESSUUID(""),
 				entry.PBK,
 				entry.SID,
 				entry.SNI,
@@ -430,13 +476,13 @@ func buildFromStatic(entries []LadderEntry, fallbackGw string, wlCfg WhitelistFa
 			target := "127.0.0.1:56006"
 			path := entry.Path
 			if path == "" {
-				path = "/s1r1nxhttp2026k"
+				path = "/api/v2/stream"
 			}
 			err := ladder.AddXHTTP(
 				entry.Name,
 				entry.Host,
 				int32(entry.Port),
-				defaultVlessUUID,
+				resolveVLESSUUID(""),
 				entry.PBK,
 				entry.SID,
 				entry.SNI,

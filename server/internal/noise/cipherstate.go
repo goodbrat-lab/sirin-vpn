@@ -66,6 +66,10 @@ func (cs *CipherState) Decrypt(ad, ciphertext []byte) ([]byte, error) {
 		return nil, err
 	}
 	nonce := cs.NonceBytes()
+	pt, err := aead.Open(nil, nonce[:], ciphertext, ad)
+	if err != nil {
+		return nil, err
+	}
 	cs.n++
-	return aead.Open(nil, nonce[:], ciphertext, ad)
+	return pt, nil
 }

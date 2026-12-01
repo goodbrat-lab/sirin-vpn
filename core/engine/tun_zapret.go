@@ -518,6 +518,7 @@ type tunZapret struct {
 	udpMu    sync.Mutex
 	udpFlows map[udpFlowKey]*tunUDPFlow
 
+	dohMu      sync.Mutex
 	dohOnce    sync.Once
 	dohClients []*tunDoHClient
 }
@@ -873,6 +874,7 @@ func (tz *tunZapret) initDoHClients() {
 		if logf == nil {
 			logf = func(string, ...interface{}) {}
 		}
+		var clients []*tunDoHClient
 		for _, p := range providers {
 			tr := &http.Transport{
 				DialContext: (&net.Dialer{
@@ -886,11 +888,14 @@ func (tz *tunZapret) initDoHClients() {
 				IdleConnTimeout:     60 * time.Second,
 				TLSHandshakeTimeout: 2 * time.Second,
 			}
-			tz.dohClients = append(tz.dohClients, &tunDoHClient{
+			clients = append(clients, &tunDoHClient{
 				url:    "https://" + p.ip + "/dns-query",
 				client: &http.Client{Timeout: 3 * time.Second, Transport: tr},
 			})
 		}
+		tz.dohMu.Lock()
+		tz.dohClients = clients
+		tz.dohMu.Unlock()
 	})
 }
 
@@ -1077,7 +1082,7 @@ func (tz *tunZapret) serveInterceptedTCP(clientConn *tunTCPConn) {
 				tz.s.logf("[stream] прямая скорость WAN для %q (%s) упала или поток заморожен ТСПУ — эскалация на VPN",
 					sni, targetAddr)
 				zapret.GlobalEngine.MarkIPFallback(targetIPStr, sni)
-				maybeEscalate(tz.s.escalateVPN)
+				go func() { _ = tz.s.ensureUpstream() }()
 				_ = remoteConn.Close()
 				clientConn.sendRST()
 			})
@@ -1339,7 +1344,10 @@ func (tz *tunZapret) closeAll() {
 		_ = f.pc.Close()
 	}
 
-	for _, dc := range tz.dohClients {
+	tz.dohMu.Lock()
+	dohCopy := append([]*tunDoHClient(nil), tz.dohClients...)
+	tz.dohMu.Unlock()
+	for _, dc := range dohCopy {
 		if dc != nil && dc.client != nil {
 			dc.client.CloseIdleConnections()
 		}

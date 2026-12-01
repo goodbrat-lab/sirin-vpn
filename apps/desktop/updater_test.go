@@ -28,3 +28,21 @@ func TestIsNewerVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestIsAllowedUpdateURL(t *testing.T) {
+	tests := []struct {
+		url  string
+		want bool
+	}{
+		{"https://github.com/goodbrat-lab/sirin-vpn/releases/download/v2.3.0/sirin-setup.exe", true},
+		{"http://github.com/goodbrat-lab/sirin-vpn/releases/download/v2.3.0/sirin-setup.exe", false},
+		{"https://github.com/goodbrat-lab/sirin-vpn/releases/download/v2.3.0/../evil.exe", false},
+		{"https://evil.example.com/goodbrat-lab/sirin-vpn/releases/download/v2.3.0/sirin-setup.exe", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := isAllowedUpdateURL(tt.url); got != tt.want {
+			t.Errorf("isAllowedUpdateURL(%q) = %v; want %v", tt.url, got, tt.want)
+		}
+	}
+}

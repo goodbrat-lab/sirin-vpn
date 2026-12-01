@@ -34,7 +34,6 @@
         случилось.
     -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!--
         Раздел queries: без него с Android 11 приложение видит только

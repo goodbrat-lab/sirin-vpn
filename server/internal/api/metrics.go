@@ -69,7 +69,7 @@ func (s *Server) HandleMetrics(w http.ResponseWriter, r *http.Request) {
 	sb.WriteString("# TYPE sirin_node_rtt_seconds gauge\n")
 	for node, rep := range reports {
 		rttSec := rep.RTTMs / 1000.0
-		sb.WriteString(fmt.Sprintf("sirin_node_rtt_seconds{node=\"%s\"} %.4f\n", node, rttSec))
+		sb.WriteString(fmt.Sprintf("sirin_node_rtt_seconds{node=\"%s\"} %.4f\n", escapeMetricLabel(node), rttSec))
 	}
 	sb.WriteString("\n")
 
@@ -77,7 +77,7 @@ func (s *Server) HandleMetrics(w http.ResponseWriter, r *http.Request) {
 	sb.WriteString("# TYPE sirin_node_loss_ratio gauge\n")
 	for node, rep := range reports {
 		lossRatio := rep.LossPct / 100.0
-		sb.WriteString(fmt.Sprintf("sirin_node_loss_ratio{node=\"%s\"} %.4f\n", node, lossRatio))
+		sb.WriteString(fmt.Sprintf("sirin_node_loss_ratio{node=\"%s\"} %.4f\n", escapeMetricLabel(node), lossRatio))
 	}
 	sb.WriteString("\n")
 
@@ -88,7 +88,7 @@ func (s *Server) HandleMetrics(w http.ResponseWriter, r *http.Request) {
 		if rep.Status == "degraded" {
 			st = 0
 		}
-		sb.WriteString(fmt.Sprintf("sirin_node_status{node=\"%s\"} %d\n", node, st))
+		sb.WriteString(fmt.Sprintf("sirin_node_status{node=\"%s\"} %d\n", escapeMetricLabel(node), st))
 	}
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")

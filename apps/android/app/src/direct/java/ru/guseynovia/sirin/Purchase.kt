@@ -114,3 +114,5 @@ const val RECOVER_EMPTY = ""
  * ВАРИАНТ ПРЯМОЙ РАЗДАЧИ: тот же бот, что и выдал ключ.
  */
 fun supportHint(): String = "Напишите боту в Telegram."
+
+fun keyPromptHint(): String = "Введите новый UUID (получить можно в @sirin_crp_bot) или отсканируйте QR-код:"

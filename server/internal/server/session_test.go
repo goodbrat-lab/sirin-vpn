@@ -389,5 +389,128 @@ func TestTunDisabledFallback(t *testing.T) {
 
 	// Даём серверу обработать пакет и залогировать
 	time.Sleep(50 * time.Millisecond)
+
+	// Проверка отклонения пакета с подменённым Source IP (не вызывает панику и не проходит)
+	spoofed := make([]byte, 20)
+	spoofed[0] = 0x45
+	copy(spoofed[12:16], net.ParseIP("10.77.77.99").To4())
+	copy(spoofed[16:20], net.ParseIP("1.1.1.1").To4())
+	spoofWire, err := client.obfsTx.Wrap(spoofed)
+	if err != nil {
+		t.Fatalf("Wrap spoofed IPv4: %v", err)
+	}
+	if _, err := clientConn.Write(spoofWire); err != nil {
+		t.Fatalf("Write spoofed IPv4: %v", err)
+	}
+	// Повторная отправка того же зашифрованного пакета (anti-replay) тоже должна безопасно игнорироваться
+	if _, err := clientConn.Write(spoofWire); err != nil {
+		t.Fatalf("Replay spoofed IPv4: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+}
+
+func TestForwardSecrecyRekeyAndKeepalive(t *testing.T) {
+	staticPriv, staticPub, err := noise.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+
+	testUUID := "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+	cfg := &config.Config{
+		ListenAddr:   "127.0.0.1:0",
+		TunIP:        "10.77.77.1",
+		ClientSubnet: "10.77.77.0/24",
+		AllowedUUIDs: []string{testUUID},
+		SessionTTL:   60,
+	}
+
+	srv, err := New(cfg, staticPriv)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop()
+
+	serverUDPAddr := srv.conn.LocalAddr().(*net.UDPAddr)
+	clientConn, err := net.DialUDP("udp", nil, serverUDPAddr)
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer clientConn.Close()
+
+	client, err := newClientSimulator(testUUID, staticPub)
+	if err != nil {
+		t.Fatalf("newClientSimulator: %v", err)
+	}
+
+	msg1, _ := client.makeMsg1()
+	_, _ = clientConn.Write(msg1)
+
+	buf := make([]byte, 2048)
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := clientConn.Read(buf)
+	if err != nil {
+		t.Fatalf("read msg2: %v", err)
+	}
+	if err := client.handleMsg2(buf[:n]); err != nil {
+		t.Fatalf("handleMsg2: %v", err)
+	}
+
+	// Запрашиваем fs capability
+	authPlain := []byte("AUTH|" + client.uuid + "|fs-device|echo,fs")
+	encAuth, _ := client.send.Encrypt(nil, authPlain)
+	authWire, _ := client.obfsTx.Wrap(encAuth)
+	_, _ = clientConn.Write(authWire)
+
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err = clientConn.Read(buf)
+	if err != nil {
+		t.Fatalf("read OK: %v", err)
+	}
+	okStr, err := client.handleOK(buf[:n])
+	if err != nil {
+		t.Fatalf("handleOK: %v", err)
+	}
+	if !bytes.Contains([]byte(okStr), []byte("echo,fs")) {
+		t.Fatalf("expected echo,fs in OK, got %q", okStr)
+	}
+
+	// Переключаем ключи обфускации на FS (симметрично серверу: сервер rxKey=c2s->fs, txKey=s2c->fs)
+	c2s := make([]byte, 32)
+	s2c := make([]byte, 32)
+	k1, k2 := noise.HKDF2(client.ck[:], nil)
+	copy(c2s, k1[:])
+	copy(s2c, k2[:])
+	txKey, rxKey := obfs.DeriveFSKeys(c2s, s2c)
+	fsTx, _ := obfs.NewState(txKey)
+	fsRx, _ := obfs.NewState(rxKey)
+
+	// Отправляем keepalive (<20 байт), зашифрованный FS-ключом, и ждём echo
+	kaWire, err := fsTx.Wrap([]byte("PING"))
+	if err != nil {
+		t.Fatalf("fsTx.Wrap: %v", err)
+	}
+	if _, err := clientConn.Write(kaWire); err != nil {
+		t.Fatalf("Write keepalive: %v", err)
+	}
+
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err = clientConn.Read(buf)
+	if err != nil {
+		t.Fatalf("read FS keepalive echo: %v", err)
+	}
+	echoPlain, err := fsRx.Unwrap(buf[:n])
+	if err != nil {
+		t.Fatalf("fsRx.Unwrap echo: %v", err)
+	}
+	if string(echoPlain) != "PING" {
+		t.Fatalf("expected PING echo, got %q", string(echoPlain))
+	}
+	// Повтор того же кадра должен быть отклонён anti-replay окном
+	if _, err := fsRx.Unwrap(buf[:n]); err == nil {
+		t.Fatal("expected replay detection on duplicate obfs packet")
+	}
 }
 

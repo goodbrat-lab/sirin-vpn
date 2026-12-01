@@ -188,3 +188,8 @@ func (b *Bot) registerHandlers() {
 	// Обработка inline-кнопок
 	b.bot.Handle(tele.OnCallback, b.handleCallback)
 }
+
+// HandleCallback экспортирует базовый обработчик callback-запросов для маршрутизации из menu.
+func (b *Bot) HandleCallback(c tele.Context) error {
+	return b.handleCallback(c)
+}

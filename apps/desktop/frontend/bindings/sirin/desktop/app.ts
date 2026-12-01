@@ -22,6 +22,13 @@ export function CheckForUpdate(): $CancellablePromise<$models.UpdateInfo | null>
 }
 
 /**
+ * ClearKey удаляет сохранённый ключ доступа из конфигурации.
+ */
+export function ClearKey(): $CancellablePromise<void> {
+    return $Call.ByID(41602881);
+}
+
+/**
  * Connect инициирует подключение
  */
 export function Connect(key: string): $CancellablePromise<void> {
@@ -57,7 +64,7 @@ export function GetLogs(): $CancellablePromise<string[] | null> {
 }
 
 /**
- * GetRoutingConfig возвращает настройки раздельного туннелирования
+ * GetRoutingConfig возвращает настройки раздельного туннелирования и поведения
  */
 export function GetRoutingConfig(): $CancellablePromise<{ [_ in string]?: any } | null> {
     return $Call.ByID(1598044837);
@@ -82,6 +89,13 @@ export function InstallUpdate(downloadURL: string): $CancellablePromise<void> {
  */
 export function SaveAdvancedConfig(deadDropURLs: string[] | null, wlEnabled: boolean, wlMode: string, vkHashes: string[] | null, dionSlugs: string[] | null): $CancellablePromise<void> {
     return $Call.ByID(1703691324, deadDropURLs, wlEnabled, wlMode, vkHashes, dionSlugs);
+}
+
+/**
+ * SaveBehaviorConfig сохраняет флаги автоподключения и Kill Switch
+ */
+export function SaveBehaviorConfig(autoConnect: boolean, killSwitch: boolean): $CancellablePromise<void> {
+    return $Call.ByID(4119056372, autoConnect, killSwitch);
 }
 
 /**

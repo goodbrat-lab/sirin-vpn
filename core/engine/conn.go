@@ -32,9 +32,10 @@ type obfsPacketConn struct {
 	// Пусто в норме и в релизе. Ставится только под отладочную
 	// проверку отображения NAT, см. session.probeStun. Присваивается
 	// ДО запуска насосов и больше не меняется — иначе была бы гонка.
-	onRaw func([]byte)
-	state *obfsState
-	rbuf  []byte
+	onRaw   func([]byte)
+	state   *obfsState
+	rxState atomic.Pointer[obfsState]
+	rbuf    []byte
 
 	// logf — лог сессии. Ошибка UDP-сокета до нас иначе не доходит:
 	// pion, получив её, молча гасит DTLS изнутри, и снаружи это выглядит
@@ -188,13 +189,32 @@ func (c *obfsPacketConn) maxWire() uint64 {
 }
 
 func newObfsPacketConn(inner net.PacketConn, state *obfsState, logf func(string, ...interface{})) *obfsPacketConn {
-	return &obfsPacketConn{
+	c := &obfsPacketConn{
 		inner: inner,
 		state: state,
 		rbuf:  make([]byte, 2048),
 		logf:  logf,
 		pacer: newUDPPacer(0, 50*time.Microsecond),
 	}
+	c.rxState.Store(&obfsState{aead: state.aead})
+	return c
+}
+
+// Rekey переключает отправку и приём на однонаправленные эфемерные ключи сессии (Forward Secrecy).
+func (c *obfsPacketConn) Rekey(txKey, rxKey []byte) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	txSt, err := newObfsState(txKey)
+	if err != nil {
+		return err
+	}
+	rxSt, err := newObfsState(rxKey)
+	if err != nil {
+		return err
+	}
+	c.state = txSt
+	c.rxState.Store(rxSt)
+	return nil
 }
 
 func (c *obfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -225,7 +245,11 @@ func (c *obfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			continue
 		}
 
-		out, ok := c.state.unwrap(c.rbuf[:n], p)
+		rxSt := c.rxState.Load()
+		if rxSt == nil {
+			rxSt = c.state
+		}
+		out, ok := rxSt.unwrap(c.rbuf[:n], p)
 		if !ok {
 			// Мусор или чужой пакет. Молча дальше — но БЕЗ логирования:
 			// на открытом порту это давало бы неограниченный поток строк.

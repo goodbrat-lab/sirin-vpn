@@ -374,6 +374,10 @@ class SirinVpnService : VpnService() {
             return@synchronized
         }
         val wasAlready = blackhole != null
+        if (wasAlready) {
+            TunnelLog.add("Kill Switch: заглушка уже стоит — повторный establish() пропускаю ($reason)")
+            return@synchronized
+        }
         try {
             val builder = Builder()
                 .setSession("Сирин")
@@ -678,6 +682,9 @@ class SirinVpnService : VpnService() {
                 } catch (e: Throwable) {
                     TunnelLog.add("ошибка при остановке: ${e.message}")
                 }
+                if (KillSwitch.enabled.value && hasUsableNetwork()) {
+                    establishBlackhole("переподключение", announce = false)
+                }
                 TunnelState.setConnected(false)
                 sessionNetwork = null
                 SplitTunnel.forgetApplied()
@@ -700,26 +707,13 @@ class SirinVpnService : VpnService() {
             return
         }
 
-        // KILL SWITCH — ВТОРОЙ СТРОКОЙ, ДО ЛЕСТНИЦЫ.
-        //
-        // Между нажатием «Подключить» и первым установленным туннелем
-        // лестница кандидатов идёт БЕЗ VPN-интерфейса вовсе (до этой
-        // правки — секунды, а на плохой сети и больше), и всё это время
-        // остальные приложения были на настоящей сети. Тот же путь
-        // проходит и переподключение: оно тоже зовёт startTunnel(), и
-        // повторный вызов здесь безвреден — establishBlackhole() просто
-        // переустановит то, что уже стоит.
-        establishBlackhole(
-            reason = if (isReconnect) "переподключение" else "подключение",
-            // announce=false ТОЛЬКО для самого первого «Подключить»:
-            // здесь заглушка защищает подъём лестницы, обрыва ещё не
-            // было, и рассказывать человеку «Kill Switch сработал» было
-            // бы враньём по смыслу. При isReconnect=true announce
-            // остаётся по умолчанию — !wasAlready внутри всё равно
-            // погасит повтор, если onStopping/scheduleReconnect уже
-            // объявили этот же обрыв чуть раньше.
-            announce = isReconnect,
-        )
+        // В гибридном режиме Zapret 2 (lazyMode) Engine.connect() возвращает "10.77.77.2/16"
+        // мгновенно (< 5 мс) без сетевого обмена. Если здесь вызвать establishBlackhole(),
+        // то через несколько миллисекунд боевой builder.establish() создаст второй интерфейс
+        // поверх удаляемого tun0. На Xiaomi HyperOS / Android 16 двойной establish() с интервалом
+        // < 50 мс вызывает гонку Netlink в /system/vendor/bin/nicmd (SIGSEGV в if_nametoindex(NULL)),
+        // что роняет модемный PDN мобильного интернета (rmnet_data). Поэтому при старте не
+        // дёргаем временный blackhole-интерфейс, а сразу поднимаем боевой TUN.
 
         // Свежее подключение по воле человека — счётчики аварий с
         // чистого листа. У переподключения они, наоборот, копятся: по
@@ -906,28 +900,16 @@ class SirinVpnService : VpnService() {
                      * повторный establish() того же самого безвреден.
                      */
                     override fun onStopping(reason: String) {
+                        if (shuttingDown.get() || !hasUsableNetwork()) {
+                            return
+                        }
                         if (generation.get() != gen) {
-                            // Kotlin уже решил перезапуститься САМ
-                            // (пропала сеть, сменился адрес,
-                            // ACTION_RECONNECT) — scheduleReconnect
-                            // обычно поднимает заглушку раньше своего же
-                            // Engine.stop(), это здесь второй шанс.
                             establishBlackhole("свой перезапуск: $reason")
                             return
                         }
                         if (reason == REASON_STOP_COMMAND) {
-                            // Настоящее «ОТКЛЮЧИТЬ»: человек попросил
-                            // уйти, заглушка тут же снялась бы в
-                            // shutdownService() — поднимать её на долю
-                            // секунды незачем, только шум в логе.
                             return
                         }
-                        // ДВИЖОК НАШЁЛ ОБРЫВ САМ — самый частый случай в
-                        // жизни (метро, роуминг, тишина канала). Ровно
-                        // ради этой ветки и делалась вся правка 15.09:
-                        // до неё заглушка сюда не успевала вовсе, TUN
-                        // уже был закрыт движком раньше, чем Kotlin об
-                        // этом узнавал.
                         establishBlackhole("движок нашёл обрыв: $reason")
                     }
 
@@ -1477,6 +1459,11 @@ class SirinVpnService : VpnService() {
                     TunnelLog.event("подключение остановлено нажатием")
                     return@thread
                 }
+                // KILL SWITCH: закрываем прежнюю заглушку ПЕРЕД новым establish(),
+                // чтобы старый дескриптор tun0 гарантированно освободился в ядре до создания нового,
+                // не оставляя фантомных интерфейсов (tun1/tun2) и не провоцируя гонку в /vendor/bin/nicmd.
+                dropBlackhole()
+
                 val pfd = builder.establish()
                     ?: throw IllegalStateException("establish() вернул null — разрешение отозвано?")
 
@@ -1491,12 +1478,6 @@ class SirinVpnService : VpnService() {
                         setUnderlyingNetworks(null)
                     }
                 }
-
-                // KILL SWITCH: заглушку этот establish() уже сменил сам
-                // (Android заменяет интерфейс службы атомарно при
-                // повторном вызове) — здесь только освобождаем свою
-                // ссылку на неё, чтобы не держать мёртвый дескриптор.
-                dropBlackhole()
 
                 // detachFd: дескриптор переходит во владение Go.
                 // Закрывать его здесь нельзя — будет двойное закрытие.
@@ -2060,22 +2041,6 @@ class SirinVpnService : VpnService() {
         if (shuttingDown.get()) return
         if (!reconnectPending.compareAndSet(false, true)) return
 
-        // KILL SWITCH — ВТОРОЙ РУБЕЖ, ПЕРВЫЙ ТЕПЕРЬ У StateListener.onStopping.
-        //
-        // До 15.09 этот вызов был единственной защитой и не закрывал
-        // зазор целиком для обрывов, которые движок находит сам: TUN он
-        // закрывает раньше, чем об этом узнаёт Kotlin. Теперь для этого
-        // случая раньше срабатывает onStopping (движок зовёт его ДО
-        // закрытия TUN) — а сюда для тех же обрывов мы попадаем уже
-        // ПОСЛЕ, через onStopped. Оставлен намеренно как второй шанс:
-        // establishBlackhole() идемпотентен, повторный вызов ничего не
-        // портит, а если тот, первый, почему-то не удался — здесь есть
-        // ещё одна попытка. Для обрывов, которые находит сам Kotlin
-        // (пропала сеть, сменился адрес, ACTION_RECONNECT), этот вызов
-        // по-прежнему и первый, и решающий: он стоит РАНЬШЕ своего же
-        // Engine.stop() ниже по коду, зазора для этих путей нет вовсе.
-        establishBlackhole(reason)
-
         // Как долго прожил туннель до обрыва — считаем ДО обнуления
         // метки. Ноль означает «не поднимался вовсе»: это не «поднялся и
         // упал», а неудачный подъём, у него свой счётчик.
@@ -2087,6 +2052,9 @@ class SirinVpnService : VpnService() {
         // поколение текущим, погасил бы службу. При обрыве движок уже
         // остановился сам (мы в его колбэке) — второй Engine.stop() был
         // бы повторным входом в движок, поэтому его пропускаем.
+        // ВАЖНО: сначала вызываем Engine.stop() (который синхронно закрывает s.tun),
+        // и только потом поднимаем заглушку Kill Switch (если есть живая сеть),
+        // чтобы в ядре никогда не жили два tun-интерфейса одновременно.
         generation.incrementAndGet()
         if (!engineAlreadyStopped) {
             try {
@@ -2095,22 +2063,20 @@ class SirinVpnService : VpnService() {
                 TunnelLog.add("ошибка при остановке: ${e.message}")
             }
         }
+        if (hasUsableNetwork()) {
+            establishBlackhole(reason)
+        } else {
+            dropBlackhole()
+        }
         TunnelState.setConnected(false)
         sessionNetwork = null
 
         main.post {
             // НЕТ СЕТИ — ЖДЁМ ЕЁ, А НЕ СДАЁМСЯ.
-            //
-            // Отсутствие сети не отказ туннеля: подключать нечего.
-            // Предел сдачи (пять попыток, ~47 с) заведён против мигающей
-            // сети, а не против перегона метро, где сети нет минутами:
-            // 11.09 из-за него клиент за 47 секунд сдался и назад сам не
-            // поднялся. Поэтому здесь ни счётчик неудач не растёт, ни
-            // предел не проверяется — ждём ровным шагом сколько угодно.
-            // Возврат сети поднимет туннель сразу через
-            // onUnderlyingAvailable; этот шаг — подстраховка на случай,
-            // когда сеть уже вернулась, а колбэк промолчал.
+            // Когда физическая сеть (LTE PDN) упала, не держим tun-заглушку,
+            // чтобы модем и ConnectivityService спокойно подняли rmnet_data обратно.
             if (!hasUsableNetwork()) {
+                dropBlackhole()
                 quickDrops = 0
                 TunnelLog.add("сети нет — жду возврата, проверю через ${NO_NET_POLL_MS / 1000} с")
                 armReconnect(NO_NET_POLL_MS)
@@ -2205,6 +2171,7 @@ class SirinVpnService : VpnService() {
                 }
                 dropBlackhole()
                 TunnelState.setConnected(false)
+                updateNotification(connected = false)
             }
             return
         }
@@ -2486,8 +2453,12 @@ class SirinVpnService : VpnService() {
                 }
                 val existingEndpoints = primary.map { Triple(it.transport, it.host, it.port) }.toHashSet()
                 val usedIds = primary.map { it.id }.toHashSet()
+                // Если сервер прислал список узлов без UDP (например, клиент привязан к релею VLESS/XHTTP
+                // для обхода шейпинга ТСПУ на мобильных сетях), НЕ добавляем зашитые UDP-ступени из DEFAULT_NODES,
+                // так как движок всегда отдаёт UDP безусловный приоритет перед потоковыми транспортами.
+                val serviceHasUdp = primary.any { it.transport == "udp" }
                 val fallbacks = Params.DEFAULT_NODES
-                    .filter { Triple(it.transport, it.host, it.port) !in existingEndpoints }
+                    .filter { (serviceHasUdp || it.transport != "udp") && Triple(it.transport, it.host, it.port) !in existingEndpoints }
                     .map {
                         val fbId = if (it.id in usedIds) "fallback-${it.id}" else it.id
                         Node(fbId, it.host, it.port, it.dtls, it.transport, it.sni, it.snis, it.pbk, it.sid, it.path, it.mode, it.cdnHost)
@@ -2810,7 +2781,15 @@ class SirinVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        Engine.stop()
+        netWatch.stop()
+        dropBlackhole()
+        main.removeCallbacksAndMessages(null)
+        try {
+            Engine.setQualityListener(null)
+        } catch (_: Throwable) {}
+        try {
+            Engine.stop()
+        } catch (_: Throwable) {}
         TunnelState.setConnected(false)
         super.onDestroy()
     }

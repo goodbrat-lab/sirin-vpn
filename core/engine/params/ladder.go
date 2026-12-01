@@ -59,6 +59,9 @@ type LadderOptions struct {
 	RelayPort    int32  // порт ШЛЮЗА на релейном плече; 0 — 56005
 	RelayDTLS    bool   // DTLS на релейном плече; сегодня нет
 
+	// VLESSUUID — UUID для VLESS/XHTTP ступеней, если узел не передал собственный UUID.
+	VLESSUUID string
+
 	// Слоты (многослот, только релей). SlotsStart 0 — min(4, ядер),
 	// SlotsMax 0 — 16; NoAutoSlots отключает автоподбор.
 	SlotsStart  int
@@ -144,7 +147,7 @@ func BuildLadder(a *Answer, opts LadderOptions) (*engine.Ladder, *LadderInfo, er
 	// пропуск резаного потока — зеркально. Включаются независимо.
 	var directs []Node
 	for _, n := range all {
-		stream := n.Transport == "tcp" || n.Transport == "tls"
+		stream := n.Transport == "tcp" || n.Transport == "tls" || n.Transport == "vless" || n.Transport == "xhttp"
 		if (stream && !opts.SkipStreams) || (!stream && !opts.SkipDirect) {
 			directs = append(directs, n)
 		}
@@ -173,6 +176,28 @@ func BuildLadder(a *Answer, opts LadderOptions) (*engine.Ladder, *LadderInfo, er
 		case "tls":
 			info.Streams[code] = true
 			l.AddTLS(code, n.Host, int32(n.Port), n.SNI)
+		case "vless":
+			vlessUUID := n.UUID
+			if vlessUUID == "" {
+				vlessUUID = opts.VLESSUUID
+			}
+			sniCSV := strings.Join(n.SNIs, ",")
+			if err := l.AddVLESS(code, n.Host, int32(n.Port), vlessUUID, n.PBK, n.SID, n.SNI, "", sniCSV); err != nil {
+				info.Skipped = append(info.Skipped, fmt.Sprintf("узел %s (vless): %v", code, err))
+				continue
+			}
+			info.Streams[code] = true
+		case "xhttp":
+			vlessUUID := n.UUID
+			if vlessUUID == "" {
+				vlessUUID = opts.VLESSUUID
+			}
+			sniCSV := strings.Join(n.SNIs, ",")
+			if err := l.AddXHTTPWithCDN(code, n.Host, int32(n.Port), vlessUUID, n.PBK, n.SID, n.SNI, "", sniCSV, n.Path, n.Mode, n.CDNHost); err != nil {
+				info.Skipped = append(info.Skipped, fmt.Sprintf("узел %s (xhttp): %v", code, err))
+				continue
+			}
+			info.Streams[code] = true
 		case "udp":
 			if n.ID == opts.Known {
 				// Запомненную помечаем явно: движок пробует её одну и

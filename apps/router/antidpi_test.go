@@ -322,3 +322,16 @@ func TestPipeConnWithStallDetect_16KBFreeze(t *testing.T) {
 		t.Fatalf("ожидался вызов onStall с 16384 байтами, получено stalled=%v bytes=%d", stalled.Load(), stalledBytes.Load())
 	}
 }
+
+func TestBuildDnsmasqAntiDPIContent(t *testing.T) {
+	c := BuildDnsmasqAntiDPIContent([]string{"youtube.com", "googlevideo.com"}, DefaultAntiDPIDNSPort, true)
+	if !strings.Contains(c, "server=/youtube.com/googlevideo.com/127.0.0.1#56256\n") {
+		t.Fatalf("ожидался локальный форвардер AntiDPI DNS 56256:\n%s", c)
+	}
+	if !strings.Contains(c, "nftset=/youtube.com/googlevideo.com/4#ip#sirin#antidpi_cidrs\n") {
+		t.Fatalf("ожидался nftset для antidpi_cidrs:\n%s", c)
+	}
+	if strings.Contains(c, "force_vpn_cidrs") {
+		t.Fatalf("AntiDPI не должен направлять трафик сразу в force_vpn_cidrs")
+	}
+}

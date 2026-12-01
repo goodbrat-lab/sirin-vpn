@@ -108,10 +108,18 @@ func TestAutoStrategyPromotionAndFallback(t *testing.T) {
 				if att == 1 {
 					// Имитируем блокировку первой стратегии со стороны ТСПУ (TLS Alert)
 					_, _ = c.Write([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28})
+					time.Sleep(30 * time.Millisecond)
 					return
 				}
-				// На второй стратегии отдаём валидный ServerHello
+				// На второй стратегии отдаём валидный ServerHello и вычитываем остаток буфера,
+				// чтобы Winsock не послал TCP RST при закрытии сокета с непрочитанными OOB/сегментами.
 				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x05, 0x02, 0x00, 0x00, 0x01, 0x00})
+				_ = c.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+				for {
+					if _, rerr := c.Read(buf); rerr != nil {
+						break
+					}
+				}
 			}(cServer, attempt)
 		}
 	}()

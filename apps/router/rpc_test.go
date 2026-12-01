@@ -191,3 +191,34 @@ func TestExecuteRPC_Diagnostics(t *testing.T) {
 		t.Errorf("expected code 1 for unknown method, got %d", code)
 	}
 }
+
+func TestExecuteRPC_SetAllConfigAtomic(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "client.toml")
+
+	allInput := `{
+		"config":{"gateway":"gw.test.net","password":"11111111-2222-4333-8444-555555555555","ttl_mode":"preserve","block_doh":true,"stun_via_vpn":true},
+		"split":{"mode":"bypass","use_ru_direct":true,"domains":["gosuslugi.ru"]},
+		"force_vpn":{"enabled":true,"services":["ai","dev"],"cidrs":["198.51.100.10/32"]},
+		"service_proxy":{"enabled":true,"services":["netflix","chatgpt"],"type":"socks5","host":"203.0.113.2","port":1080,"via":"wan"}
+	}`
+	out, code := ExecuteRPC("set_all_config", allInput, cfgPath)
+	if code != 0 || !strings.Contains(out, `"ok":true`) {
+		t.Fatalf("set_all_config failed: code=%d out=%s", code, out)
+	}
+
+	// Проверяем сохранение cidrs и ttl_mode / block_doh / service_proxy
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.TTLMode != "preserve" || !cfg.GetOpSecOptions().BlockDoH || !cfg.GetOpSecOptions().StunViaVPN {
+		t.Errorf("opsec flags mismatch: %+v", cfg.GetOpSecOptions())
+	}
+	if cfg.ForceVPN == nil || len(cfg.ForceVPN.CIDRs) != 1 || cfg.ForceVPN.CIDRs[0] != "198.51.100.10/32" {
+		t.Errorf("force_vpn cidrs not preserved: %+v", cfg.ForceVPN)
+	}
+	if cfg.ServiceProxy == nil || len(cfg.ServiceProxy.Services) != 2 || cfg.ServiceProxy.Services[0] != "netflix" {
+		t.Errorf("service_proxy services mismatch: %+v", cfg.ServiceProxy)
+	}
+}

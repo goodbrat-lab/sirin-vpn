@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -78,6 +82,7 @@ type ParamsEntry struct {
 	Port       int      `json:"port"`
 	DTLS       bool     `json:"dtls"`
 	Transport  string   `json:"transport"`
+	UUID       string   `json:"uuid,omitempty"`
 	SNI        string   `json:"sni"`
 	SNIs       []string `json:"snis"`
 	PBK        string   `json:"pbk"`
@@ -90,19 +95,43 @@ type ParamsEntry struct {
 	DionSlugs  []string `json:"dion_slugs,omitempty"`
 }
 
+// ServiceShutdown вызывается Wails v3 при завершении работы приложения и гарантирует очистку маршрутов и Wintun.
+func (a *App) ServiceShutdown() error {
+	return a.Disconnect()
+}
+
 // Connect инициирует подключение
 func (a *App) Connect(key string) error {
 	// Cleanup на случай если прошлый запуск упал с активными маршрутами
 	_ = route.Cleanup()
 
+	ctx, cancel := context.WithCancel(context.Background())
+
 	a.mu.Lock()
 	if a.state == "connecting" || a.state == "connected" {
 		a.mu.Unlock()
+		cancel()
 		return fmt.Errorf("уже подключается или подключено")
 	}
 	a.state = "connecting"
+	a.cancel = cancel
 	a.mu.Unlock()
 	a.emitState("connecting", "")
+
+	failConnect := func(msg string, err error) error {
+		cancel()
+		a.mu.Lock()
+		if ctx.Err() != nil && a.state == "disconnected" {
+			a.mu.Unlock()
+			return fmt.Errorf("подключение отменено")
+		}
+		a.state = "error"
+		a.cancel = nil
+		a.mu.Unlock()
+		a.emitState("error", msg)
+		a.emitLog(msg, "error")
+		return err
+	}
 
 	key = strings.TrimSpace(key)
 	if key != "" {
@@ -111,29 +140,30 @@ func (a *App) Connect(key string) error {
 		key = a.GetKey()
 	}
 	if key == "" {
-		a.mu.Lock()
-		a.state = "error"
-		a.mu.Unlock()
-		a.emitState("error", "Ключ доступа не указан")
-		return fmt.Errorf("ключ доступа не указан")
+		return failConnect("Ключ доступа не указан", fmt.Errorf("ключ доступа не указан"))
 	}
 
 	a.emitLog("Запрос параметров подключения...", "info")
 
 	localCfg, _ := LoadConfig()
 	var deadDropURLs []string
+	var deadDropPubKey string
 	if localCfg != nil {
 		deadDropURLs = localCfg.DeadDropURLs
+		deadDropPubKey = localCfg.DeadDropPublicKey
 	}
 
-	params, source, err := fetchParams(key, deadDropURLs, a.emitLog)
-	if err != nil {
+	params, source, err := fetchParams(ctx, key, deadDropURLs, deadDropPubKey, a.emitLog)
+	if ctx.Err() != nil {
 		a.mu.Lock()
-		a.state = "error"
+		a.state = "disconnected"
+		a.cancel = nil
 		a.mu.Unlock()
-		a.emitState("error", fmt.Sprintf("Ошибка получения параметров: %v", err))
-		a.emitLog(fmt.Sprintf("Ошибка получения параметров (API, Dead Drop, кеш недоступны): %v", err), "error")
-		return err
+		a.emitState("disconnected", "")
+		return fmt.Errorf("подключение отменено")
+	}
+	if err != nil {
+		return failConnect(fmt.Sprintf("Ошибка получения параметров: %v", err), err)
 	}
 	if source != "api" {
 		a.emitLog(fmt.Sprintf("Параметры успешно получены из резервного источника [%s]", source), "info")
@@ -146,28 +176,26 @@ func (a *App) Connect(key string) error {
 
 	ladder, gateway, err := buildLadder(params, key, wlCfg)
 	if err != nil {
-		a.mu.Lock()
-		a.state = "error"
-		a.mu.Unlock()
-		a.emitState("error", fmt.Sprintf("Ошибка сборки лестницы: %v", err))
-		a.emitLog(fmt.Sprintf("Ошибка сборки лестницы: %v", err), "error")
-		return err
+		return failConnect(fmt.Sprintf("Ошибка сборки лестницы: %v", err), err)
 	}
 
 	a.emitLog("Создание сетевого адаптера Wintun...", "info")
 	tunDev, err := tun.New("Sirin", 1280)
 	if err != nil {
-		a.mu.Lock()
-		a.state = "error"
-		a.mu.Unlock()
-		a.emitState("error", fmt.Sprintf("Ошибка Wintun: %v", err))
-		a.emitLog(fmt.Sprintf("Ошибка Wintun: %v", err), "error")
-		return err
+		return failConnect(fmt.Sprintf("Ошибка Wintun: %v", err), err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	if ctx.Err() != nil {
+		tunDev.Close()
+		a.mu.Lock()
+		a.state = "disconnected"
+		a.cancel = nil
+		a.mu.Unlock()
+		a.emitState("disconnected", "")
+		return fmt.Errorf("подключение отменено")
+	}
+
 	a.mu.Lock()
-	a.cancel = cancel
 	a.tun = tunDev
 	a.mu.Unlock()
 
@@ -191,20 +219,20 @@ func (a *App) Connect(key string) error {
 	handle, events, err := desktop.Start(ctx, cfg, tunDev)
 	if err != nil {
 		a.mu.Lock()
-		a.state = "error"
-		c := a.cancel
-		t := a.tun
+		isCancelled := ctx.Err() != nil && a.state == "disconnected"
+		if !isCancelled {
+			a.state = "error"
+		}
 		a.cancel = nil
 		a.tun = nil
+		a.prot = nil
 		a.mu.Unlock()
-
-		if c != nil {
-			c()
+		cancel()
+		tunDev.Close()
+		if isCancelled {
+			a.emitState("disconnected", "")
+			return fmt.Errorf("подключение отменено")
 		}
-		if t != nil {
-			t.Close()
-		}
-
 		a.emitState("error", fmt.Sprintf("Ошибка подключения: %v", err))
 		a.emitLog(fmt.Sprintf("Ошибка подключения: %v", err), "error")
 		return err
@@ -212,13 +240,24 @@ func (a *App) Connect(key string) error {
 
 	a.mu.Lock()
 	a.handle = handle
-	a.state = "connected"
 	a.mu.Unlock()
 
 	// Получить ifIndex Wintun
 	ifIndex, err := tunDev.InterfaceIndex()
 	if err != nil {
-		a.emitLog(fmt.Sprintf("WARN: InterfaceIndex: %v", err), "error")
+		handle.Stop()
+		tunDev.Close()
+		_ = route.Cleanup()
+		a.mu.Lock()
+		a.handle = nil
+		a.tun = nil
+		a.prot = nil
+		a.cancel = nil
+		a.state = "error"
+		a.mu.Unlock()
+		cancel()
+		a.emitState("error", fmt.Sprintf("Интерфейс Wintun не найден: %v", err))
+		return err
 	}
 
 	// Получить IP/gateway из handle
@@ -228,13 +267,25 @@ func (a *App) Connect(key string) error {
 
 	// Настроить IP на Wintun (netsh)
 	if err := configureTunAddress("Sirin", info.IP, info.PrefixLen, info.Gateway); err != nil {
-		a.emitLog(fmt.Sprintf("WARN: configureTunAddress: %v", err), "error")
+		handle.Stop()
+		tunDev.Close()
+		_ = route.Cleanup()
+		a.mu.Lock()
+		a.handle = nil
+		a.tun = nil
+		a.prot = nil
+		a.cancel = nil
+		a.state = "error"
+		a.mu.Unlock()
+		cancel()
+		a.emitState("error", fmt.Sprintf("Ошибка настройки адреса Wintun: %v", err))
+		return err
 	}
 
 	// Загружаем локальную конфигурацию маршрутизации
 	localCfg, _ = LoadConfig()
 	if localCfg == nil {
-		localCfg = &LocalConfig{RuDirect: true, SplitMode: "bypass"}
+		localCfg = &LocalConfig{KillSwitch: true, RuDirect: true, SplitMode: "bypass"}
 	}
 
 	// Настройка маршрутизации (Full tunnel / RuDirect / Split tunneling)
@@ -248,17 +299,40 @@ func (a *App) Connect(key string) error {
 	}
 
 	if err := route.Setup(routeCfg); err != nil {
-		a.emitLog(fmt.Sprintf("WARN: route.Setup: %v", err), "error")
-	} else {
-		cnt := route.ActiveRouteCount()
-		a.emitLog(fmt.Sprintf("Маршрутизация применена: режим=%s, RuDirect=%v, активных маршрутов=%d",
-			routeCfg.Mode, routeCfg.RuDirect, cnt), "info")
+		handle.Stop()
+		tunDev.Close()
+		_ = route.Cleanup()
+		a.mu.Lock()
+		a.handle = nil
+		a.tun = nil
+		a.prot = nil
+		a.cancel = nil
+		a.state = "error"
+		a.mu.Unlock()
+		cancel()
+		msg := fmt.Sprintf("Ошибка настройки маршрутов (запустите от имени администратора): %v", err)
+		a.emitState("error", msg)
+		a.emitLog(msg, "error")
+		return err
 	}
+
+	cnt := route.ActiveRouteCount()
+	a.emitLog(fmt.Sprintf("Маршрутизация применена: режим=%s, RuDirect=%v, активных маршрутов=%d",
+		routeCfg.Mode, routeCfg.RuDirect, cnt), "info")
 
 	// Настроить DNS
 	if err := route.SetupDNS("Sirin", []string{"1.1.1.1", "8.8.8.8"}); err != nil {
 		a.emitLog(fmt.Sprintf("WARN: SetupDNS: %v", err), "error")
 	}
+
+	a.mu.Lock()
+	if ctx.Err() != nil {
+		a.mu.Unlock()
+		_ = a.Disconnect()
+		return fmt.Errorf("подключение отменено")
+	}
+	a.state = "connected"
+	a.mu.Unlock()
 
 	a.emitState("connected", "")
 	go a.handleEvents(events)
@@ -394,13 +468,25 @@ func (a *App) SaveKey(key string) error {
 	return SaveConfig(cfg)
 }
 
-// GetRoutingConfig возвращает настройки раздельного туннелирования
+// ClearKey удаляет сохранённый ключ доступа из конфигурации.
+func (a *App) ClearKey() error {
+	cfg, err := LoadConfig()
+	if err != nil {
+		cfg = &LocalConfig{KillSwitch: true, RuDirect: true, SplitMode: "bypass"}
+	}
+	cfg.Key = ""
+	return SaveConfig(cfg)
+}
+
+// GetRoutingConfig возвращает настройки раздельного туннелирования и поведения
 func (a *App) GetRoutingConfig() map[string]interface{} {
 	cfg, err := LoadConfig()
 	if err != nil {
-		cfg = &LocalConfig{RuDirect: true, SplitMode: "bypass"}
+		cfg = &LocalConfig{KillSwitch: true, RuDirect: true, SplitMode: "bypass"}
 	}
 	res := map[string]interface{}{
+		"auto_connect":   cfg.AutoConnect,
+		"kill_switch":    cfg.KillSwitch,
 		"ru_direct":      cfg.RuDirect,
 		"split_mode":     cfg.SplitMode,
 		"split_cidrs":    cfg.SplitCIDRs,
@@ -414,6 +500,17 @@ func (a *App) GetRoutingConfig() map[string]interface{} {
 		res["dion_slugs"] = cfg.WhitelistFallback.DionSlugs
 	}
 	return res
+}
+
+// SaveBehaviorConfig сохраняет флаги автоподключения и Kill Switch
+func (a *App) SaveBehaviorConfig(autoConnect, killSwitch bool) error {
+	cfg, err := LoadConfig()
+	if err != nil {
+		cfg = &LocalConfig{RuDirect: true, SplitMode: "bypass"}
+	}
+	cfg.AutoConnect = autoConnect
+	cfg.KillSwitch = killSwitch
+	return SaveConfig(cfg)
 }
 
 // SaveRoutingConfig сохраняет настройки раздельного туннелирования
@@ -477,7 +574,7 @@ func (a *App) CheckForUpdate() (*UpdateInfo, error) {
 // InstallUpdate скачивает и применяет обновление
 func (a *App) InstallUpdate(downloadURL string) error {
 	a.emitLog("Инициализация установки обновления...", "info")
-	return ApplyDesktopUpdate(downloadURL, a.emitLog)
+	return ApplyDesktopUpdate(downloadURL, a.emitLog, func() { _ = a.Disconnect() })
 }
 
 // GetAppVersion возвращает текущую версию десктопного приложения
@@ -565,34 +662,85 @@ func (a *App) emitLog(msg string, level string) {
 	}
 }
 
-func fetchParams(key string, deadDropURLs []string, logFn func(string, string)) (*ParamsResponse, string, error) {
+func redactURLQuery(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	if u.RawQuery != "" {
+		u.RawQuery = "redacted"
+	}
+	return u.String()
+}
+
+func parseDeadDropPublicKey(raw string) ed25519.PublicKey {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if b, err := hex.DecodeString(raw); err == nil && len(b) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(b)
+	}
+	if b, err := base64.StdEncoding.DecodeString(raw); err == nil && len(b) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(b)
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(raw); err == nil && len(b) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(b)
+	}
+	return nil
+}
+
+func resolveDesktopVLESSUUID(entryUUID string) string {
+	if u := strings.TrimSpace(entryUUID); u != "" {
+		return u
+	}
+	if u := strings.TrimSpace(os.Getenv("SIRIN_VLESS_UUID")); u != "" {
+		return u
+	}
+	return "00000000-0000-0000-0000-000000000000"
+}
+
+func fetchParams(ctx context.Context, key string, deadDropURLs []string, deadDropPubKey string, logFn func(string, string)) (*ParamsResponse, string, error) {
 	client := &http.Client{
 		Timeout: 10 * time.Second,
 	}
 
 	cachePath := filepath.Join(filepath.Dir(configPath), "params_cache.json")
 	fetcher := NewDeadDropFetcher(cachePath)
+	if pub := parseDeadDropPublicKey(deadDropPubKey); pub != nil {
+		fetcher.PublicKey = pub
+	} else if pub := parseDeadDropPublicKey(os.Getenv("SIRIN_DEAD_DROP_PUBKEY")); pub != nil {
+		fetcher.PublicKey = pub
+	}
 
 	urls := []string{
-		fmt.Sprintf("https://crp.guseynovia.ru/v1/params?key=%s", url.QueryEscape(key)),
-		fmt.Sprintf("https://api.guseynovia.ru/v1/params?key=%s", url.QueryEscape(key)),
+		fmt.Sprintf("https://crp.guseynovia.ru/v1/params?key=%s&transports=udp,tcp,tls,vless,xhttp", url.QueryEscape(key)),
+		fmt.Sprintf("https://api.guseynovia.ru/v1/params?key=%s&transports=udp,tcp,tls,vless,xhttp", url.QueryEscape(key)),
 	}
 
 	var lastErr error
 	for _, u := range urls {
-		resp, err := client.Get(u)
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		req, rerr := http.NewRequestWithContext(ctx, "GET", u, nil)
+		if rerr != nil {
+			lastErr = fmt.Errorf("request %s: %w", redactURLQuery(u), rerr)
+			continue
+		}
+		resp, err := client.Do(req)
 		if err != nil {
-			lastErr = err
+			lastErr = fmt.Errorf("%s: %w", redactURLQuery(u), err)
 			continue
 		}
 
 		if resp.StatusCode != http.StatusOK {
 			_ = resp.Body.Close()
-			lastErr = fmt.Errorf("status %d from %s", resp.StatusCode, u)
+			lastErr = fmt.Errorf("status %d from %s", resp.StatusCode, redactURLQuery(u))
 			continue
 		}
 
-		body, err := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 		_ = resp.Body.Close()
 		if err != nil {
 			lastErr = err
@@ -615,11 +763,11 @@ func fetchParams(key string, deadDropURLs []string, logFn func(string, string)) 
 	}
 
 	// 2. Резервный канал Dead Drop (Яндекс Диск / VK Cloud / S3)
-	if len(deadDropURLs) > 0 {
+	if len(deadDropURLs) > 0 && ctx.Err() == nil {
 		if logFn != nil {
 			logFn(fmt.Sprintf("Основной API недоступен (%v), опрос Dead Drop (%d адресов)...", lastErr, len(deadDropURLs)), "warning")
 		}
-		ddResp, ddSource, ddErr := fetcher.Fetch(context.Background(), deadDropURLs)
+		ddResp, ddSource, ddErr := fetcher.Fetch(ctx, deadDropURLs)
 		if ddErr == nil && ddResp != nil && len(ddResp.Entries) > 0 {
 			_ = fetcher.SaveCache(ddResp)
 			return ddResp, "deaddrop:" + ddSource, nil
@@ -630,11 +778,13 @@ func fetchParams(key string, deadDropURLs []string, logFn func(string, string)) 
 	}
 
 	// 3. Локальный кеш предыдущей успешной сессии
-	if cachedResp, cacheErr := fetcher.LoadCache(); cacheErr == nil && cachedResp != nil && len(cachedResp.Entries) > 0 {
-		if logFn != nil {
-			logFn("Использование параметров из сохранённого локального кеша", "warning")
+	if ctx.Err() == nil {
+		if cachedResp, cacheErr := fetcher.LoadCache(); cacheErr == nil && cachedResp != nil && len(cachedResp.Entries) > 0 {
+			if logFn != nil {
+				logFn("Использование параметров из сохранённого локального кеша", "warning")
+			}
+			return cachedResp, "cache", nil
 		}
-		return cachedResp, "cache", nil
 	}
 
 	return nil, "", fmt.Errorf("не удалось получить параметры (API: %v)", lastErr)
@@ -728,12 +878,6 @@ func buildLadder(resp *ParamsResponse, key string, wlCfg *WhitelistFallbackConfi
 		gateway = resp.Entries[0].Host
 	}
 
-	// VLESS UUID — отдельный секрет Xray, получаем из API или 
-	// захардкожен (как в Android-клиенте).
-	// TODO: API должен отдавать vless_uuid в /v1/params.
-	// Пока — захардкожен (совпадает с сервером):
-	const vlessUUID = "5f26ebc3-6eb0-45fb-a490-c8c92b86b644"
-
 	hasEntries := false
 	for _, entry := range resp.Entries {
 		switch strings.ToLower(entry.Transport) {
@@ -750,7 +894,7 @@ func buildLadder(resp *ParamsResponse, key string, wlCfg *WhitelistFallbackConfi
 				entry.ID,
 				entry.Host,
 				int32(entry.Port),
-				vlessUUID, // ← не key!
+				resolveDesktopVLESSUUID(entry.UUID),
 				entry.PBK,
 				entry.SID,
 				entry.SNI,
@@ -769,7 +913,7 @@ func buildLadder(resp *ParamsResponse, key string, wlCfg *WhitelistFallbackConfi
 			target := "127.0.0.1:56006"
 			path := entry.Path
 			if path == "" {
-				path = "/s1r1nxhttp2026k"
+				path = "/api/v2/stream"
 			}
 			mode := entry.Mode
 			if mode == "" {
@@ -779,7 +923,7 @@ func buildLadder(resp *ParamsResponse, key string, wlCfg *WhitelistFallbackConfi
 				entry.ID,
 				entry.Host,
 				int32(entry.Port),
-				vlessUUID,
+				resolveDesktopVLESSUUID(entry.UUID),
 				entry.PBK,
 				entry.SID,
 				entry.SNI,
@@ -914,7 +1058,9 @@ func configureTunAddress(ifaceName, ip string, prefixLen int, gateway string) er
 	mask := prefixToMask(prefixLen)
 	args := []string{"interface", "ip", "set", "address", "name=" + ifaceName,
 		"static", ip, mask, gateway, "store=active"}
-	if out, err := exec.Command("netsh", args...).CombinedOutput(); err != nil {
+	cmd := exec.Command("netsh", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("netsh set address: %w (%s)", err, out)
 	}
 	return nil

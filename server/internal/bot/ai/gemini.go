@@ -136,16 +136,21 @@ func (c *Client) Ask(userID int64, userMessage string) (string, error) {
 	c.historyMu.Lock()
 	userHistory := c.history[userID]
 
-	// Добавляем текущее сообщение пользователя в историю
+	// Копируем историю в новый срез, чтобы избежать гонки backing array после Unlock
 	currentTurn := Content{
 		Role:  "user",
 		Parts: []Part{{Text: userMessage}},
 	}
-	historyToSend := append(userHistory, currentTurn)
+	historyToSend := make([]Content, 0, len(userHistory)+1)
+	historyToSend = append(historyToSend, userHistory...)
+	historyToSend = append(historyToSend, currentTurn)
 
-	// Ограничиваем глубину контекста
+	// Ограничиваем глубину контекста и гарантируем старт с реплики "user"
 	if len(historyToSend) > maxHistoryTurns {
-		historyToSend = historyToSend[len(historyToSend)-maxHistoryTurns:]
+		historyToSend = append([]Content(nil), historyToSend[len(historyToSend)-maxHistoryTurns:]...)
+	}
+	for len(historyToSend) > 1 && historyToSend[0].Role != "user" {
+		historyToSend = historyToSend[1:]
 	}
 	c.historyMu.Unlock()
 
@@ -181,7 +186,7 @@ func (c *Client) Ask(userID int64, userMessage string) (string, error) {
 }
 
 func (c *Client) doGenerate(apiKey, model string, contents []Content) (string, error) {
-	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", model, apiKey)
+	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", model)
 
 	reqPayload := GenerateRequest{
 		SystemInstruction: SystemInstruction{
@@ -204,6 +209,7 @@ func (c *Client) doGenerate(apiKey, model string, contents []Content) (string, e
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", apiKey)
 
 	resp, err := c.http.Do(req)
 	if err != nil {

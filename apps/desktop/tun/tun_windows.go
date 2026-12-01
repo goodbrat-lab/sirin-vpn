@@ -118,17 +118,12 @@ func (i *Interface) ReadBatch() []byte {
 	}
 }
 
-// WriteBatch принимает ровно один кадр [2 байта длины BE][пакет IP].
-// Возвращает false, если поток закрыт.
+// WriteBatch записывает один или несколько кадров формата [2 байта длины BE][пакет IP].
+// Возвращает false, если поток закрыт или произошла ошибка.
 func (i *Interface) WriteBatch(b []byte) bool {
 	if len(b) < 2 {
 		return false
 	}
-	pktLen := int(binary.BigEndian.Uint16(b[:2]))
-	if len(b) < 2+pktLen {
-		return false
-	}
-	pktData := b[2 : 2+pktLen]
 
 	select {
 	case <-i.closeCh:
@@ -139,13 +134,26 @@ func (i *Interface) WriteBatch(b []byte) bool {
 	i.writeMu.Lock()
 	defer i.writeMu.Unlock()
 
-	packet, err := i.session.AllocateSendPacket(pktLen)
-	if err != nil {
-		return false
+	off := 0
+	wroteAny := false
+	for off+2 <= len(b) {
+		pktLen := int(binary.BigEndian.Uint16(b[off : off+2]))
+		off += 2
+		if pktLen <= 0 || off+pktLen > len(b) {
+			return wroteAny
+		}
+		pktData := b[off : off+pktLen]
+		off += pktLen
+
+		packet, err := i.session.AllocateSendPacket(pktLen)
+		if err != nil {
+			return false
+		}
+		copy(packet, pktData)
+		i.session.SendPacket(packet)
+		wroteAny = true
 	}
-	copy(packet, pktData)
-	i.session.SendPacket(packet)
-	return true
+	return wroteAny
 }
 
 func (i *Interface) Close() {
@@ -169,8 +177,11 @@ func ensureWintun(dllPath string) error {
 			return nil
 		}
 	}
+	if _, err := os.Stat("wintun.dll"); err == nil {
+		return nil
+	}
 	if _, err := os.Stat(filepath.Join("build", "windows", "wintun.dll")); err == nil {
 		return nil
 	}
-	return nil
+	return fmt.Errorf("wintun.dll не найден (положите wintun.dll рядом с sirin.exe)")
 }

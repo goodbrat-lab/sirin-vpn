@@ -31,6 +31,14 @@ type obfsState struct {
 	initSeq uint16
 	initTs  uint32
 	count   uint64
+
+	// Скользящее окно защиты от повторного воспроизведения (anti-replay, 128 пакетов).
+	replayMu   sync.Mutex
+	replayInit bool
+	replaySSRC uint32
+	maxSeq     uint64
+	winLo      uint64 // младшие 64 позиции [maxSeq-63 .. maxSeq]
+	winHi      uint64 // старшие 64 позиции [maxSeq-127 .. maxSeq-64]
 }
 
 func newObfsState(key []byte) (*obfsState, error) {
@@ -162,6 +170,9 @@ func (s *obfsState) unwrap(wire []byte, dst []byte) (int, bool) {
 	if err != nil {
 		return 0, false
 	}
+	if !s.acceptReplayWindow(ssrc, seq) {
+		return 0, false
+	}
 	// Проверка на фиктивный (junk/decoy) пакет
 	if len(plain) >= len(obfsDummyPrefix) && string(plain[:len(obfsDummyPrefix)]) == obfsDummyPrefix {
 		return 0, true
@@ -171,4 +182,75 @@ func (s *obfsState) unwrap(wire []byte, dst []byte) (int, bool) {
 	}
 	copy(dst, plain)
 	return len(plain), true
+}
+
+// acceptReplayWindow проверяет пакет по 128-пакетному скользящему окну (RFC 6479)
+// с учётом 16-битного переноса RTP sequence number в рамках одного SSRC.
+// Вызывается строго ПОСЛЕ успешной проверки AEAD-тега.
+func (s *obfsState) acceptReplayWindow(ssrc uint32, seq uint16) bool {
+	s.replayMu.Lock()
+	defer s.replayMu.Unlock()
+
+	if !s.replayInit || s.replaySSRC != ssrc {
+		// Первый пакет потока (или новый SSRC от другого слота/пира в режиме legacy)
+		if !s.replayInit {
+			s.replayInit = true
+			s.replaySSRC = ssrc
+			s.maxSeq = uint64(seq)
+			s.winLo = 1
+			s.winHi = 0
+			return true
+		}
+		// Если SSRC другой (например, старый многослотовый пир без раздельного rxState) — пропускаем после AEAD
+		return true
+	}
+
+	// Восстанавливаем расширенный 64-битный номер пакета по ближайшему 16-битному расстоянию
+	low16 := uint16(s.maxSeq)
+	delta := int16(seq - low16)
+	var extSeq uint64
+	if delta >= 0 {
+		extSeq = s.maxSeq + uint64(uint16(delta))
+	} else {
+		back := uint64(uint16(-delta))
+		if back > s.maxSeq {
+			return false
+		}
+		extSeq = s.maxSeq - back
+	}
+
+	if extSeq > s.maxSeq {
+		shift := extSeq - s.maxSeq
+		if shift >= 128 {
+			s.winHi = 0
+			s.winLo = 1
+		} else if shift >= 64 {
+			s.winHi = s.winLo << (shift - 64)
+			s.winLo = 1
+		} else {
+			s.winHi = (s.winHi << shift) | (s.winLo >> (64 - shift))
+			s.winLo = (s.winLo << shift) | 1
+		}
+		s.maxSeq = extSeq
+		return true
+	}
+
+	diff := s.maxSeq - extSeq
+	if diff >= 128 {
+		return false
+	}
+	if diff < 64 {
+		mask := uint64(1) << diff
+		if s.winLo&mask != 0 {
+			return false
+		}
+		s.winLo |= mask
+		return true
+	}
+	mask := uint64(1) << (diff - 64)
+	if s.winHi&mask != 0 {
+		return false
+	}
+	s.winHi |= mask
+	return true
 }

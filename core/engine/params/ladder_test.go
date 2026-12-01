@@ -158,3 +158,35 @@ func TestBuildLadderTURNBackupOptions(t *testing.T) {
 		t.Errorf("DefaultTURNBackup разошёлся с TURN_ADDR_BACKUP Android: %s", DefaultTURNBackup)
 	}
 }
+
+func TestParseAndBuildLadderVLESSAndXHTTP(t *testing.T) {
+	raw := `{
+		"status":"answered",
+		"contract":"v1",
+		"entries":[
+			{"id":"v1","host":"198.51.100.10","port":443,"transport":"vless","sni":"example.com","snis":["a.example.com","b.example.com"],"pbk":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","sid":"0123456789abcdef"},
+			{"id":"x1","host":"198.51.100.11","port":443,"transport":"xhttp","sni":"cdn.example.com","pbk":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","sid":"0123456789abcdef","path":"/api/v2/stream","mode":"packet-up","cdn_host":"cdn.example.net"}
+		],
+		"relay":{"enabled":false}
+	}`
+	a, err := ParseAnswer([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseAnswer: %v", err)
+	}
+	if len(a.Nodes) != 2 || a.Nodes[0].Transport != "vless" || a.Nodes[1].Transport != "xhttp" || a.Nodes[1].CDNHost != "cdn.example.net" {
+		t.Fatalf("unexpected parsed nodes: %+v", a.Nodes)
+	}
+
+	l, info, err := BuildLadder(a, LadderOptions{
+		VLESSUUID: "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+	})
+	if err != nil {
+		t.Fatalf("BuildLadder: %v", err)
+	}
+	if l.Len() != 2 || len(info.Skipped) != 0 {
+		t.Fatalf("expected 2 steps with 0 skipped, got len=%d skipped=%v", l.Len(), info.Skipped)
+	}
+	if !info.Streams[info.Letters["v1"]] || !info.Streams[info.Letters["x1"]] {
+		t.Fatalf("vless/xhttp should be marked as stream steps: %+v", info)
+	}
+}

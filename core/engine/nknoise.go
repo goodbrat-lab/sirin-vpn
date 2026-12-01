@@ -120,8 +120,12 @@ func (cs *cipherState) decrypt(ad, ciphertext []byte) ([]byte, error) {
 		return nil, err
 	}
 	nonce := nonceBytes(cs.n)
+	pt, err := aead.Open(nil, nonce[:], ciphertext, ad)
+	if err != nil {
+		return nil, err
+	}
 	cs.n++
-	return aead.Open(nil, nonce[:], ciphertext, ad)
+	return pt, nil
 }
 
 // --- HKDF (Noise §4.3, НЕ RFC 5869 Expand с info) -----------------------

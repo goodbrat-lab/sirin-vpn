@@ -11,9 +11,18 @@ if [ -x /etc/init.d/sirin ]; then
     /etc/init.d/sirin disable 2>/dev/null || true
 fi
 
-# 2. Удаление интерфейса и очистка маршрутов ядра
+# 2. Удаление интерфейса, nftables, PBR и кеша маршрутов ядра
 ip link del sirin0 2>/dev/null || true
 ip route flush dev sirin0 2>/dev/null || true
+ip rule del pref 10100 2>/dev/null || true
+ip rule del pref 10200 2>/dev/null || true
+ip route flush table 100 2>/dev/null || true
+ip route flush table 200 2>/dev/null || true
+nft delete table ip sirin 2>/dev/null || true
+nft delete table inet sirin_killswitch 2>/dev/null || true
+nft delete table inet sirin_opsec 2>/dev/null || true
+rm -f /tmp/dnsmasq.d/sirin-*.conf /tmp/dnsmasq*.d/sirin-*.conf /tmp/sirin_params_cache.json /tmp/sirin_upgrade.json 2>/dev/null || true
+/etc/init.d/dnsmasq restart 2>/dev/null || true
 
 # 3. Удаление бинарника, init-скрипта, hotplug-хука и конфигурации
 echo "Удаление файлов клиента..."

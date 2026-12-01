@@ -52,7 +52,8 @@ type Config struct {
 	APIURL string `toml:"api_url"` // https://crp.guseynovia.ru
 
 	// Dead Drop (резервный канал обновления параметров через Яндекс Диск или S3 при блокировке центрального API)
-	DeadDropURLs []string `toml:"dead_drop_urls,omitempty"`
+	DeadDropURLs      []string `toml:"dead_drop_urls,omitempty"`
+	DeadDropPublicKey string   `toml:"dead_drop_public_key,omitempty"` // опциональный Ed25519 публичный ключ (base64/hex) для проверки подписи Dead Drop
 
 	// Fallback: если API недоступен, использовать статичный ladder
 	StaticLadder       []LadderEntry `toml:"ladder"`
@@ -525,6 +526,18 @@ func (c *Config) IsKillSwitchEnabled() bool {
 	return *c.KillSwitch
 }
 
+var ifaceNameRegex = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,15}$`)
+
+func validateIfaceName(name, field string) error {
+	if name == "" {
+		return nil
+	}
+	if !ifaceNameRegex.MatchString(name) {
+		return fmt.Errorf("некорректное имя интерфейса %s %q (допустимы a-z, 0-9, ., _, -, до 15 символов)", field, name)
+	}
+	return nil
+}
+
 func LoadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -537,6 +550,9 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.TunName == "" {
 		cfg.TunName = "sirin0"
 	}
+	if err := validateIfaceName(cfg.TunName, "tun_name"); err != nil {
+		return nil, err
+	}
 	if cfg.TunMTU <= 0 {
 		cfg.TunMTU = 1280
 	}
@@ -545,6 +561,12 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.LanInterface == "" {
 		cfg.LanInterface = "br-lan"
+	}
+	if err := validateIfaceName(cfg.LanInterface, "lan_interface"); err != nil {
+		return nil, err
+	}
+	if err := validateIfaceName(cfg.WanInterface, "wan_interface"); err != nil {
+		return nil, err
 	}
 	if cfg.DeviceID == "" {
 		cfg.DeviceID = "router-01"
@@ -603,10 +625,10 @@ func LoadConfig(path string) (*Config, error) {
 	return &cfg, nil
 }
 
-// SaveConfig атомарно сохраняет конфигурацию в TOML-файл.
+// SaveConfig атомарно сохраняет конфигурацию в TOML-файл с правами 0600 (содержит секретный ключ/прокси-пароль).
 func SaveConfig(path string, cfg *Config) error {
 	tmpPath := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return fmt.Errorf("create tmp config %s: %w", tmpPath, err)
 	}

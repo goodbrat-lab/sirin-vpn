@@ -171,9 +171,7 @@ func DefaultServiceProxyConfig() ServiceProxyConfig {
 }
 
 func (s *ServiceProxyConfig) Validate() error {
-	if s.Enabled != nil && !*s.Enabled {
-		return nil
-	}
+	enabled := s.Enabled == nil || *s.Enabled
 	s.Type = strings.ToLower(strings.TrimSpace(s.Type))
 	switch s.Type {
 	case "", "socks", "socks5", "socks5h":
@@ -184,11 +182,17 @@ func (s *ServiceProxyConfig) Validate() error {
 		return fmt.Errorf("service_proxy: неподдерживаемый тип %q (допустимы socks5 или http)", s.Type)
 	}
 	s.Host = strings.TrimSpace(s.Host)
-	if s.Host == "" {
+	if enabled && s.Host == "" {
 		return errors.New("service_proxy: не указан host")
 	}
-	if s.Port <= 0 || s.Port > 65535 {
+	if strings.ContainsAny(s.Host, " \t\r\n/\\") {
+		return fmt.Errorf("service_proxy: некорректный host %q", s.Host)
+	}
+	if (enabled || s.Port != 0) && (s.Port <= 0 || s.Port > 65535) {
 		return fmt.Errorf("service_proxy: некорректный порт %d (1-65535)", s.Port)
+	}
+	if len(s.Username) > 255 || len(s.Password) > 255 {
+		return errors.New("service_proxy: логин и пароль должны быть не длиннее 255 символов")
 	}
 	s.Via = strings.ToLower(strings.TrimSpace(s.Via))
 	if s.Via == "" {
@@ -202,14 +206,63 @@ func (s *ServiceProxyConfig) Validate() error {
 	} else if s.Fallback != "vpn" && s.Fallback != "none" {
 		return fmt.Errorf("service_proxy: некорректный fallback %q (vpn или none)", s.Fallback)
 	}
-	if s.ListenPort <= 0 {
+	if s.ListenPort <= 0 || s.ListenPort > 65535 {
 		s.ListenPort = DefaultPSNProxyListenPort
 	}
-	if s.DNSPort <= 0 {
+	if s.DNSPort <= 0 || s.DNSPort > 65535 {
 		s.DNSPort = DefaultPSNProxyDNSPort
 	}
-	if s.UpstreamDNS == "" {
-		s.UpstreamDNS = "1.1.1.1"
+	dns := strings.TrimSpace(s.UpstreamDNS)
+	if dns == "" {
+		dns = "1.1.1.1"
+	}
+	if ip := net.ParseIP(dns); ip == nil || ip.To4() == nil {
+		return fmt.Errorf("service_proxy: неверный upstream_dns IPv4 %q", dns)
+	} else {
+		s.UpstreamDNS = ip.To4().String()
+	}
+
+	var cleanServices []string
+	seenSvc := map[string]bool{}
+	for _, svc := range s.Services {
+		svc = strings.ToLower(strings.TrimSpace(svc))
+		if svc == "" {
+			continue
+		}
+		if _, ok := ServiceProxyDefaultPresets[svc]; !ok {
+			return fmt.Errorf("service_proxy: неизвестный сервис %q (допустимы psn, netflix, chatgpt)", svc)
+		}
+		if !seenSvc[svc] {
+			seenSvc[svc] = true
+			cleanServices = append(cleanServices, svc)
+		}
+	}
+	s.Services = cleanServices
+
+	norm := func(list []string, field string) ([]string, error) {
+		var out []string
+		seen := map[string]bool{}
+		for _, d := range list {
+			if strings.TrimSpace(d) == "" {
+				continue
+			}
+			n, err := normalizeDomainPattern(d)
+			if err != nil {
+				return nil, fmt.Errorf("service_proxy.%s: %w", field, err)
+			}
+			if !seen[n] {
+				seen[n] = true
+				out = append(out, n)
+			}
+		}
+		return out, nil
+	}
+	var err error
+	if s.Domains, err = norm(s.Domains, "domains"); err != nil {
+		return err
+	}
+	if s.ExcludeDomains, err = norm(s.ExcludeDomains, "exclude_domains"); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1115,15 +1168,21 @@ type DirectWANDNSServer struct {
 	udpLn  *net.UDPConn
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	sem    chan struct{}
 	mu     sync.Mutex
 	known  map[string]time.Time
+	nftMu  sync.Mutex
 }
 
 func NewDirectWANDNSServer(port int) *DirectWANDNSServer {
 	if port <= 0 {
 		port = DefaultDirectWANDNSPort
 	}
-	return &DirectWANDNSServer{port: port, known: map[string]time.Time{}}
+	return &DirectWANDNSServer{
+		port:  port,
+		sem:   make(chan struct{}, 64),
+		known: map[string]time.Time{},
+	}
 }
 
 func discoverWanDNSServers() []string {
@@ -1191,7 +1250,18 @@ func (d *DirectWANDNSServer) loop(ctx context.Context) {
 			continue
 		}
 		q := append([]byte(nil), buf[:n]...)
-		go d.forward(ctx, q, from)
+		select {
+		case d.sem <- struct{}{}:
+			d.wg.Add(1)
+			go func() {
+				defer func() {
+					<-d.sem
+					d.wg.Done()
+				}()
+				d.forward(ctx, q, from)
+			}()
+		default:
+		}
 	}
 }
 
@@ -1226,8 +1296,19 @@ func (d *DirectWANDNSServer) addToSet(ips []net.IP) {
 	now := time.Now()
 	var fresh []string
 	d.mu.Lock()
+	if len(d.known) > 512 {
+		for k, exp := range d.known {
+			if now.After(exp) {
+				delete(d.known, k)
+			}
+		}
+	}
 	for _, ip := range ips {
-		k := ip.String()
+		ip4 := ip.To4()
+		if ip4 == nil {
+			continue
+		}
+		k := ip4.String()
 		if exp, ok := d.known[k]; ok && exp.Sub(now) > time.Hour {
 			continue
 		}
@@ -1243,6 +1324,8 @@ func (d *DirectWANDNSServer) addToSet(ips []net.IP) {
 	for _, ip := range fresh {
 		withTO = append(withTO, ip+" timeout 12h")
 	}
+	d.nftMu.Lock()
+	defer d.nftMu.Unlock()
 	_ = exec.Command("nft", "delete", "element", "ip", "sirin", "direct_wan_cidrs", "{ "+strings.Join(fresh, ", ")+" }").Run()
 	_ = exec.Command("nft", "add", "element", "ip", "sirin", "direct_wan_cidrs", "{ "+strings.Join(withTO, ", ")+" }").Run()
 }

@@ -379,7 +379,7 @@ func (l *Ladder) AddXHTTPWithCDN(
 		target = "127.0.0.1:56006"
 	}
 	if path == "" {
-		path = "/s1r1nxhttp2026k"
+		path = "/api/v2/stream"
 	}
 	if mode == "" {
 		mode = "stream-one"

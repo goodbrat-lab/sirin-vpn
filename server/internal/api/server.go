@@ -58,7 +58,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/v1/key", s.HandleKey)
 	mux.HandleFunc("/v1/params", s.HandleParams)
 	mux.HandleFunc("/health", s.HandleHealth)
-	mux.HandleFunc("/metrics", s.HandleMetrics)
+	mux.HandleFunc("/metrics", s.requireAdmin(s.HandleMetrics))
 
 	// Админские (Bearer)
 	mux.HandleFunc("/v1/admin/health", s.requireAdmin(s.HandleAdminHealth))

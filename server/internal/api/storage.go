@@ -101,7 +101,7 @@ func (s *Storage) saveLocked() error {
 	}
 
 	tmp := fmt.Sprintf("%s.tmp.%d", s.path, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
 		return fmt.Errorf("write tmp: %w", err)
 	}
 

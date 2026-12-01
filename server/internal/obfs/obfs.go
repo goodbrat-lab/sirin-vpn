@@ -26,6 +26,18 @@ type State struct {
 	initSeq uint16
 	initTs  uint32
 	count   uint64
+
+	replayMu   sync.Mutex
+	replayInit bool
+	replaySSRC uint32
+	maxSeq     uint64
+	winLo      uint64
+	winHi      uint64
+}
+
+// NewReadOnlyState создаёт облегчённое состояние только для приёма (без обращения к CSPRNG).
+func NewReadOnlyState(aead cipher.AEAD) *State {
+	return &State{aead: aead}
 }
 
 // NewState инициализирует состояние обфускации с заданным 32-байтным ключом.
@@ -150,8 +162,76 @@ func (s *State) Unwrap(wire []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !s.acceptReplayWindow(ssrc, seq) {
+		return nil, errors.New("obfs: обнаружен повторный пакет (replay)")
+	}
 	if len(plain) >= len(DummyPrefix) && string(plain[:len(DummyPrefix)]) == DummyPrefix {
 		return []byte{}, nil
 	}
 	return plain, nil
+}
+
+func (s *State) acceptReplayWindow(ssrc uint32, seq uint16) bool {
+	s.replayMu.Lock()
+	defer s.replayMu.Unlock()
+
+	if !s.replayInit || s.replaySSRC != ssrc {
+		if !s.replayInit {
+			s.replayInit = true
+			s.replaySSRC = ssrc
+			s.maxSeq = uint64(seq)
+			s.winLo = 1
+			s.winHi = 0
+			return true
+		}
+		return true
+	}
+
+	low16 := uint16(s.maxSeq)
+	delta := int16(seq - low16)
+	var extSeq uint64
+	if delta >= 0 {
+		extSeq = s.maxSeq + uint64(uint16(delta))
+	} else {
+		back := uint64(uint16(-delta))
+		if back > s.maxSeq {
+			return false
+		}
+		extSeq = s.maxSeq - back
+	}
+
+	if extSeq > s.maxSeq {
+		shift := extSeq - s.maxSeq
+		if shift >= 128 {
+			s.winHi = 0
+			s.winLo = 1
+		} else if shift >= 64 {
+			s.winHi = s.winLo << (shift - 64)
+			s.winLo = 1
+		} else {
+			s.winHi = (s.winHi << shift) | (s.winLo >> (64 - shift))
+			s.winLo = (s.winLo << shift) | 1
+		}
+		s.maxSeq = extSeq
+		return true
+	}
+
+	diff := s.maxSeq - extSeq
+	if diff >= 128 {
+		return false
+	}
+	if diff < 64 {
+		mask := uint64(1) << diff
+		if s.winLo&mask != 0 {
+			return false
+		}
+		s.winLo |= mask
+		return true
+	}
+	mask := uint64(1) << (diff - 64)
+	if s.winHi&mask != 0 {
+		return false
+	}
+	s.winHi |= mask
+	return true
 }

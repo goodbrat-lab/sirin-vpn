@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,10 +23,12 @@ import (
 // DefaultAntiDPIPort — стандартный локальный порт transparent proxy для Anti-DPI.
 const (
 	DefaultAntiDPIPort       = 56100
+	DefaultAntiDPIDNSPort    = 56256
 	DefaultWanProbeTimeoutMs = 500
 	ExactHostBlockedTTL      = 60 * time.Minute
 	WildcardBlockedTTL       = 20 * time.Minute
 	WildcardFailThreshold    = 2
+	antiDPISetTimeout        = 5 * time.Minute
 )
 
 // DefaultBaseDomains — список базовых доменных зон сервисов для wildcard кэширования блокировок ТСПУ.
@@ -256,8 +259,10 @@ func SplitTLSRecordAndSend(dst net.Conn, data []byte, splitPos int, sni string, 
 // AntiDPIServer — прозрачный прокси для прямого обхода ТСПУ для выбранных сервисов.
 type AntiDPIServer struct {
 	cfg              AntiDPIConfig
+	mu               sync.Mutex
 	listener         net.Listener
 	cancel           context.CancelFunc
+	stopped          atomic.Bool
 	wg               sync.WaitGroup
 	wanDialer        *net.Dialer
 	vpnDialer        *net.Dialer
@@ -267,6 +272,13 @@ type AntiDPIServer struct {
 	promotedIPs      sync.Map // ключ: IP (string) -> значение: time.Time
 	promotedDomains  sync.Map // ключ: domain (string) -> значение: bool
 	dnsmasqMu        sync.Mutex
+}
+
+func (s *AntiDPIServer) getListener() net.Listener {
+	s.mu.Lock()
+	ln := s.listener
+	s.mu.Unlock()
+	return ln
 }
 
 type failCounter struct {
@@ -387,7 +399,7 @@ func relatedServiceDomains(baseDomain string) []string {
 // promoteIPToVPN переводит IP-адрес из @antidpi_cidrs в @force_vpn_cidrs в ядре (nftables),
 // чтобы последующие TCP и QUIC (UDP 443) пакеты шли напрямую через sirin0 в ядре Linux без оверхеда userspace-прокси :56100.
 func (s *AntiDPIServer) promoteIPToVPN(ipStr string) {
-	if s.listener == nil {
+	if s.getListener() == nil || s.stopped.Load() {
 		return
 	}
 	ipStr = strings.TrimSpace(ipStr)
@@ -425,7 +437,7 @@ func (s *AntiDPIServer) promoteDomainGroupToVPN(baseDomain string, now time.Time
 			newlyPromoted = true
 		}
 	}
-	if !newlyPromoted || s.listener == nil {
+	if !newlyPromoted || s.getListener() == nil || s.stopped.Load() {
 		return
 	}
 
@@ -471,41 +483,51 @@ func (s *AntiDPIServer) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("antidpi listen on %s: %w", addr, err)
 	}
-	s.listener = l
-
 	ctx, cancel := context.WithCancel(ctx)
+	s.mu.Lock()
+	s.stopped.Store(false)
+	s.listener = l
 	s.cancel = cancel
+	s.mu.Unlock()
 
 	log.Printf("[antidpi] Transparent Anti-DPI Proxy запущен на %s (split_pos=%d, quic_reject=%v)",
 		addr, s.cfg.SplitPos, s.cfg.QUICReject)
 
 	s.wg.Add(1)
-	go s.acceptLoop(ctx)
+	go s.acceptLoop(ctx, l)
 	return nil
 }
 
 // Stop останавливает прокси и ждёт завершения активных соединений.
 func (s *AntiDPIServer) Stop() {
-	if s.cancel != nil {
-		s.cancel()
+	s.stopped.Store(true)
+	s.mu.Lock()
+	cancel := s.cancel
+	ln := s.listener
+	s.cancel = nil
+	s.listener = nil
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
 	}
-	if s.listener != nil {
-		_ = s.listener.Close()
+	if ln != nil {
+		_ = ln.Close()
 	}
 	s.wg.Wait()
 	log.Println("[antidpi] Transparent Anti-DPI Proxy остановлен")
 }
 
-func (s *AntiDPIServer) acceptLoop(ctx context.Context) {
+func (s *AntiDPIServer) acceptLoop(ctx context.Context, ln net.Listener) {
 	defer s.wg.Done()
 	for {
-		conn, err := s.listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			select {
 			case <-ctx.Done():
 				return
 			default:
-				if errors.Is(err, net.ErrClosed) {
+				if s.stopped.Load() || errors.Is(err, net.ErrClosed) {
 					return
 				}
 				log.Printf("[antidpi] Ошибка accept: %v", err)
@@ -804,13 +826,36 @@ func SetupDnsmasqAntiDPI(domains []string) error {
 	return nil
 }
 
-// WriteDnsmasqAntiDPI записывает конфиг целевых сервисов для dnsmasq с маршрутизацией в ядерный fast-path @force_vpn_cidrs
-// и разрешением через чистый DNS (1.1.1.1) внутри туннеля, чтобы YouTube 4K (QUIC/HTTP3) работал на полной скорости ядра Linux.
+// BuildDnsmasqAntiDPIContent формирует правила dnsmasq для Anti-DPI (перенаправление DNS на локальный AntiDPIDNSServer -> @antidpi_cidrs).
+func BuildDnsmasqAntiDPIContent(domains []string, dnsPort int, withNFTSet bool) string {
+	if len(domains) == 0 {
+		return ""
+	}
+	if dnsPort <= 0 {
+		dnsPort = DefaultAntiDPIDNSPort
+	}
+	var b strings.Builder
+	b.WriteString("# Sirin Anti-DPI (Zapret 2): DNS -> 127.0.0.1#56256 -> @antidpi_cidrs\n")
+	for i := 0; i < len(domains); i += dnsmasqDomainsPerLineMax {
+		end := i + dnsmasqDomainsPerLineMax
+		if end > len(domains) {
+			end = len(domains)
+		}
+		joined := strings.Join(domains[i:end], "/")
+		b.WriteString(fmt.Sprintf("server=/%s/127.0.0.1#%d\n", joined, dnsPort))
+		if withNFTSet {
+			b.WriteString(fmt.Sprintf("nftset=/%s/4#ip#sirin#antidpi_cidrs\n", joined))
+		}
+	}
+	return b.String()
+}
+
+// WriteDnsmasqAntiDPI записывает конфиг целевых сервисов для dnsmasq с маршрутизацией в Anti-DPI (@antidpi_cidrs).
 func WriteDnsmasqAntiDPI(domains []string) error {
 	if len(domains) == 0 {
 		return nil
 	}
-	content := BuildDnsmasqForceVPNContent(domains, defaultForceVPNDNS)
+	content := BuildDnsmasqAntiDPIContent(domains, DefaultAntiDPIDNSPort, hasDnsmasqNFTSet())
 	return writeDnsmasqDropIn(antiDPIDnsmasqFilename, content)
 }
 
@@ -818,4 +863,171 @@ func WriteDnsmasqAntiDPI(domains []string) error {
 func CleanupDnsmasqAntiDPI() {
 	removeDnsmasqDropIn(antiDPIDnsmasqFilename)
 	restartDnsmasq()
+}
+
+// AntiDPIDNSServer перенаправляет DNS-запросы Anti-DPI доменов через чистый DNS в VPN (SO_MARK = 0x1)
+// и наполняет nftables set @antidpi_cidrs (работает даже на dnsmasq-basic без nftset).
+type AntiDPIDNSServer struct {
+	port   int
+	udpLn  *net.UDPConn
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	sem    chan struct{}
+	mu     sync.Mutex
+	known  map[string]time.Time
+	nftMu  sync.Mutex
+}
+
+func NewAntiDPIDNSServer(port int) *AntiDPIDNSServer {
+	if port <= 0 {
+		port = DefaultAntiDPIDNSPort
+	}
+	return &AntiDPIDNSServer{
+		port:  port,
+		sem:   make(chan struct{}, 64),
+		known: make(map[string]time.Time),
+	}
+}
+
+func (s *AntiDPIDNSServer) Start(ctx context.Context) error {
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: s.port}
+	uln, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		return fmt.Errorf("antidpi_dns listen %s: %w", addr, err)
+	}
+	s.udpLn = uln
+	ctx, s.cancel = context.WithCancel(ctx)
+	s.wg.Add(1)
+	go s.loop(ctx)
+	log.Printf("[antidpi] Локальный DNS-форвардер @antidpi_cidrs запущен на 127.0.0.1:%d", s.port)
+	return nil
+}
+
+func (s *AntiDPIDNSServer) Stop() {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.udpLn != nil {
+		_ = s.udpLn.Close()
+	}
+	s.wg.Wait()
+}
+
+func (s *AntiDPIDNSServer) loop(ctx context.Context) {
+	defer s.wg.Done()
+	buf := make([]byte, 4096)
+	for {
+		n, from, err := s.udpLn.ReadFromUDP(buf)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		q := append([]byte(nil), buf[:n]...)
+		select {
+		case s.sem <- struct{}{}:
+			s.wg.Add(1)
+			go func() {
+				defer func() {
+					<-s.sem
+					s.wg.Done()
+				}()
+				s.forward(ctx, q, from)
+			}()
+		default:
+		}
+	}
+}
+
+func (s *AntiDPIDNSServer) forward(ctx context.Context, q []byte, from *net.UDPAddr) {
+	dialer := &net.Dialer{Timeout: 2 * time.Second, Control: markVpnSocket}
+	for _, ns := range []string{"1.1.1.1", "8.8.8.8"} {
+		conn, err := dialer.DialContext(ctx, "udp", net.JoinHostPort(ns, "53"))
+		if err != nil {
+			continue
+		}
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := conn.Write(q); err != nil {
+			conn.Close()
+			continue
+		}
+		resp := make([]byte, 4096)
+		n, err := conn.Read(resp)
+		conn.Close()
+		if err != nil || n == 0 {
+			continue
+		}
+		resp = resp[:n]
+		if ips := ParseDNSAnswerIPv4(resp); len(ips) > 0 {
+			s.addToSet(ips)
+		}
+		_, _ = s.udpLn.WriteToUDP(resp, from)
+		return
+	}
+}
+
+func (s *AntiDPIDNSServer) addToSet(ips []net.IP) {
+	now := time.Now()
+	var fresh []string
+	s.mu.Lock()
+	if len(s.known) > 512 {
+		for k, exp := range s.known {
+			if now.After(exp) {
+				delete(s.known, k)
+			}
+		}
+	}
+	for _, ip := range ips {
+		ip4 := ip.To4()
+		if ip4 == nil {
+			continue
+		}
+		k := ip4.String()
+		if exp, ok := s.known[k]; ok && exp.Sub(now) > time.Minute {
+			continue
+		}
+		s.known[k] = now.Add(antiDPISetTimeout)
+		fresh = append(fresh, k)
+	}
+	s.mu.Unlock()
+	if len(fresh) == 0 {
+		return
+	}
+	sort.Strings(fresh)
+	var withTO []string
+	for _, ip := range fresh {
+		withTO = append(withTO, ip+" timeout 5m")
+	}
+	s.nftMu.Lock()
+	defer s.nftMu.Unlock()
+	_ = exec.Command("nft", "delete", "element", "ip", "sirin", "antidpi_cidrs", "{ "+strings.Join(fresh, ", ")+" }").Run()
+	_ = exec.Command("nft", "add", "element", "ip", "sirin", "antidpi_cidrs", "{ "+strings.Join(withTO, ", ")+" }").Run()
+}
+
+// Warm прогревает @antidpi_cidrs ключевыми доменами сразу после запуска.
+func (s *AntiDPIDNSServer) Warm(ctx context.Context, domains []string) {
+	if len(domains) == 0 {
+		return
+	}
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 2 * time.Second}
+			return d.DialContext(ctx, "udp", fmt.Sprintf("127.0.0.1:%d", s.port))
+		},
+	}
+	warmed := 0
+	for _, dom := range domains {
+		if ctx.Err() != nil {
+			return
+		}
+		qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if ips, err := resolver.LookupIP(qCtx, "ip4", dom); err == nil && len(ips) > 0 {
+			warmed++
+			s.addToSet(ips)
+		}
+		cancel()
+	}
+	log.Printf("[antidpi] Прогрев @antidpi_cidrs завершён (%d/%d доменов)", warmed, len(domains))
 }

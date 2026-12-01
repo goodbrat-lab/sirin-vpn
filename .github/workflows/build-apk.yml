@@ -62,13 +62,16 @@ jobs:
             echo "$SIRIN_CONFIG_KT" > apps/android/app/src/main/java/ru/guseynovia/sirin/Config.kt
             echo "Using real Config.kt from GitHub Secrets"
             if ! grep -q "DEAD_DROP_URLS" apps/android/app/src/main/java/ru/guseynovia/sirin/Config.kt; then
-              sed -i '$d' apps/android/app/src/main/java/ru/guseynovia/sirin/Config.kt
-              printf "\n    val DEAD_DROP_URLS = listOf(\n        \"https://disk.yandex.ru/d/sirin_params_backup\"\n    )\n}\n" >> apps/android/app/src/main/java/ru/guseynovia/sirin/Config.kt
+              echo "::warning::DEAD_DROP_URLS not present in secrets.SIRIN_CONFIG_KT"
             fi
           else
+            if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+              echo "::error::SIRIN_CONFIG_KT secret is required for tagged releases!"
+              exit 1
+            fi
             cp apps/android/app/src/main/java/ru/guseynovia/sirin/Config.kt.template \
                apps/android/app/src/main/java/ru/guseynovia/sirin/Config.kt
-            echo "WARNING: SIRIN_CONFIG_KT not set, using template (VPN will not connect)"
+            echo "WARNING: SIRIN_CONFIG_KT not set, using template (dev build only)"
           fi
 
           # DebugHashes всегда из шаблона (пустой список)
@@ -114,9 +117,12 @@ jobs:
           mv apps/android/app/build/outputs/apk/direct/release/app-direct-release.apk \
              apps/android/app/build/outputs/apk/direct/release/sirin-${TAG_NAME}.apk
           
-          # Проверяем сертификат подписи через apksigner (если доступен в PATH)
+          # Проверяем сертификат подписи через apksigner (fail-fast)
           if command -v apksigner >/dev/null 2>&1; then
-            apksigner verify --print-certs apps/android/app/build/outputs/apk/direct/release/sirin-${TAG_NAME}.apk || true
+            apksigner verify --print-certs apps/android/app/build/outputs/apk/direct/release/sirin-${TAG_NAME}.apk
+          elif [ -n "$ANDROID_HOME" ]; then
+            APKSIGNER_BIN=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+            [ -n "$APKSIGNER_BIN" ] && "$APKSIGNER_BIN" verify --print-certs apps/android/app/build/outputs/apk/direct/release/sirin-${TAG_NAME}.apk
           fi
 
           # Вычисляем SHA-256 для проверки целостности при самообновлении
@@ -128,11 +134,14 @@ jobs:
           # Подписываем checksums.txt приватным GPG-ключом автора
           if [ -n "$GPG_PRIVATE_KEY" ]; then
             echo "$GPG_PRIVATE_KEY" | gpg --batch --yes --import
-            gpg --batch --yes --pinentry-mode loopback \
-                --passphrase "$GPG_PASSPHRASE" \
+            printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+                --passphrase-fd 0 \
                 --detach-sign --armor checksums.txt
             echo "Generated detached signature checksums.txt.asc:"
             cat checksums.txt.asc
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "::error::GPG_PRIVATE_KEY secret is required for tagged releases!"
+            exit 1
           else
             echo "WARNING: GPG_PRIVATE_KEY not set in secrets, skipping GPG detached signature"
           fi

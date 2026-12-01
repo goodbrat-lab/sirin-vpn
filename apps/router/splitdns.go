@@ -91,8 +91,10 @@ type SplitDomainDNSServer struct {
 	udpLn   *net.UDPConn
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
+	sem     chan struct{}
 	mu      sync.Mutex
 	known   map[string]time.Time
+	nftMu   sync.Mutex
 }
 
 func NewSplitDomainDNSServer(port int, mode string, domains []string) *SplitDomainDNSServer {
@@ -116,6 +118,7 @@ func NewSplitDomainDNSServer(port int, mode string, domains []string) *SplitDoma
 		port:    port,
 		mode:    mode,
 		domains: clean,
+		sem:     make(chan struct{}, 64),
 		known:   make(map[string]time.Time),
 	}
 }
@@ -164,7 +167,19 @@ func (s *SplitDomainDNSServer) loop(ctx context.Context) {
 			continue
 		}
 		q := append([]byte(nil), buf[:n]...)
-		go s.forward(ctx, q, from)
+		select {
+		case s.sem <- struct{}{}:
+			s.wg.Add(1)
+			go func() {
+				defer func() {
+					<-s.sem
+					s.wg.Done()
+				}()
+				s.forward(ctx, q, from)
+			}()
+		default:
+			// Перегрузка DNS-форвардера — отбрасываем лишний запрос, чтобы не плодить горутины
+		}
 	}
 }
 
@@ -203,6 +218,13 @@ func (s *SplitDomainDNSServer) addToSet(ips []net.IP) {
 	now := time.Now()
 	var fresh []string
 	s.mu.Lock()
+	if len(s.known) > 512 {
+		for k, exp := range s.known {
+			if now.After(exp) {
+				delete(s.known, k)
+			}
+		}
+	}
 	for _, ip := range ips {
 		ip4 := ip.To4()
 		if ip4 == nil {
@@ -224,6 +246,8 @@ func (s *SplitDomainDNSServer) addToSet(ips []net.IP) {
 	for _, ip := range fresh {
 		withTO = append(withTO, ip+" timeout 1h")
 	}
+	s.nftMu.Lock()
+	defer s.nftMu.Unlock()
 	_ = exec.Command("nft", "delete", "element", "ip", "sirin", "split_domain_cidrs", "{ "+strings.Join(fresh, ", ")+" }").Run()
 	_ = exec.Command("nft", "add", "element", "ip", "sirin", "split_domain_cidrs", "{ "+strings.Join(withTO, ", ")+" }").Run()
 }

@@ -74,14 +74,41 @@ object TrustedWifi {
                     ?.plus(".1")
                 ?: return null
 
+            val prefixLen = lp.linkAddresses
+                .firstOrNull { it.address is Inet4Address }
+                ?.prefixLength
+                ?: 24
+
             val dns = lp.dnsServers
                 .filterIsInstance<Inet4Address>()
                 .mapNotNull { it.hostAddress }
                 .sorted()
                 .joinToString(",")
 
-            val id = "wifi:$gw|$dns"
-            val label = "Wi-Fi ($gw)"
+            val wifiCaps = cm.getNetworkCapabilities(wifiNet)
+            val wifiToken = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                val info = wifiCaps?.transportInfo as? android.net.wifi.WifiInfo
+                val ssid = info?.ssid?.trim('"').orEmpty()
+                val bssid = info?.bssid.orEmpty()
+                when {
+                    bssid.isNotEmpty() && bssid != "02:00:00:00:00:00" -> bssid.lowercase()
+                    ssid.isNotEmpty() && ssid != "<unknown ssid>" -> ssid
+                    else -> ""
+                }
+            } else ""
+
+            val genericGw = gw == "192.168.1.1" || gw == "192.168.0.1"
+            val id = if (wifiToken.isNotEmpty()) {
+                "wifi:$gw/$prefixLen|$dns|$wifiToken"
+            } else {
+                "wifi:$gw/$prefixLen|$dns"
+            }
+            val label = when {
+                wifiToken.isNotEmpty() -> "Wi-Fi ($wifiToken · $gw)"
+                genericGw && dns.isEmpty() -> "Wi-Fi ($gw · общий роутер без DNS)"
+                genericGw -> "Wi-Fi ($gw · $dns)"
+                else -> "Wi-Fi ($gw)"
+            }
             id to label
         } catch (_: Throwable) {
             null
@@ -91,7 +118,22 @@ object TrustedWifi {
     fun isOnTrustedWifi(ctx: Context): Boolean {
         if (!enabled.value || saved.value.isEmpty()) return false
         val fp = currentWifiFingerprint(ctx) ?: return false
-        return fp.first in saved.value
+        val id = fp.first
+        // Защита от ложных срабатываний на типовых кафе-роутерах (192.168.1.1 / 192.168.0.1) без DNS и BSSID/SSID.
+        val body = id.removePrefix("wifi:")
+        val parts = body.split("|")
+        val gwPrefix = parts.getOrNull(0).orEmpty()
+        val dns = parts.getOrNull(1).orEmpty()
+        val token = parts.getOrNull(2).orEmpty()
+        if (token.isEmpty() && dns.isEmpty() && (gwPrefix.startsWith("192.168.1.1/") || gwPrefix.startsWith("192.168.0.1/"))) {
+            return false
+        }
+        if (id in saved.value) return true
+        // Совместимость со старым форматом "wifi:gw|dns" для уже сохранённых сетей
+        val legacyGw = gwPrefix.substringBefore('/')
+        val legacyId = "wifi:$legacyGw|$dns"
+        return (dns.isNotEmpty() || (!legacyGw.startsWith("192.168.1.") && !legacyGw.startsWith("192.168.0."))) &&
+            legacyId in saved.value
     }
 
     /** Запоминает текущий Wi-Fi. Возвращает подпись сети или null, если нет Wi-Fi. */

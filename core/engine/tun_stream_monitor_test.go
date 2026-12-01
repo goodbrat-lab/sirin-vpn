@@ -103,3 +103,26 @@ func TestStreamMonitorNoStallAfterLargeTransfer(t *testing.T) {
 		t.Fatalf("монитор не должен срабатывать как 16KB stall после передачи > 64 КБ")
 	}
 }
+
+func TestStreamMonitorEscalatesOnMidResponse16KBStall(t *testing.T) {
+	var escalated atomic.Bool
+	m := newStreamMonitorWithMin(16*1024, func() {
+		escalated.Store(true)
+	})
+	defer m.Close()
+
+	// Реальный сценарий ТСПУ: клиент шлёт HTTP GET, сервер отдаёт первые ~16 КБ ответа,
+	// и затем поток замирает на 0 Б/с (без повторных запросов от клиента).
+	m.AddClientBytes(512)
+	time.Sleep(30 * time.Millisecond)
+	m.AddServerBytes(16 * 1024)
+
+	deadline := time.Now().Add(5500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if escalated.Load() {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("монитор обязан был детектировать заморозку посередине ответа после 16 КБ!")
+}

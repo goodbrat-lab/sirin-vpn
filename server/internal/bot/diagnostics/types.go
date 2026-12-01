@@ -66,6 +66,7 @@ type Dependencies struct {
 	Releases   ReleaseProvider
 	TCPProbe   TCPProber
 	IsAdmin    bool
+	AdminToken string
 }
 
 // DiagnosticReport итоговый отчёт диагностики.

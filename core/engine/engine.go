@@ -189,7 +189,9 @@ func Connect(gateway string, cachedFallback string, ladder *Ladder, password str
 	// Слушатель назначается только успешной сессии. О неудаче лестницы
 	// приложение узнаёт по возвращённой ошибке, извещать его вторично
 	// незачем — иначе на один провал придут два сообщения.
+	s.mu.Lock()
 	s.listener = listener
+	s.mu.Unlock()
 	return addr, nil
 }
 
@@ -208,11 +210,15 @@ func clearCurrent(s *session) {
 // Пусто, если сессии нет. Приложение запоминает его для этой сети.
 func Winner() string {
 	mu.Lock()
-	defer mu.Unlock()
-	if current == nil {
+	s := current
+	mu.Unlock()
+	if s == nil {
 		return ""
 	}
-	return current.winner
+	s.mu.Lock()
+	w := s.winner
+	s.mu.Unlock()
+	return w
 }
 
 // ResolvedVia — как был получен адрес шлюза у ПОСЛЕДНЕГО Connect: "DoH",

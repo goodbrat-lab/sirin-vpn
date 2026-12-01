@@ -5,8 +5,13 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -153,5 +158,32 @@ func dialOne(ctx context.Context, cfg *RealityConfig, sni string) (net.Conn, err
 		return nil, fmt.Errorf("utls reality handshake: %w", err)
 	}
 
+	if err := VerifyRealityCert(uConn.ConnectionState().PeerCertificates, authKey); err != nil {
+		_ = uConn.Close()
+		return nil, err
+	}
+
 	return uConn, nil
+}
+
+// ErrRealityUnauthentic возвращается, если сервер не подтвердил владение приватным ключом REALITY
+// (например, при активном MITM или перенаправлении на реальный маскировочный домен dest).
+var ErrRealityUnauthentic = errors.New("reality: server certificate failed HMAC authentication")
+
+// VerifyRealityCert проверяет временный Ed25519-сертификат сервера Xray REALITY:
+// подпись листового сертификата обязана совпадать с HMAC-SHA512(authKey, ed25519PublicKey).
+func VerifyRealityCert(certs []*x509.Certificate, authKey []byte) error {
+	if len(certs) == 0 || certs[0] == nil {
+		return fmt.Errorf("%w: empty peer certificates", ErrRealityUnauthentic)
+	}
+	pub, ok := certs[0].PublicKey.(ed25519.PublicKey)
+	if !ok || len(pub) != ed25519.PublicKeySize {
+		return fmt.Errorf("%w: leaf cert is not Ed25519 (fallback or MITM)", ErrRealityUnauthentic)
+	}
+	mac := hmac.New(sha512.New, authKey)
+	mac.Write(pub)
+	if !hmac.Equal(mac.Sum(nil), certs[0].Signature) {
+		return fmt.Errorf("%w: signature HMAC mismatch", ErrRealityUnauthentic)
+	}
+	return nil
 }

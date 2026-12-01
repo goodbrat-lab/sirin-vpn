@@ -182,7 +182,7 @@ fun SplitScreen(
                     if (r.icon != null) {
                         Image(
                             bitmap = r.icon,
-                            contentDescription = null,
+                            contentDescription = "Значок ${r.label}",
                             modifier = Modifier.size(36.dp),
                         )
                     }

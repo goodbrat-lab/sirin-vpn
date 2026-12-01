@@ -38,10 +38,10 @@ var DefaultVLESSSNIPool = []string{
 }
 
 const (
-	defaultVLESSPBK  = "bMDgBlmM7-KUEPbnuqll6ObqzDTVhh_aXeAfsc3N3A4"
-	defaultVLESSSID  = "8283f99ec6a0f52e"
-	defaultXHTTPSID  = "a4b2c1d3e5f67890"
-	defaultXHTTPPath = "/s1r1nxhttp2026k"
+	defaultVLESSPBK  = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	defaultVLESSSID  = "0000000000000001"
+	defaultXHTTPSID  = "0000000000000002"
+	defaultXHTTPPath = "/api/v2/stream"
 )
 
 func (c *Config) effectiveVLESSPBK() string {
@@ -125,6 +125,9 @@ func (c *Config) Validate() error {
 	}
 	if c.AdminToken == "" {
 		return fmt.Errorf("admin_token обязателен")
+	}
+	if c.VLESSEnabled && (c.VLESSPBK == "" || c.VLESSSID == "") {
+		return fmt.Errorf("при vless_enabled=true обязательны vless_pbk и vless_sid")
 	}
 	return nil
 }

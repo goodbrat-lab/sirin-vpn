@@ -71,6 +71,24 @@ object UpdateChecker {
     val downloadProgress = mutableFloatStateOf(0f)
     val isDownloading = mutableStateOf(false)
 
+    @Volatile
+    private var downloadCancelled = false
+
+    @Volatile
+    private var activeDownloadConn: HttpURLConnection? = null
+
+    fun cancelDownload() {
+        downloadCancelled = true
+        try {
+            activeDownloadConn?.disconnect()
+        } catch (_: Throwable) {}
+        activeDownloadConn = null
+        isDownloading.value = false
+        downloadProgress.floatValue = 0f
+        status.value = CheckStatus.Idle
+        TunnelLog.add("UpdateChecker: загрузка обновления отменена пользователем")
+    }
+
     /**
      * Сравнение семантических версий (major.minor.patch).
      * Возвращает true, если remote новее local.
@@ -298,72 +316,99 @@ object UpdateChecker {
      */
     fun startDownloadAndInstall(context: Context, release: ReleaseInfo) {
         if (isDownloading.value) return
+        downloadCancelled = false
         isDownloading.value = true
         downloadProgress.floatValue = 0f
 
         val appCtx = context.applicationContext
 
         thread(name = "sirin-apk-downloader") {
+            val updatesDir = appCtx.getExternalFilesDir("updates") ?: File(appCtx.cacheDir, "updates")
+            if (!updatesDir.exists()) updatesDir.mkdirs()
+            val targetFile = File(updatesDir, release.fileName)
             try {
-                val updatesDir = appCtx.getExternalFilesDir("updates") ?: File(appCtx.cacheDir, "updates")
-                if (!updatesDir.exists()) updatesDir.mkdirs()
-
-                val targetFile = File(updatesDir, release.fileName)
                 if (targetFile.exists()) targetFile.delete()
 
                 TunnelLog.add("Скачивание APK: ${release.downloadUrl}")
 
                 var currentUrl = release.downloadUrl
-                var conn: HttpURLConnection? = null
+                var finalConn: HttpURLConnection? = null
                 var redirects = 0
 
                 // Поддержка перенаправлений (302 Found) на GitHub CDN
                 while (redirects < 5) {
+                    if (downloadCancelled) {
+                        throw IllegalStateException("Загрузка отменена")
+                    }
+                    if (!currentUrl.startsWith("https://", ignoreCase = true)) {
+                        throw IllegalStateException("Небезопасный URL перенаправления: $currentUrl")
+                    }
                     val url = URL(currentUrl)
-                    conn = (url.openConnection() as HttpURLConnection).apply {
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = TIMEOUT_MS
                         readTimeout = 30_000
                         setRequestProperty("User-Agent", "Sirin-Android-Client")
                         instanceFollowRedirects = false
                     }
+                    activeDownloadConn = conn
                     val code = conn.responseCode
                     if (code == HttpURLConnection.HTTP_MOVED_PERM ||
                         code == HttpURLConnection.HTTP_MOVED_TEMP ||
                         code == 307 || code == 308) {
-                        currentUrl = conn.getHeaderField("Location")
+                        val loc = conn.getHeaderField("Location")
                         conn.disconnect()
+                        if (loc.isNullOrBlank()) {
+                            throw IllegalStateException("Пустой заголовок Location при HTTP $code")
+                        }
+                        currentUrl = loc
                         redirects++
                     } else if (code == HttpURLConnection.HTTP_OK) {
+                        finalConn = conn
                         break
                     } else {
+                        conn.disconnect()
                         throw IllegalStateException("HTTP $code")
                     }
                 }
 
-                val finalConn = conn ?: throw IllegalStateException("Не удалось установить соединение")
+                if (finalConn == null) {
+                    throw IllegalStateException("Превышен лимит перенаправлений")
+                }
                 val totalLength = finalConn.contentLengthLong.let { if (it > 0) it else release.sizeBytes }
 
-                finalConn.inputStream.use { input ->
-                    FileOutputStream(targetFile).use { output ->
-                        val buffer = ByteArray(16 * 1024)
-                        var bytesRead: Int
-                        var totalRead = 0L
+                try {
+                    finalConn.inputStream.use { input ->
+                        FileOutputStream(targetFile).use { output ->
+                            val buffer = ByteArray(16 * 1024)
+                            var bytesRead: Int
+                            var totalRead = 0L
 
-                        while (input.read(buffer).also { bytesRead = it } != -1) {
-                            output.write(buffer, 0, bytesRead)
-                            totalRead += bytesRead
-                            if (totalLength > 0) {
-                                val progress = totalRead.toFloat() / totalLength.toFloat()
-                                downloadProgress.floatValue = progress
-                                val currMb = totalRead / (1024f * 1024f)
-                                val allMb = totalLength / (1024f * 1024f)
-                                status.value = CheckStatus.Downloading(progress, currMb, allMb)
+                            while (input.read(buffer).also { bytesRead = it } != -1) {
+                                if (downloadCancelled) {
+                                    throw IllegalStateException("Загрузка отменена")
+                                }
+                                output.write(buffer, 0, bytesRead)
+                                totalRead += bytesRead
+                                if (totalLength > 0) {
+                                    val progress = totalRead.toFloat() / totalLength.toFloat()
+                                    downloadProgress.floatValue = progress
+                                    val currMb = totalRead / (1024f * 1024f)
+                                    val allMb = totalLength / (1024f * 1024f)
+                                    status.value = CheckStatus.Downloading(progress, currMb, allMb)
+                                }
                             }
                         }
                     }
+                } finally {
+                    activeDownloadConn = null
+                    finalConn.disconnect()
                 }
-                finalConn.disconnect()
+
+                if (downloadCancelled) {
+                    targetFile.delete()
+                    return@thread
+                }
 
                 TunnelLog.add("APK скачан: ${targetFile.absolutePath} (${targetFile.length()} байт)")
 
@@ -392,11 +437,15 @@ object UpdateChecker {
                     verifyGpgSignature(release.checksumsData, release.signatureData, pkIn)
                 }
 
-                if (gpgValid) {
-                    TunnelLog.add("UpdateChecker: GPG-подпись checksums.txt успешно подтверждена ключом автора")
-                } else {
-                    TunnelLog.add("UpdateChecker: предупреждение: GPG-проверка не пройдена на данном устройстве, валидация продолжится через цифровой сертификат APK")
+                if (!gpgValid) {
+                    targetFile.delete()
+                    val err = "Ошибка безопасности: GPG-подпись checksums.txt недействительна"
+                    TunnelLog.add("UpdateChecker: $err")
+                    status.value = CheckStatus.Error(err)
+                    isDownloading.value = false
+                    return@thread
                 }
+                TunnelLog.add("UpdateChecker: GPG-подпись checksums.txt успешно подтверждена ключом автора")
 
                 // 2. ШАГ 2: Проверка контрольной суммы SHA-256 скачанного APK (из подтверждённого checksums.txt)
                 if (release.expectedSha256 != null) {
@@ -438,9 +487,13 @@ object UpdateChecker {
                 installApk(appCtx, targetFile)
 
             } catch (e: Throwable) {
-                TunnelLog.add("Ошибка скачивания APK: ${e.message}")
+                activeDownloadConn = null
+                targetFile.delete()
                 isDownloading.value = false
-                status.value = CheckStatus.Error("Сбой загрузки: ${e.message}")
+                if (!downloadCancelled) {
+                    TunnelLog.add("Ошибка скачивания APK: ${e.message}")
+                    status.value = CheckStatus.Error("Сбой загрузки: ${e.message}")
+                }
             }
         }
     }

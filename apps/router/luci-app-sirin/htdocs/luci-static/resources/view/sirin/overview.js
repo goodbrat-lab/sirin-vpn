@@ -18,7 +18,7 @@ var callGetConfig = rpc.declare({
 var callSetConfig = rpc.declare({
 	object: 'sirin',
 	method: 'set_config',
-	params: ['gateway', 'password', 'device_id', 'ru_direct', 'tun_mtu', 'kill_switch', 'normalize_ttl', 'target_ttl', 'intercept_dns', 'block_dot', 'dead_drop_urls'],
+	params: ['gateway', 'password', 'device_id', 'ru_direct', 'tun_mtu', 'kill_switch', 'normalize_ttl', 'ttl_mode', 'target_ttl', 'intercept_dns', 'block_dot', 'block_doh', 'stun_via_vpn', 'dead_drop_urls'],
 	expect: {}
 });
 
@@ -77,6 +77,26 @@ var callSetPSNProxyConfig = rpc.declare({
 	object: 'sirin',
 	method: 'set_psn_proxy_config',
 	params: ['enabled', 'type', 'host', 'port', 'username', 'password', 'via', 'include_downloads'],
+	expect: {}
+});
+
+var callGetServiceProxyConfig = rpc.declare({
+	object: 'sirin',
+	method: 'get_service_proxy_config',
+	expect: {}
+});
+
+var callSetServiceProxyConfig = rpc.declare({
+	object: 'sirin',
+	method: 'set_service_proxy_config',
+	params: ['enabled', 'services', 'type', 'host', 'port', 'username', 'password', 'via', 'fallback', 'domains', 'exclude_domains', 'include_downloads'],
+	expect: {}
+});
+
+var callSetAllConfig = rpc.declare({
+	object: 'sirin',
+	method: 'set_all_config',
+	params: ['config', 'split', 'antidpi', 'force_vpn', 'whitelist', 'service_proxy'],
 	expect: {}
 });
 
@@ -190,6 +210,21 @@ function formatTransportHuman(tr) {
 	return u;
 }
 
+function clearEl(el) {
+	while (el.firstChild) el.removeChild(el.firstChild);
+}
+
+function setElContent(el, child) {
+	clearEl(el);
+	if (Array.isArray(child)) {
+		for (var i = 0; i < child.length; i++) {
+			if (child[i] != null) el.appendChild(child[i]);
+		}
+	} else if (child != null) {
+		el.appendChild(child);
+	}
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
@@ -200,7 +235,7 @@ return view.extend({
 			callGetAntiDPIConfig().catch(function() { return {}; }),
 			callGetWhitelistConfig().catch(function() { return {}; }),
 			callGetForceVPNConfig().catch(function() { return {}; }),
-			callGetPSNProxyConfig().catch(function() { return {}; })
+			callGetServiceProxyConfig().catch(function() { return callGetPSNProxyConfig().catch(function() { return {}; }); })
 		]);
 	},
 
@@ -221,8 +256,14 @@ return view.extend({
 		} catch (e) {}
 
 		var hasUnsavedChanges = false;
+		window.addEventListener('beforeunload', function(e) {
+			if (hasUnsavedChanges) {
+				e.preventDefault();
+				e.returnValue = '';
+			}
+		});
 		var saveBanner = E('div', {
-			style: 'position: sticky; bottom: 12px; z-index: 50; background: #1a2433; color: #fff; padding: 12px 18px; border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.25); display: flex; align-items: center; justify-content: space-between; margin-top: 16px; border: 1px solid #2b4c7e;'
+			style: 'position: sticky; bottom: 12px; z-index: 50; background: #1a2433; color: #fff; padding: 12px 18px; border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.25); display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-top: 16px; border: 1px solid #2b4c7e;'
 		});
 
 		var saveBannerText = E('span', { style: 'font-size: 13px; font-weight: bold;' },
@@ -248,7 +289,7 @@ return view.extend({
 				E('table', { class: 'table', style: 'margin: 10px 0;' }, [
 					E('tr', { class: 'tr' }, [
 						E('td', { class: 'td', style: 'width: 35%; font-weight: bold;' }, 'Текущая версия:'),
-						E('td', { class: 'td' }, info.current_version || '2.1.0')
+						E('td', { class: 'td' }, info.current_version || '2.3.0')
 					]),
 					E('tr', { class: 'tr' }, [
 						E('td', { class: 'td', style: 'font-weight: bold;' }, 'Новая версия:'),
@@ -259,7 +300,7 @@ return view.extend({
 						E('td', { class: 'td' }, (info.arch || 'arm64') + ' (' + (info.pkg_mgr || 'opkg') + ')')
 					])
 				]),
-				info.release_notes ? E('div', { style: 'background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 4px; padding: 8px; margin: 10px 0; max-height: 120px; overflow-y: auto; font-size: 12px;' }, [
+				info.release_notes ? E('div', { style: 'background: var(--background-color-low, #f8f9fa); border: 1px solid var(--border-color-medium, #e9ecef); border-radius: 4px; padding: 8px; margin: 10px 0; max-height: 120px; overflow-y: auto; font-size: 12px;' }, [
 					E('strong', {}, 'Что нового:'),
 					E('p', { style: 'margin: 4px 0 0 0;' }, info.release_notes)
 				]) : E('span', {}),
@@ -281,16 +322,19 @@ return view.extend({
 
 					return callUpgrade(info.asset_url).then(function(res) {
 						if (!res || !res.ok) {
-							progressDiv.innerHTML = '<div style="color: #d9534f; font-size: 15px; font-weight: bold; margin-bottom: 8px;">✗ Ошибка обновления</div>' +
-								'<p style="word-break: break-all;">' + ((res && res.error) || 'Неизвестная ошибка') + '</p>';
+							setElContent(progressDiv, [
+								E('div', { style: 'color: #d9534f; font-size: 15px; font-weight: bold; margin-bottom: 8px;' }, '✗ Ошибка обновления'),
+								E('p', { style: 'word-break: break-all;' }, (res && res.error) || 'Неизвестная ошибка')
+							]);
 							btnCancel.disabled = false;
 							btnCancel.textContent = 'Закрыть';
 							return;
 						}
 						if (!res.started) {
-							progressDiv.innerHTML = '<div style="color: #28a745; font-size: 16px; font-weight: bold; margin-bottom: 8px;">✓ ' +
-								(res.message || 'Обновление успешно установлено!') + '</div>' +
-								'<p>Обновление страницы через 3 секунды...</p>';
+							setElContent(progressDiv, [
+								E('div', { style: 'color: #28a745; font-size: 16px; font-weight: bold; margin-bottom: 8px;' }, '✓ ' + (res.message || 'Обновление успешно установлено!')),
+								E('p', {}, 'Обновление страницы через 3 секунды...')
+							]);
 							setTimeout(function() { location.reload(); }, 3000);
 							return;
 						}
@@ -299,21 +343,26 @@ return view.extend({
 						function pollStatus() {
 							pollCount++;
 							if (pollCount > 90) {
-								progressDiv.innerHTML = '<div style="color: #d9534f; font-size: 15px; font-weight: bold; margin-bottom: 8px;">✗ Превышено время ожидания</div>' +
-									'<p>Обновление заняло слишком много времени. Проверьте доступность GitHub на роутере.</p>';
+								setElContent(progressDiv, [
+									E('div', { style: 'color: #d9534f; font-size: 15px; font-weight: bold; margin-bottom: 8px;' }, '✗ Превышено время ожидания'),
+									E('p', {}, 'Обновление заняло слишком много времени. Проверьте доступность GitHub на роутере.')
+								]);
 								btnCancel.disabled = false;
 								btnCancel.textContent = 'Закрыть';
 								return;
 							}
 							callUpgradeStatus().then(function(st) {
 								if (st && st.state === 'done') {
-									progressDiv.innerHTML = '<div style="color: #28a745; font-size: 16px; font-weight: bold; margin-bottom: 8px;">✓ ' +
-										(st.message || 'Обновление успешно установлено!') + '</div>' +
-										'<p>Обновление страницы через 3 секунды...</p>';
+									setElContent(progressDiv, [
+										E('div', { style: 'color: #28a745; font-size: 16px; font-weight: bold; margin-bottom: 8px;' }, '✓ ' + (st.message || 'Обновление успешно установлено!')),
+										E('p', {}, 'Обновление страницы через 3 секунды...')
+									]);
 									setTimeout(function() { location.reload(); }, 3000);
 								} else if (st && st.state === 'error') {
-									progressDiv.innerHTML = '<div style="color: #d9534f; font-size: 15px; font-weight: bold; margin-bottom: 8px;">✗ Ошибка обновления</div>' +
-										'<p style="word-break: break-all;">' + (st.error || 'Неизвестная ошибка') + '</p>';
+									setElContent(progressDiv, [
+										E('div', { style: 'color: #d9534f; font-size: 15px; font-weight: bold; margin-bottom: 8px;' }, '✗ Ошибка обновления'),
+										E('p', { style: 'word-break: break-all;' }, st.error || 'Неизвестная ошибка')
+									]);
 									btnCancel.disabled = false;
 									btnCancel.textContent = 'Закрыть';
 								} else {
@@ -326,8 +375,10 @@ return view.extend({
 						}
 						setTimeout(pollStatus, 1500);
 					}).catch(function(e) {
-						progressDiv.innerHTML = '<div style="color: #d9534f; font-size: 15px; font-weight: bold; margin-bottom: 8px;">✗ Ошибка запроса</div>' +
-							'<p>' + (e.message || 'Ошибка RPC') + '</p>';
+						setElContent(progressDiv, [
+							E('div', { style: 'color: #d9534f; font-size: 15px; font-weight: bold; margin-bottom: 8px;' }, '✗ Ошибка запроса'),
+							E('p', {}, (e && e.message) || 'Ошибка RPC')
+						]);
 						btnCancel.disabled = false;
 						btnCancel.textContent = 'Закрыть';
 					});
@@ -355,7 +406,7 @@ return view.extend({
 				return callCheckUpdate().then(function(res) {
 					btnCheckUpdate.disabled = false;
 					if (!res || !res.ok) {
-						updateStatusSpan.innerHTML = '<span style="color:#d9534f; margin-left:6px;">✗ ' + ((res && res.error) || 'Ошибка проверки') + '</span>';
+						setElContent(updateStatusSpan, E('span', { style: 'color:#d9534f; margin-left:6px;' }, '✗ ' + ((res && res.error) || 'Ошибка проверки')));
 						return;
 					}
 					if (res.update_available) {
@@ -364,16 +415,17 @@ return view.extend({
 							style: 'margin-left: 8px; padding: 2px 8px; font-size: 12px;',
 							click: function() { showUpgradeModal(res); }
 						}, 'Обновить до ' + (res.tag || ('v' + res.latest_version)));
-						updateStatusSpan.innerHTML = '';
-						updateStatusSpan.appendChild(E('span', { style: 'color:#28a745; font-weight:bold; margin-left:6px;' }, 'Доступна v' + res.latest_version));
-						updateStatusSpan.appendChild(btnDoUpgrade);
+						setElContent(updateStatusSpan, [
+							E('span', { style: 'color:#28a745; font-weight:bold; margin-left:6px;' }, 'Доступна v' + res.latest_version),
+							btnDoUpgrade
+						]);
 					} else {
-						updateStatusSpan.innerHTML = '<span style="color:#28a745; margin-left:6px; font-weight:bold;">✓ Установлена последняя версия (' + res.current_version + ')</span>';
-						setTimeout(function() { updateStatusSpan.innerHTML = ''; }, 6000);
+						setElContent(updateStatusSpan, E('span', { style: 'color:#28a745; margin-left:6px; font-weight:bold;' }, '✓ Установлена последняя версия (' + res.current_version + ')'));
+						setTimeout(function() { clearEl(updateStatusSpan); }, 6000);
 					}
 				}).catch(function(e) {
 					btnCheckUpdate.disabled = false;
-					updateStatusSpan.innerHTML = '<span style="color:#d9534f; margin-left:6px;">✗ ' + (e.message || 'Ошибка RPC') + '</span>';
+					setElContent(updateStatusSpan, E('span', { style: 'color:#d9534f; margin-left:6px;' }, '✗ ' + ((e && e.message) || 'Ошибка RPC')));
 				});
 			}
 		}, 'Проверить обновления');
@@ -390,18 +442,21 @@ return view.extend({
 		}, status.transport ? formatTransportHuman(status.transport) : '—');
 
 		var uptimeNode = E('span', { id: 'sirin-uptime' }, formatUptime(status.uptime_sec));
-		var versionNode = E('span', { id: 'sirin-version', style: 'font-weight: bold;' }, status.version || '2.1.0');
+		var versionNode = E('span', { id: 'sirin-version', style: 'font-weight: bold;' }, status.version || '2.3.0');
+		var actionInFlight = false;
 
 		var btnStart = E('button', {
 			class: 'btn cbi-button cbi-button-action',
 			style: 'margin-right: 6px;',
 			click: function() {
+				actionInFlight = true;
 				btnStart.disabled = true;
 				return callStart().then(function(res) {
+					actionInFlight = false;
 					if (res && res.ok) ui.addNotification(null, E('p', {}, 'Защита Sirin VPN включена'), 'info');
 					else ui.addNotification(null, E('p', {}, (res && res.error) || 'Ошибка запуска'), 'error');
 					updateStatusView();
-				}).catch(function() { updateStatusView(); });
+				}).catch(function() { actionInFlight = false; updateStatusView(); });
 			}
 		}, '▶ Включить защиту');
 
@@ -409,12 +464,14 @@ return view.extend({
 			class: 'btn cbi-button cbi-button-reset',
 			style: 'margin-right: 6px;',
 			click: function() {
+				actionInFlight = true;
 				btnStop.disabled = true;
 				return callStop().then(function(res) {
+					actionInFlight = false;
 					if (res && res.ok) ui.addNotification(null, E('p', {}, 'Служба Sirin VPN остановлена'), 'info');
 					else ui.addNotification(null, E('p', {}, (res && res.error) || 'Ошибка остановки'), 'error');
 					updateStatusView();
-				}).catch(function() { updateStatusView(); });
+				}).catch(function() { actionInFlight = false; updateStatusView(); });
 			}
 		}, '■ Остановить');
 
@@ -422,12 +479,14 @@ return view.extend({
 			class: 'btn cbi-button cbi-button-apply',
 			style: 'margin-right: 6px;',
 			click: function() {
+				actionInFlight = true;
 				btnRestart.disabled = true;
 				return callRestart().then(function(res) {
+					actionInFlight = false;
 					if (res && res.ok) ui.addNotification(null, E('p', {}, 'Служба Sirin VPN перезапущена'), 'info');
 					else ui.addNotification(null, E('p', {}, (res && res.error) || 'Ошибка перезапуска'), 'error');
 					updateStatusView();
-				}).catch(function() { updateStatusView(); });
+				}).catch(function() { actionInFlight = false; updateStatusView(); });
 			}
 		}, '↻ Перезапустить');
 
@@ -435,13 +494,15 @@ return view.extend({
 		var btnAutostart = E('button', {
 			class: 'btn cbi-button',
 			click: function() {
+				actionInFlight = true;
 				btnAutostart.disabled = true;
 				var act = currentStatus.enabled ? callDisable : callEnable;
 				var text = currentStatus.enabled ? 'отключен' : 'включен';
 				return act().then(function(res) {
+					actionInFlight = false;
 					if (res && res.ok) ui.addNotification(null, E('p', {}, 'Автозапуск при включении роутера ' + text), 'info');
 					updateStatusView();
-				}).catch(function() { updateStatusView(); });
+				}).catch(function() { actionInFlight = false; updateStatusView(); });
 			}
 		}, 'Автозапуск');
 
@@ -451,14 +512,16 @@ return view.extend({
 			statusBadge.className = isRunning ? 'label success' : 'label warning';
 			statusBadge.textContent = isRunning ? ('Защита активна (PID: ' + (currentStatus.pid || '—') + ')') : 'Защита остановлена';
 
-			versionNode.textContent = currentStatus.version || '2.1.0';
+			versionNode.textContent = currentStatus.version || '2.3.0';
 			transportNode.textContent = isRunning ? formatTransportHuman(currentStatus.transport) : '—';
 			uptimeNode.textContent = isRunning ? formatUptime(currentStatus.uptime_sec) : '—';
 
-			btnStart.disabled = isRunning;
-			btnStop.disabled = !isRunning;
-			btnRestart.disabled = false;
-			btnAutostart.disabled = false;
+			if (!actionInFlight) {
+				btnStart.disabled = isRunning;
+				btnStop.disabled = !isRunning;
+				btnRestart.disabled = false;
+				btnAutostart.disabled = false;
+			}
 			btnAutostart.textContent = currentStatus.enabled ? '✓ Автозапуск включен' : 'Включить автозапуск';
 		}
 		applyStatus(status);
@@ -493,15 +556,16 @@ return view.extend({
 		var inGateway = E('input', {
 			class: 'cbi-input-text',
 			type: 'text',
+			style: 'max-width: 100%; box-sizing: border-box;',
 			placeholder: 'crp.guseynovia.ru',
 			value: config.gateway || 'crp.guseynovia.ru',
-			change: function() { markDirty(); }
+			input: function() { markDirty(); }
 		});
 
 		var inPassword = E('input', {
 			class: 'cbi-input-text',
 			type: 'password',
-			style: 'max-width: 340px;',
+			style: 'max-width: 100%; width: 340px; box-sizing: border-box;',
 			placeholder: 'Вставьте UUID-ключ из @sirin_crp_bot',
 			value: config.password || '',
 			input: function() { checkPasswordWarn(); markDirty(); }
@@ -576,11 +640,20 @@ return view.extend({
 			}
 		});
 
+		function syncSimpleOpSec() {
+			chkSimpleOpSec.checked = chkNormalizeTTL.checked && chkInterceptDNS.checked && chkBlockDoT.checked;
+		}
+
 		var chkNormalizeTTL = E('input', {
 			type: 'checkbox',
 			checked: ((config.normalize_ttl !== undefined ? !!config.normalize_ttl : true)) ? 'checked' : null,
-			change: function() { markDirty(); }
+			change: function() { syncSimpleOpSec(); markDirty(); }
 		});
+
+		var selTTLMode = E('select', { class: 'cbi-input-select', style: 'margin-left: 8px; max-width: 100%;', change: function() { markDirty(); } }, [
+			E('option', { value: 'fixed', selected: (config.ttl_mode !== 'preserve') ? 'selected' : null }, 'fixed (выравнивать)'),
+			E('option', { value: 'preserve', selected: (config.ttl_mode === 'preserve') ? 'selected' : null }, 'preserve (сохранять TTL ОС)')
+		]);
 
 		var inTargetTTL = E('input', {
 			class: 'cbi-input-text',
@@ -589,27 +662,39 @@ return view.extend({
 			max: '255',
 			style: 'width: 80px;',
 			value: config.target_ttl || 64,
-			change: function() { markDirty(); }
+			input: function() { markDirty(); }
 		});
 
 		var chkInterceptDNS = E('input', {
 			type: 'checkbox',
 			checked: ((config.intercept_dns !== undefined ? !!config.intercept_dns : true)) ? 'checked' : null,
-			change: function() { markDirty(); }
+			change: function() { syncSimpleOpSec(); markDirty(); }
 		});
 
 		var chkBlockDoT = E('input', {
 			type: 'checkbox',
 			checked: ((config.block_dot !== undefined ? !!config.block_dot : true)) ? 'checked' : null,
+			change: function() { syncSimpleOpSec(); markDirty(); }
+		});
+
+		var chkBlockDoH = E('input', {
+			type: 'checkbox',
+			checked: (!!config.block_doh) ? 'checked' : null,
+			change: function() { markDirty(); }
+		});
+
+		var chkStunViaVPN = E('input', {
+			type: 'checkbox',
+			checked: (!!config.stun_via_vpn) ? 'checked' : null,
 			change: function() { markDirty(); }
 		});
 
 		var txtDeadDrop = E('textarea', {
 			class: 'cbi-input-textarea',
 			rows: 3,
-			style: 'width: 100%; font-family: monospace;',
+			style: 'width: 100%; font-family: monospace; box-sizing: border-box;',
 			placeholder: 'https://disk.yandex.ru/d/...\nhttps://bucket.storage.yandexcloud.net/params.json',
-			change: function() { markDirty(); }
+			input: function() { markDirty(); }
 		}, (config.dead_drop_urls || []).join('\n'));
 
 		// Anti-DPI (Zapret 2) inputs
@@ -666,9 +751,16 @@ return view.extend({
 
 		// Force VPN (Geo-blocked services) inputs
 		var fvServices = forceVPN.services || ['ai', 'spotify', 'autodesk', 'adobe', 'jetbrains', 'figma', 'notion', 'canva', 'nvidia'];
+		var preservedFVCidrs = Array.isArray(forceVPN.cidrs) ? forceVPN.cidrs : [];
+		var preservedFVExtraServices = [];
+		for (var fi = 0; fi < fvServices.length; fi++) {
+			if (fvServices[fi] === 'dev' || fvServices[fi] === 'media' || fvServices[fi] === 'all') {
+				preservedFVExtraServices.push(fvServices[fi]);
+			}
+		}
 		function hasFvService(name) {
 			for (var i = 0; i < fvServices.length; i++) {
-				if (fvServices[i] === name) return true;
+				if (fvServices[i] === name || fvServices[i] === 'all') return true;
 			}
 			return false;
 		}
@@ -699,20 +791,46 @@ return view.extend({
 			change: function() { markDirty(); }
 		});
 
-		// PSN Proxy inputs
+		// Service Proxy inputs (PSN / Netflix / ChatGPT)
+		var spServices = Array.isArray(psnProxy.services) && psnProxy.services.length > 0 ? psnProxy.services : ['psn'];
+		function hasSpService(name) {
+			for (var i = 0; i < spServices.length; i++) {
+				if (spServices[i] === name) return true;
+			}
+			return false;
+		}
+		var preservedSPDomains = Array.isArray(psnProxy.domains) ? psnProxy.domains : [];
+		var preservedSPExcludes = Array.isArray(psnProxy.exclude_domains) ? psnProxy.exclude_domains : [];
+		var preservedSPFallback = psnProxy.fallback || 'vpn';
+
 		var chkPSNEnabled = E('input', {
 			type: 'checkbox',
 			checked: psnProxy.enabled ? 'checked' : null,
 			change: function() { markDirty(); }
 		});
-		var selPSNType = E('select', { class: 'cbi-input-select', change: function() { markDirty(); } }, [
+		var chkSvcPSN = E('input', {
+			type: 'checkbox',
+			checked: hasSpService('psn') ? 'checked' : null,
+			change: function() { markDirty(); }
+		});
+		var chkSvcNetflix = E('input', {
+			type: 'checkbox',
+			checked: hasSpService('netflix') ? 'checked' : null,
+			change: function() { markDirty(); }
+		});
+		var chkSvcChatGPT = E('input', {
+			type: 'checkbox',
+			checked: hasSpService('chatgpt') ? 'checked' : null,
+			change: function() { markDirty(); }
+		});
+		var selPSNType = E('select', { class: 'cbi-input-select', style: 'max-width: 100%;', change: function() { markDirty(); } }, [
 			E('option', { value: 'socks5', selected: (psnProxy.type !== 'http') ? 'selected' : null }, 'SOCKS5'),
 			E('option', { value: 'http', selected: (psnProxy.type === 'http') ? 'selected' : null }, 'HTTP(S) CONNECT')
 		]);
-		var inPSNHost = E('input', { type: 'text', class: 'cbi-input-text', style: 'width: 220px;', placeholder: '185.x.x.x', value: psnProxy.host || '', change: function() { markDirty(); } });
-		var inPSNPort = E('input', { type: 'number', class: 'cbi-input-text', style: 'width: 100px;', min: 1, max: 65535, placeholder: '8000', value: psnProxy.port || '', change: function() { markDirty(); } });
-		var inPSNUser = E('input', { type: 'text', class: 'cbi-input-text', style: 'width: 180px;', placeholder: 'логин', value: psnProxy.username || '', change: function() { markDirty(); } });
-		var inPSNPass = E('input', { type: 'password', class: 'cbi-input-text', style: 'width: 180px;', placeholder: 'пароль', value: psnProxy.password || '', change: function() { markDirty(); } });
+		var inPSNHost = E('input', { type: 'text', class: 'cbi-input-text', style: 'max-width: 100%; width: 220px; box-sizing: border-box;', placeholder: '185.x.x.x', value: psnProxy.host || '', input: function() { markDirty(); } });
+		var inPSNPort = E('input', { type: 'number', class: 'cbi-input-text', style: 'max-width: 100%; width: 100px; box-sizing: border-box;', min: 1, max: 65535, placeholder: '8000', value: psnProxy.port || '', input: function() { markDirty(); } });
+		var inPSNUser = E('input', { type: 'text', class: 'cbi-input-text', style: 'max-width: 100%; width: 180px; box-sizing: border-box;', placeholder: 'логин', value: psnProxy.username || '', input: function() { markDirty(); } });
+		var inPSNPass = E('input', { type: 'password', class: 'cbi-input-text', style: 'max-width: 100%; width: 180px; box-sizing: border-box;', placeholder: 'пароль', value: psnProxy.password || '', input: function() { markDirty(); } });
 		var chkPSNViaVPN = E('input', {
 			type: 'checkbox',
 			checked: (psnProxy.via === 'vpn') ? 'checked' : null,
@@ -962,12 +1080,12 @@ return view.extend({
 				var card = presetCards[k];
 				if (!card) continue;
 				if (k === active) {
-					card.style.border = '2px solid #0069d9';
-					card.style.background = '#f0f7ff';
+					card.style.border = '2px solid var(--primary, #0069d9)';
+					card.style.background = 'var(--background-color-medium, #f0f7ff)';
 					card.querySelector('.preset-badge').style.display = 'inline-block';
 				} else {
-					card.style.border = '1px solid #d8dee9';
-					card.style.background = '#ffffff';
+					card.style.border = '1px solid var(--border-color-medium, #d8dee9)';
+					card.style.background = 'var(--background-color-high, #ffffff)';
 					card.querySelector('.preset-badge').style.display = 'none';
 				}
 			}
@@ -979,20 +1097,20 @@ return view.extend({
 				style: 'display: none; margin-left: 8px; font-size: 11px; padding: 2px 8px; border-radius: 10px;'
 			}, '✓ Выбран');
 
-			var ul = E('ul', { style: 'margin: 8px 0 0 18px; padding: 0; font-size: 12px; color: #495057;' });
+			var ul = E('ul', { style: 'margin: 8px 0 0 18px; padding: 0; font-size: 12px; opacity: 0.85;' });
 			for (var i = 0; i < bullets.length; i++) {
 				ul.appendChild(E('li', { style: 'margin-bottom: 3px;' }, bullets[i]));
 			}
 
 			var card = E('div', {
-				style: 'border: 1px solid #d8dee9; border-radius: 8px; padding: 14px 16px; cursor: pointer; background: #fff; transition: all 0.15s ease;',
+				style: 'border: 1px solid var(--border-color-medium, #d8dee9); border-radius: 8px; padding: 14px 16px; cursor: pointer; background: var(--background-color-high, #fff); transition: all 0.15s ease;',
 				click: function() { applyPreset(id); }
 			}, [
-				E('div', { style: 'display: flex; align-items: center; justify-content: space-between;' }, [
-					E('strong', { style: 'font-size: 15px; color: #212529;' }, icon + ' ' + title),
+				E('div', { style: 'display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px;' }, [
+					E('strong', { style: 'font-size: 15px;' }, icon + ' ' + title),
 					badge
 				]),
-				E('div', { style: 'font-size: 12px; color: #6c757d; margin-top: 4px;' }, subtitle),
+				E('div', { style: 'font-size: 12px; opacity: 0.75; margin-top: 4px;' }, subtitle),
 				ul
 			]);
 			presetCards[id] = card;
@@ -1067,7 +1185,9 @@ return view.extend({
 			click: function() {
 				btnTestConn.disabled = true;
 				diagTrafficLights.style.display = 'block';
-				diagTrafficLights.innerHTML = '<div style="padding: 12px; background: #f8f9fa; border-radius: 6px;">⏳ <em>Проверяем маршруты до российских сайтов, Zapret 2 и зарубежного VPN...</em></div>';
+				setElContent(diagTrafficLights, E('div', { style: 'padding: 12px; background: var(--background-color-low, #f8f9fa); border-radius: 6px;' }, [
+					'⏳ ', E('em', {}, 'Проверяем маршруты до российских сайтов, Zapret 2 и зарубежного VPN...')
+				]));
 
 				return Promise.all([
 					callTestConnection(),
@@ -1083,17 +1203,17 @@ return view.extend({
 
 					function makeRow(dot, title, statusText, desc) {
 						return E('div', {
-							style: 'display: flex; align-items: flex-start; padding: 10px 12px; border: 1px solid #e2e8f0; border-radius: 6px; margin-bottom: 8px; background: #fff;'
+							style: 'display: flex; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--border-color-medium, #e2e8f0); border-radius: 6px; margin-bottom: 8px; background: var(--background-color-high, #fff);'
 						}, [
 							E('span', { style: 'font-size: 18px; margin-right: 12px; line-height: 1.2;' }, dot),
 							E('div', {}, [
-								E('div', { style: 'font-weight: bold; font-size: 14px; color: #212529;' }, title + ' — ' + statusText),
-								E('div', { style: 'font-size: 12px; color: #6c757d; margin-top: 2px;' }, desc)
+								E('div', { style: 'font-weight: bold; font-size: 14px;' }, title + ' — ' + statusText),
+								E('div', { style: 'font-size: 12px; opacity: 0.75; margin-top: 2px;' }, desc)
 							])
 						]);
 					}
 
-					diagTrafficLights.innerHTML = '';
+					clearEl(diagTrafficLights);
 					diagTrafficLights.appendChild(makeRow(
 						ruOk ? '🟢' : '🔵',
 						'1. Российские сайты и банки (Яндекс, Госуслуги)',
@@ -1134,7 +1254,7 @@ return view.extend({
 					}
 				}).catch(function(e) {
 					btnTestConn.disabled = false;
-					diagTrafficLights.innerHTML = '<p class="error">Ошибка проверки: ' + (e.message || 'RPC timeout') + '</p>';
+					setElContent(diagTrafficLights, E('p', { class: 'error' }, 'Ошибка проверки: ' + ((e && e.message) || 'RPC timeout')));
 				});
 			}
 		}, '🔍 Проверить работу всех направлений');
@@ -1147,7 +1267,7 @@ return view.extend({
 					var lines = (res && res.lines) ? res.lines.join('\n') : '';
 					var report = [
 						'=== Отчёт диагностики Sirin VPN Router ===',
-						'Версия: ' + (currentStatus.version || '2.1.0'),
+						'Версия: ' + (currentStatus.version || '2.3.0'),
 						'Статус: ' + (currentStatus.running ? 'Работает (PID ' + currentStatus.pid + ')' : 'Остановлен'),
 						'Транспорт: ' + (currentStatus.transport || '—'),
 						'Профиль: ' + detectActivePreset(),
@@ -1202,9 +1322,12 @@ return view.extend({
 					var mtu = parseInt(inTunMtu.value, 10) || 1280;
 					var ks = chkKillSwitch.checked;
 					var normTTL = chkNormalizeTTL.checked;
+					var ttlMode = selTTLMode.value || 'fixed';
 					var targTTL = parseInt(inTargetTTL.value, 10) || 64;
 					var intDNS = chkInterceptDNS.checked;
 					var blkDoT = chkBlockDoT.checked;
+					var blkDoH = chkBlockDoH.checked;
+					var stunVPN = chkStunViaVPN.checked;
 
 					if (!pw) {
 						ui.addNotification(null, E('p', {}, 'Укажите ваш Ключ доступа (UUID из бота @sirin_crp_bot) на вкладке «Главная»'), 'error');
@@ -1248,6 +1371,11 @@ return view.extend({
 						selectedFvServices.push('autodesk', 'adobe', 'jetbrains', 'figma', 'notion', 'canva', 'nvidia');
 					}
 					if (chkFVPlayStation.checked) selectedFvServices.push('playstation');
+					for (var px = 0; px < preservedFVExtraServices.length; px++) {
+						if (selectedFvServices.indexOf(preservedFVExtraServices[px]) === -1) {
+							selectedFvServices.push(preservedFVExtraServices[px]);
+						}
+					}
 					var validFVDomains = parseLinesList(txtFVDomains.value.toLowerCase(), domainRegex, 'Некорректный домен в списке «Всегда через VPN»');
 
 					var wlEn = chkWLEnabled.checked;
@@ -1260,35 +1388,88 @@ return view.extend({
 					var validVK = parseLinesList(txtWLVKHashes.value, null, '');
 					var validDion = parseLinesList(txtWLDionSlugs.value, null, '');
 
+					var spServicesSelected = [];
+					if (chkSvcPSN.checked) spServicesSelected.push('psn');
+					if (chkSvcNetflix.checked) spServicesSelected.push('netflix');
+					if (chkSvcChatGPT.checked) spServicesSelected.push('chatgpt');
+					if (chkPSNEnabled.checked && spServicesSelected.length === 0) {
+						spServicesSelected.push('psn');
+					}
+
+					var spPayload = {
+						enabled: chkPSNEnabled.checked,
+						services: spServicesSelected,
+						type: selPSNType.value,
+						host: inPSNHost.value.trim(),
+						port: parseInt(inPSNPort.value, 10) || 0,
+						username: inPSNUser.value.trim(),
+						password: inPSNPass.value,
+						via: chkPSNViaVPN.checked ? 'vpn' : 'wan',
+						fallback: preservedSPFallback,
+						domains: preservedSPDomains,
+						exclude_domains: preservedSPExcludes,
+						include_downloads: chkPSNDownloads.checked
+					};
+
+					var cfgPayload = {
+						gateway: gw, password: pw, device_id: did, ru_direct: useRu,
+						tun_mtu: mtu, kill_switch: ks, normalize_ttl: normTTL, ttl_mode: ttlMode,
+						target_ttl: targTTL, intercept_dns: intDNS, block_dot: blkDoT,
+						block_doh: blkDoH, stun_via_vpn: stunVPN, dead_drop_urls: validDD
+					};
+					var splitPayload = {
+						mode: sMode, use_ru_direct: useRu, cidrs: validCidrs,
+						domains: validSplitDomains, ports: validPorts, port_mode: sPortMode
+					};
+					var adPayload = {
+						enabled: adEnabled, port: adPort, split_pos: adSplitPos,
+						quic_reject: adQuic, youtube: adYT, instagram: adIG,
+						discord: adDC, custom_domains: validADDomains
+					};
+					var fvPayload = {
+						enabled: fvEnabled, services: selectedFvServices,
+						domains: validFVDomains, cidrs: preservedFVCidrs
+					};
+					var wlPayload = {
+						enabled: wlEn, mode: wlMd, gateway_port: wlPrt, use_dtls: wlDtls,
+						turn_backup: wlTurn, turn_realm: wlRealm, relay_target: wlTarget,
+						vk_hashes: validVK, dion_slugs: validDion
+					};
+
+					function assertRpcOK(res, label) {
+						if (res && res.ok === false) {
+							throw new Error(label + ': ' + (res.error || 'ошибка сохранения'));
+						}
+						if (res && res.error && res.ok !== true && res.success !== true) {
+							throw new Error(label + ': ' + res.error);
+						}
+					}
+
 					btnUnifiedSave.disabled = true;
 					btnUnifiedSave.textContent = '⏳ Сохранение и перезапуск...';
 
-					return callSetConfig(gw, pw, did, useRu, mtu, ks, normTTL, targTTL, intDNS, blkDoT, validDD)
-						.then(function() {
-							return callSetSplitConfig(sMode, useRu, validCidrs, validSplitDomains, validPorts, sPortMode);
+					return callSetAllConfig(cfgPayload, splitPayload, adPayload, fvPayload, wlPayload, spPayload)
+						.then(function(res) {
+							assertRpcOK(res, 'Сохранение конфигурации');
 						})
-						.then(function() {
-							return callSetAntiDPIConfig(adEnabled, adPort, adSplitPos, adQuic, adYT, adIG, adDC, validADDomains);
-						})
-						.then(function() {
-							return callSetForceVPNConfig(fvEnabled, selectedFvServices, validFVDomains, []);
-						})
-						.then(function() {
-							return callSetWhitelistConfig(wlEn, wlMd, wlPrt, wlDtls, wlTurn, wlRealm, wlTarget, validVK, validDion);
-						})
-						.then(function() {
-							return callSetPSNProxyConfig(
-								chkPSNEnabled.checked,
-								selPSNType.value,
-								inPSNHost.value.trim(),
-								parseInt(inPSNPort.value, 10) || 0,
-								inPSNUser.value.trim(),
-								inPSNPass.value,
-								chkPSNViaVPN.checked ? 'vpn' : 'wan',
-								chkPSNDownloads.checked
-							).then(function(res) {
-								if (res && res.ok === false) throw new Error(res.error || 'PSN-прокси: ошибка сохранения');
-							});
+						.catch(function(allErr) {
+							if (allErr && /Unknown method|not found|method/i.test(allErr.message || '')) {
+								return callSetConfig(gw, pw, did, useRu, mtu, ks, normTTL, ttlMode, targTTL, intDNS, blkDoT, blkDoH, stunVPN, validDD)
+									.then(function(r) { assertRpcOK(r, 'Основные настройки'); return callSetSplitConfig(sMode, useRu, validCidrs, validSplitDomains, validPorts, sPortMode); })
+									.then(function(r) { assertRpcOK(r, 'Split Tunneling'); return callSetAntiDPIConfig(adEnabled, adPort, adSplitPos, adQuic, adYT, adIG, adDC, validADDomains); })
+									.then(function(r) { assertRpcOK(r, 'Zapret 2 / Anti-DPI'); return callSetForceVPNConfig(fvEnabled, selectedFvServices, validFVDomains, preservedFVCidrs); })
+									.then(function(r) { assertRpcOK(r, 'Авто-VPN'); return callSetWhitelistConfig(wlEn, wlMd, wlPrt, wlDtls, wlTurn, wlRealm, wlTarget, validVK, validDion); })
+									.then(function(r) {
+										assertRpcOK(r, 'Whitelist Fallback');
+										return callSetServiceProxyConfig(
+											spPayload.enabled, spPayload.services, spPayload.type, spPayload.host,
+											spPayload.port, spPayload.username, spPayload.password, spPayload.via,
+											spPayload.fallback, spPayload.domains, spPayload.exclude_domains, spPayload.include_downloads
+										);
+									})
+									.then(function(r) { assertRpcOK(r, 'Региональный прокси'); });
+							}
+							throw allErr;
 						})
 						.then(function() {
 							return callRestart();
@@ -1452,15 +1633,32 @@ return view.extend({
 					])
 				]),
 				E('div', { class: 'cbi-value' }, [
-					E('label', { class: 'cbi-value-title' }, 'Прокси'),
+					E('label', { class: 'cbi-value-title' }, 'Сервисы'),
 					E('div', { class: 'cbi-value-field' }, [
-						selPSNType, ' ', inPSNHost, E('span', {}, ' : '), inPSNPort
+						E('label', { style: 'cursor: pointer; display: inline-flex; align-items: center; margin-right: 14px;' }, [
+							chkSvcPSN,
+							E('span', { style: 'margin-left: 6px;' }, '🎮 PlayStation / PSN')
+						]),
+						E('label', { style: 'cursor: pointer; display: inline-flex; align-items: center; margin-right: 14px;' }, [
+							chkSvcNetflix,
+							E('span', { style: 'margin-left: 6px;' }, '🎬 Netflix')
+						]),
+						E('label', { style: 'cursor: pointer; display: inline-flex; align-items: center;' }, [
+							chkSvcChatGPT,
+							E('span', { style: 'margin-left: 6px;' }, '🤖 ChatGPT / Claude')
+						])
+					])
+				]),
+				E('div', { class: 'cbi-value' }, [
+					E('label', { class: 'cbi-value-title' }, 'Прокси'),
+					E('div', { class: 'cbi-value-field', style: 'display: flex; flex-wrap: wrap; align-items: center; gap: 6px;' }, [
+						selPSNType, inPSNHost, E('span', {}, ':'), inPSNPort
 					])
 				]),
 				E('div', { class: 'cbi-value' }, [
 					E('label', { class: 'cbi-value-title' }, 'Логин / пароль'),
 					E('div', { class: 'cbi-value-field' }, [
-						inPSNUser, ' ', inPSNPass,
+						E('div', { style: 'display: flex; flex-wrap: wrap; gap: 6px;' }, [inPSNUser, inPSNPass]),
 						E('div', { class: 'cbi-value-description' }, 'Оставьте пустыми, если прокси авторизует по IP.')
 					])
 				]),
@@ -1506,14 +1704,14 @@ return view.extend({
 				E('h3', {}, '➕ Мои списки сайтов'),
 				E('p', { class: 'cbi-section-descr' }, 'Если какого-то сайта нет в стандартных наборах, просто добавьте его адрес (например, example.com) в нужную колонку — по одному сайту на строку.'),
 				E('div', { style: 'display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px;' }, [
-					E('div', { style: 'background: #f8f9fa; padding: 12px; border-radius: 6px; border: 1px solid #e2e8f0;' }, [
-						E('strong', { style: 'display: block; margin-bottom: 4px; color: #0069d9;' }, '🌐 Всегда открывать ЧЕРЕЗ VPN'),
-						E('div', { style: 'font-size: 12px; color: #6c757d; margin-bottom: 8px;' }, 'Сайты, которые заблокированы или не открываются без зарубежного IP:'),
+					E('div', { style: 'background: var(--background-color-low, #f8f9fa); padding: 12px; border-radius: 6px; border: 1px solid var(--border-color-medium, #e2e8f0);' }, [
+						E('strong', { style: 'display: block; margin-bottom: 4px; color: var(--primary, #0069d9);' }, '🌐 Всегда открывать ЧЕРЕЗ VPN'),
+						E('div', { style: 'font-size: 12px; opacity: 0.75; margin-bottom: 8px;' }, 'Сайты, которые заблокированы или не открываются без зарубежного IP:'),
 						txtFVDomains
 					]),
-					E('div', { style: 'background: #f8f9fa; padding: 12px; border-radius: 6px; border: 1px solid #e2e8f0;' }, [
+					E('div', { style: 'background: var(--background-color-low, #f8f9fa); padding: 12px; border-radius: 6px; border: 1px solid var(--border-color-medium, #e2e8f0);' }, [
 						E('strong', { style: 'display: block; margin-bottom: 4px; color: #28a745;' }, '🏠 Всегда открывать НАПРЯМУЮ (без VPN)'),
-						E('div', { style: 'font-size: 12px; color: #6c757d; margin-bottom: 8px;' }, 'Сайты, которые должны видеть ваш домашний российский IP-адрес:'),
+						E('div', { style: 'font-size: 12px; opacity: 0.75; margin-bottom: 8px;' }, 'Сайты, которые должны видеть ваш домашний российский IP-адрес:'),
 						txtDomains
 					])
 				]),
@@ -1590,9 +1788,11 @@ return view.extend({
 					E('div', { class: 'cbi-value' }, [
 						E('label', { class: 'cbi-value-title' }, 'Детальные опции OpSec'),
 						E('div', { class: 'cbi-value-field' }, [
-							E('label', { style: 'display:block; margin-bottom:4px;' }, [chkNormalizeTTL, ' Фиксировать исходящий TTL = ', inTargetTTL]),
+							E('label', { style: 'display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:6px;' }, [chkNormalizeTTL, ' Фиксировать исходящий TTL = ', inTargetTTL, selTTLMode]),
 							E('label', { style: 'display:block; margin-bottom:4px;' }, [chkInterceptDNS, ' Перехватывать порт 53 (Anti-DNS-Leak)']),
-							E('label', { style: 'display:block;' }, [chkBlockDoT, ' Блокировать DNS-over-TLS (порт 853)'])
+							E('label', { style: 'display:block; margin-bottom:4px;' }, [chkBlockDoT, ' Блокировать DNS-over-TLS (порт 853)']),
+							E('label', { style: 'display:block; margin-bottom:4px;' }, [chkBlockDoH, ' Подавлять браузерный DoH (canary NXDOMAIN + reject :443)']),
+							E('label', { style: 'display:block;' }, [chkStunViaVPN, ' Отправлять зарубежный STUN через VPN (защита WebRTC)'])
 						])
 					]),
 					E('div', { class: 'cbi-value' }, [

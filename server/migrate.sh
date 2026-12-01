@@ -14,16 +14,16 @@ fi
 
 cd "$(dirname "$0")"
 
-# 1. Остановить systemd-сервисы
-echo ""
-echo "Остановка systemd-сервисов..."
-systemctl stop nginx xray sirind sirinapi sirinbot 2>/dev/null || true
-systemctl disable nginx xray sirind sirinapi sirinbot 2>/dev/null || true
+SIRIN_DOMAIN="${SIRIN_DOMAIN:-crp.guseynovia.ru}"
 
-# 2. Собрать образ
+# 1. Собрать образы ДО остановки сервисов (минимальный простой; при ошибке сборки прод остаётся в строю!)
 echo ""
-echo "Сборка sirin-server:latest..."
-docker build --network host -t sirin-server:latest .
+echo "Предварительная сборка Docker-образов..."
+if [ -f "/etc/nginx/nginx.conf" ]; then
+  docker compose --profile nginx build
+else
+  docker compose build
+fi
 
 # Права на /var/log/xray (xray в контейнере работает под UID 65532)
 if [ -d "/var/log/xray" ]; then
@@ -32,10 +32,20 @@ if [ -d "/var/log/xray" ]; then
   echo "Fixed /var/log/xray permissions (UID 65532)"
 fi
 
+# 2. Остановить systemd-сервисы и мгновенно переключить на контейнеры
+echo ""
+echo "Остановка systemd-сервисов..."
+systemctl stop nginx xray sirind sirinapi sirinbot 2>/dev/null || true
+systemctl disable nginx xray sirind sirinapi sirinbot 2>/dev/null || true
+
 # 3. Запустить compose
 echo ""
 echo "Запуск docker compose..."
-docker compose up -d
+if [ -f "/etc/nginx/nginx.conf" ]; then
+  docker compose --profile nginx up -d
+else
+  docker compose up -d
+fi
 
 # 4. Проверить
 sleep 3
@@ -46,7 +56,7 @@ docker compose ps
 # 5. Smoke-тест
 echo ""
 echo "Smoke-тест:"
-curl -sf https://crp.guseynovia.ru/health && echo " API OK" || echo " API FAIL"
+curl -sf --max-time 10 "https://${SIRIN_DOMAIN}/health" && echo " API OK" || curl -sf --max-time 5 "http://127.0.0.1:8080/health" && echo " LOCAL API OK" || echo " API FAIL"
 ss -ulnp | grep 56005 && echo " UDP OK" || echo " UDP FAIL"
 ss -tlnp | grep 443 && echo " TCP 443 OK" || echo " TCP 443 FAIL"
 

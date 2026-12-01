@@ -27,8 +27,12 @@ jobs:
         working-directory: apps/router
         run: |
           chmod +x build-all.sh
-          VERSION=${GITHUB_REF#refs/tags/router-v}
-          VERSION=${VERSION:-1.0.0}
+          if [[ "$GITHUB_REF" == refs/tags/router-v* ]]; then
+            VERSION=${GITHUB_REF#refs/tags/router-v}
+          else
+            VERSION=$(tr -d '[:space:]' < ../../VERSION)
+          fi
+          VERSION=${VERSION:-2.3.0}
           VERSION=$VERSION ./build-all.sh
 
       - name: Generate SHA-256 Checksums and GPG Signature
@@ -42,10 +46,13 @@ jobs:
           cat checksums.txt
           if [ -n "$GPG_PRIVATE_KEY" ]; then
             echo "$GPG_PRIVATE_KEY" | gpg --batch --yes --import
-            gpg --batch --yes --pinentry-mode loopback \
-                --passphrase "$GPG_PASSPHRASE" \
+            printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+                --passphrase-fd 0 \
                 --detach-sign --armor checksums.txt
             echo "Generated checksums.txt.asc"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "::error::GPG_PRIVATE_KEY secret is required for tagged releases!"
+            exit 1
           else
             echo "WARNING: GPG_PRIVATE_KEY not set, skipping GPG detached signature"
           fi

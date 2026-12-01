@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,7 +19,115 @@ import (
 	"time"
 )
 
-const DesktopVersion = "2.2.1"
+const DesktopVersion = "2.3.0"
+
+//go:embed sirin_pubkey.asc
+var sirinPubKeyASC []byte
+
+func isAllowedUpdateURL(rawURL string) bool {
+	if rawURL == "" || strings.Contains(rawURL, "..") {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	if !strings.EqualFold(u.Host, "github.com") {
+		return false
+	}
+	return strings.HasPrefix(u.Path, "/goodbrat-lab/sirin-vpn/releases/download/")
+}
+
+func fetchSHA256Checksum(client *http.Client, checksumsURL, assetName string) (string, []byte, error) {
+	req, err := http.NewRequest("GET", checksumsURL, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("User-Agent", "Sirin-Desktop-Updater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", nil, fmt.Errorf("загрузка checksums.txt: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", nil, fmt.Errorf("checksums.txt вернул HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		return "", nil, err
+	}
+	for _, line := range strings.Split(string(body), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		fileField := strings.TrimPrefix(fields[1], "*")
+		if fileField == assetName {
+			return strings.ToLower(fields[0]), body, nil
+		}
+	}
+	return "", body, fmt.Errorf("контрольная сумма для %s не найдена в checksums.txt", assetName)
+}
+
+func verifyGPGIfPresent(client *http.Client, sigURL string, data []byte) error {
+	gpgBin, err := exec.LookPath("gpg")
+	if err != nil {
+		return nil // gpg не установлен в Windows по умолчанию; основная проверка через fail-closed SHA-256
+	}
+	req, err := http.NewRequest("GET", sigURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "Sirin-Desktop-Updater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("загрузка %s: %w", sigURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("подпись вернула HTTP %d", resp.StatusCode)
+	}
+	sigData, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return err
+	}
+
+	tmpDir, err := os.MkdirTemp("", "sirin-gpg-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	pubPath := filepath.Join(tmpDir, "pub.asc")
+	dataPath := filepath.Join(tmpDir, "checksums.txt")
+	sigPath := filepath.Join(tmpDir, "checksums.txt.asc")
+	keyringPath := filepath.Join(tmpDir, "pub.kbx")
+	if err := os.WriteFile(pubPath, sirinPubKeyASC, 0600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(dataPath, data, 0600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(sigPath, sigData, 0600); err != nil {
+		return err
+	}
+
+	dearmorCmd := exec.Command(gpgBin, "--batch", "--yes", "--homedir", tmpDir, "-o", keyringPath, "--dearmor", pubPath)
+	dearmorCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if out, err := dearmorCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("gpg dearmor: %w (%s)", err, bytes.TrimSpace(out))
+	}
+
+	verifyCmd := exec.Command(gpgBin, "--batch", "--homedir", tmpDir, "--no-default-keyring", "--keyring", keyringPath, "--verify", sigPath, dataPath)
+	verifyCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if out, err := verifyCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("GPG-подпись checksums.txt недействительна: %w (%s)", err, bytes.TrimSpace(out))
+	}
+	return nil
+}
 
 // UpdateInfo содержит информацию о доступном обновлении
 type UpdateInfo struct {
@@ -203,10 +316,10 @@ func CheckDesktopUpdate(currentVer string) (*UpdateInfo, error) {
 	}, nil
 }
 
-// ApplyDesktopUpdate скачивает бинарник и запускает безопасную замену текущего исполняемого файла
-func ApplyDesktopUpdate(downloadURL string, emitLog func(string, string)) error {
-	if downloadURL == "" {
-		return fmt.Errorf("пустой URL для загрузки обновления")
+// ApplyDesktopUpdate скачивает бинарник, проверяет SHA-256 и запускает безопасную замену текущего исполняемого файла.
+func ApplyDesktopUpdate(downloadURL string, emitLog func(string, string), onBeforeExit func()) error {
+	if !isAllowedUpdateURL(downloadURL) {
+		return fmt.Errorf("недопустимый URL обновления (разрешены только официальные релизы GitHub)")
 	}
 
 	currentExe, err := os.Executable()
@@ -229,6 +342,19 @@ func ApplyDesktopUpdate(downloadURL string, emitLog func(string, string)) error 
 	emitLog(fmt.Sprintf("Загрузка обновления из %s...", downloadURL), "info")
 
 	client := &http.Client{Timeout: 300 * time.Second}
+	lastSlash := strings.LastIndex(downloadURL, "/")
+	baseURL := downloadURL[:lastSlash]
+	assetName := downloadURL[lastSlash+1:]
+	checksumsURL := baseURL + "/checksums.txt"
+
+	expectedSHA, checksumsRaw, err := fetchSHA256Checksum(client, checksumsURL, assetName)
+	if err != nil {
+		return fmt.Errorf("ошибка получения контрольной суммы SHA-256: %w", err)
+	}
+	if err := verifyGPGIfPresent(client, checksumsURL+".asc", checksumsRaw); err != nil {
+		return fmt.Errorf("ошибка проверки GPG-подписи релиза: %w", err)
+	}
+
 	req, err := http.NewRequest("GET", downloadURL, nil)
 	if err != nil {
 		return fmt.Errorf("создание запроса: %w", err)
@@ -250,7 +376,8 @@ func ApplyDesktopUpdate(downloadURL string, emitLog func(string, string)) error 
 		return fmt.Errorf("создание целевого файла: %w", err)
 	}
 
-	written, err := io.Copy(out, resp.Body)
+	hasher := sha256.New()
+	written, err := io.Copy(io.MultiWriter(out, hasher), resp.Body)
 	_ = out.Close()
 	if err != nil {
 		_ = os.Remove(tempExe)
@@ -260,6 +387,12 @@ func ApplyDesktopUpdate(downloadURL string, emitLog func(string, string)) error 
 	if written < 500*1024 {
 		_ = os.Remove(tempExe)
 		return fmt.Errorf("файл обновления слишком мал (%d байт), загрузка повреждена", written)
+	}
+
+	actualSHA := hex.EncodeToString(hasher.Sum(nil))
+	if actualSHA != expectedSHA {
+		_ = os.Remove(tempExe)
+		return fmt.Errorf("ошибка проверки SHA-256 (ожидалось %s, получено %s)", expectedSHA, actualSHA)
 	}
 
 	// Проверяем PE заголовок ('M', 'Z')
@@ -274,12 +407,12 @@ func ApplyDesktopUpdate(downloadURL string, emitLog func(string, string)) error 
 		}
 	}
 
-	emitLog("Файл обновления проверен. Подготовка к перезапуску...", "info")
+	emitLog("Файл обновления проверен (SHA-256 OK). Подготовка к перезапуску...", "info")
 
 	// Если скачан инсталлятор Inno Setup (*-Setup.exe), запускаем его в тихом режиме /SILENT
 	isSetup := strings.Contains(strings.ToLower(downloadURL), "setup.exe")
 
-	// Создаем batch-скрипт обновления
+	// Создаем batch-скрипт обновления (точный match по CSV PID, чтобы исключить ложные срабатывания)
 	scriptPath := filepath.Join(updatesDir, "apply_update.cmd")
 	var scriptContent string
 	if isSetup {
@@ -292,7 +425,7 @@ set DST=%~3
 
 timeout /t 1 /nobreak >nul
 :wait_loop
-tasklist /fi "PID eq %PID%" 2>nul | findstr /i "%PID%" >nul
+tasklist /fi "PID eq %PID%" /nh /fo csv 2>nul | findstr /c:",\"%PID%\"," >nul
 if not errorlevel 1 (
     timeout /t 1 /nobreak >nul
     goto wait_loop
@@ -313,7 +446,7 @@ set DST=%~3
 
 timeout /t 1 /nobreak >nul
 :wait_loop
-tasklist /fi "PID eq %PID%" 2>nul | findstr /i "%PID%" >nul
+tasklist /fi "PID eq %PID%" /nh /fo csv 2>nul | findstr /c:",\"%PID%\"," >nul
 if not errorlevel 1 (
     timeout /t 1 /nobreak >nul
     goto wait_loop
@@ -348,7 +481,10 @@ start "" "%DST%"
 	emitLog("Обновление установлено. Приложение перезапускается через 2 секунды...", "info")
 
 	go func() {
-		time.Sleep(1500 * time.Millisecond)
+		time.Sleep(800 * time.Millisecond)
+		if onBeforeExit != nil {
+			onBeforeExit()
+		}
 		os.Exit(0)
 	}()
 

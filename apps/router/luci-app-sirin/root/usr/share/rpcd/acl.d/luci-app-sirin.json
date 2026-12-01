@@ -20,9 +20,6 @@
           "check_update",
           "upgrade_status"
         ]
-      },
-      "file": {
-        "/etc/sirin/client.toml": [ "read" ]
       }
     },
     "write": {
@@ -35,6 +32,7 @@
           "set_whitelist_config",
           "set_psn_proxy_config",
           "set_service_proxy_config",
+          "set_all_config",
           "set_dns_filter_config",
           "start",
           "stop",
@@ -44,9 +42,6 @@
           "reconcile",
           "upgrade"
         ]
-      },
-      "file": {
-        "/etc/sirin/client.toml": [ "write" ]
       }
     }
   }

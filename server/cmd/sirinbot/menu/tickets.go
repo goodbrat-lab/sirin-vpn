@@ -482,7 +482,18 @@ func (m *Manager) HandleTicketCallback(c tele.Context, action string, args []str
 
 	case "user_reply":
 		if len(args) > 0 {
+			ts := m.bot.TicketsStorage()
+			if ts == nil {
+				RespondAlert(c, "Хранилище тикетов недоступно")
+				return nil
+			}
 			id, _ := strconv.Atoi(args[0])
+			existing, ok := ts.GetByID(id)
+			if !ok || (existing.TelegramID != userID && !m.bot.IsAdmin(userID)) {
+				RespondAlert(c, "⛔ Тикет не найден или доступ запрещён")
+				return nil
+			}
+			RespondSafe(c)
 			m.fsm.Set(userID, "ticket_user_reply", strconv.Itoa(id), 0, nil)
 			text := fmt.Sprintf("💬 *Ответ по тикету #%d*\n\nОтправьте ваше сообщение в этот чат:", id)
 			markup := &tele.ReplyMarkup{}
@@ -493,8 +504,18 @@ func (m *Manager) HandleTicketCallback(c tele.Context, action string, args []str
 
 	case "user_close":
 		if len(args) > 0 {
+			ts := m.bot.TicketsStorage()
+			if ts == nil {
+				RespondAlert(c, "Хранилище тикетов недоступно")
+				return nil
+			}
 			id, _ := strconv.Atoi(args[0])
-			_, err := m.bot.TicketsStorage().SetStatus(id, tickets.StatusClosed)
+			existing, ok := ts.GetByID(id)
+			if !ok || (existing.TelegramID != userID && !m.bot.IsAdmin(userID)) {
+				RespondAlert(c, "⛔ Тикет не найден или доступ запрещён")
+				return nil
+			}
+			_, err := ts.SetStatus(id, tickets.StatusClosed)
 			if err != nil {
 				RespondAlert(c, "Ошибка: "+err.Error())
 				return nil

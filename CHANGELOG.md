@@ -1,5 +1,26 @@
 # Changelog
 
+## [v2.3.0 / router-v2.3.0 / desktop-v2.3.0 / android-v2.3.0] - 2026-12-01
+
+### Security & Stability (Cross-Platform Audit Fix)
+- **`core/engine` & `server`**:
+  - Исправлен счётчик nonce `nknoise.CipherState`, добавлено 128-пакетное скользящее окно anti-replay и Forward Secrecy rekey после завершения сеанса.
+  - Включена Ed25519-верификация leaf-сертификата Reality (`vless/reality.go`), исправлены гонки и закрытие `XHTTPConn`, исправлен пустой check в `PinMatches`.
+  - В `sirind` добавлена валидация исходного TUN IP пакета от спуфинга, а `sirinbot` диагностика использует Bearer `AdminToken` при проверке `/v1/admin/health`.
+- **OpenWrt Router (`apps/router` & `luci-app-sirin`)**:
+  - Устранён дедлок `AntiDPIServer.Stop()`, добавлен `AntiDPIDNSServer` (`127.0.0.1:56256`) + `Warm`, ограничена параллельность `SplitDomainDNSServer`/`DirectWANDNSServer`, убран безусловный слив `dl.playstation.net`.
+  - Исправлен порядок приоритетов `nftables` (`prerouting -90`, `forward` rule order), добавлен персистентный `sirin_killswitch` (IPv4+IPv6) и `sirin_opsec` для IPv6 DNS/DoT.
+  - В `rpcd/sirin` и LuCI UI убраны XSS-векторы (замена `innerHTML` на DOM-операции), инъекции `awk -v` (`ENVIRON`), прямой ACL доступ к `client.toml`, введён атомарный `set_all_config`, строгий fail-closed SHA-256 при обновлении и корректная архитектура `.ipk`.
+- **Windows Desktop (`apps/desktop`)**:
+  - Принудительная проверка SHA-256 (+ опциональная GPG-верификация) для обновлений, встроенный `sirin_pubkey.asc`, Ed25519-подпись Dead Drop, удаление захардкоженных ключей/путей, очистка `?key=` из логов, IPv6 blackhole + `metric=1` DNS-lock, системный трей Wails v3.
+  - Обновлён интерфейс: кнопка «Очистить ключ», отмена подключения во время `connecting`, Cyber-Neon status pill, переключатели Автоподключения / Kill Switch / Whitelist Fallback / Dead Drop и встроенная панель журнала.
+- **Android (`apps/android`)**:
+  - Убран обход ввода ключа через `Config.PASSWORD` в release-сборках; убраны захардкоженные IP-адреса серверов и пути из `Params.DEFAULT_NODES` и `Config.kt.template`.
+  - Строго fail-closed GPG + SHA-256 + APK-подпись в `UpdateChecker`, добавлена отмена скачивания APK; полная изоляция самообновления и `@sirin_crp_bot` в `direct`-флейвор (удалено из `play`).
+  - Закрыто окно утечки Kill Switch на `ACTION_RECONNECT`, исправлен `startForegroundService` в `SirinTileService`, усилена защита `TrustedWifi`, исправлен 2x счётчик скорости (`getUidRxBytes`/`getUidTxBytes`), TalkBack-описания и `BackHandler`.
+- **CI/CD & Ops (`scripts/`, `.github/workflows/`)**:
+  - Синхронизация версий всех платформ (`VERSION = 2.3.0` + `scripts/check-versions.sh`), fail-fast проверка секретов и SHA-256 `wintun.dll`, `set -euo pipefail`, удаление `""` shortIds и `-k` в мониторинге, усиление `.githooks/pre-commit`.
+
 ## [v2.2.1 / router-v2.2.1 / desktop-v2.2.1] - 2026-12-01
 
 ### Added
@@ -68,7 +89,7 @@
 ### Fixed
 - **Android (`apps/android`)**:
   - **Обход блокировок ТСПУ и мобильных операторов (Fallback на VLESS Reality)**:
-    - Добавлены встроенные кандидаты узлов `DEFAULT_NODES` (`Params.kt`) со ступенями VLESS Reality (`94.183.159.114:443`, SNI `sun8-21.userapi.com`) и Noise NK UDP (`:56005`).
+    - Добавлены встроенные кандидаты узлов `DEFAULT_NODES` (`Params.kt`) со ступенями VLESS Reality (`<GATEWAY_IP>:443`, SNI `sun8-21.userapi.com`) и Noise NK UDP (`:56005`).
     - Исправлена логика построения лестницы подключений в `SirinVpnService`: при недоступности API (`/v1/params`) или Dead Drop сервис автоматически берет зашитые резервные ступени с поддержкой VLESS, предотвращая падение с ошибкой `Engine.FailBlocked` («Сервер недоступен из этой сети»).
     - Включена поддержка фильтрации стриминговых транспортов `vless` и `xhttp` в лестнице ступеней.
     - `Access.password()`: добавлен fallback на `Config.PASSWORD` при отсутствии введенного пользователем ключа, предотвращающий ошибку аутентификации на свежей установке.

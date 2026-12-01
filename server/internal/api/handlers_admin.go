@@ -24,6 +24,7 @@ func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 
 // HandleAdminCreate — POST /v1/admin/clients
 func (s *Server) HandleAdminCreate(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req AdminCreateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, 400, ErrorResponse{
@@ -67,6 +68,10 @@ func (s *Server) HandleAdminList(w http.ResponseWriter, r *http.Request) {
 
 // HandleAdminDelete — DELETE /v1/admin/clients?uuid=...
 func (s *Server) HandleAdminDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete && r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{Contract: "v1", Status: "error", Error: "method not allowed"})
+		return
+	}
 	uuid := r.URL.Query().Get("uuid")
 	if uuid == "" {
 		writeJSON(w, 400, ErrorResponse{Contract: "v1", Status: "error", Error: "uuid обязателен"})
@@ -81,6 +86,10 @@ func (s *Server) HandleAdminDelete(w http.ResponseWriter, r *http.Request) {
 
 // HandleAdminRevoke — POST /v1/admin/revoke?uuid=...
 func (s *Server) HandleAdminRevoke(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{Contract: "v1", Status: "error", Error: "method not allowed"})
+		return
+	}
 	uuid := r.URL.Query().Get("uuid")
 	if uuid == "" {
 		writeJSON(w, 400, ErrorResponse{Contract: "v1", Status: "error", Error: "uuid обязателен"})
@@ -95,6 +104,10 @@ func (s *Server) HandleAdminRevoke(w http.ResponseWriter, r *http.Request) {
 
 // HandleAdminMaxDevices — POST /v1/admin/max_devices?uuid=...&n=N (0 — без ограничения)
 func (s *Server) HandleAdminMaxDevices(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{Contract: "v1", Status: "error", Error: "method not allowed"})
+		return
+	}
 	uuid := r.URL.Query().Get("uuid")
 	n, err := strconv.Atoi(r.URL.Query().Get("n"))
 	if uuid == "" || err != nil || n < 0 || n > 100 {
@@ -110,6 +123,10 @@ func (s *Server) HandleAdminMaxDevices(w http.ResponseWriter, r *http.Request) {
 
 // HandleAdminUnbind — POST /v1/admin/unbind?uuid=...&device_id=... (пустой device_id — все устройства)
 func (s *Server) HandleAdminUnbind(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{Contract: "v1", Status: "error", Error: "method not allowed"})
+		return
+	}
 	uuid := r.URL.Query().Get("uuid")
 	if uuid == "" {
 		writeJSON(w, 400, ErrorResponse{Contract: "v1", Status: "error", Error: "uuid обязателен"})
@@ -124,6 +141,7 @@ func (s *Server) HandleAdminUnbind(w http.ResponseWriter, r *http.Request) {
 
 // HandleAdminMonitorPost — POST /v1/admin/monitor
 func (s *Server) HandleAdminMonitorPost(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req MonitorRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, 400, ErrorResponse{

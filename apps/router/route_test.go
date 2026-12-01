@@ -531,6 +531,27 @@ func TestGenerateKillSwitchNftablesRules(t *testing.T) {
 	if !strings.Contains(rulesEmpty, "iifname != \"eth0\" accept") || !strings.Contains(rulesEmpty, "oifname != \"eth1\" accept") {
 		t.Fatalf("Ожидались кастомные интерфейсы eth0 и eth1")
 	}
+	if !strings.Contains(rulesEmpty, "meta nfproto ipv6 drop") {
+		t.Fatalf("Ожидалась блокировка IPv6 утечек в Kill Switch")
+	}
+}
+
+func TestGenerateNftablesRules_PriorityAndForwardOrdering(t *testing.T) {
+	fv := ForceVPNOptions{Enabled: true, HasDomains: true, DNSServer: "1.1.1.1"}
+	ad := DefaultAntiDPIConfig()
+	rules := generateNftablesRules("sirin0", "br-lan", "bypass", nil, nil, "", nil, nil, DefaultOpSecOptions(), ad, fv)
+
+	if !strings.Contains(rules, "type filter hook prerouting priority -90; policy accept;") {
+		t.Fatalf("prerouting должен иметь priority -90 (после dstnat -100) для работы ct status dnat")
+	}
+	idxFVAccept := strings.Index(rules, `iifname "br-lan" ip daddr @force_vpn_cidrs oifname "sirin0" accept`)
+	idxQUICReject := strings.Index(rules, `iifname "br-lan" oifname "sirin0" udp dport 443 reject`)
+	if idxFVAccept == -1 || idxQUICReject == -1 || idxFVAccept > idxQUICReject {
+		t.Fatalf("force_vpn_cidrs accept должен идти до QUIC reject (fv=%d, quic=%d)", idxFVAccept, idxQUICReject)
+	}
+	if !strings.Contains(rules, "table inet sirin_opsec {") {
+		t.Fatalf("ожидалась таблица inet sirin_opsec для защиты IPv6 DNS/DoT")
+	}
 }
 
 func TestConfig_OpSecDefaults(t *testing.T) {

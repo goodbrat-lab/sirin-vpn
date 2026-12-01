@@ -17,6 +17,7 @@ const (
 	defaultForceVPNDNS        = "1.1.1.1"
 	forceVPNDnsmasqFilename   = "sirin-forcevpn.conf"
 	antiDPIDnsmasqFilename    = "sirin-antidpi.conf"
+	directWANDnsmasqFilename  = "sirin-directwan.conf"
 	dnsmasqDomainsPerLineMax  = 6
 )
 
@@ -367,13 +368,13 @@ func BuildDnsmasqForceVPNContentExt(domains []string, dnsServer string, withNFTS
 			b.WriteString(fmt.Sprintf("nftset=/%s/4#ip#sirin#force_vpn_cidrs\n", joined))
 		}
 	}
-	for _, d := range domains {
-		if d == "playstation.net" {
-			b.WriteString(fmt.Sprintf("server=/dl.playstation.net/127.0.0.1#%d\n", DefaultDirectWANDNSPort))
-			break
-		}
-	}
 	return b.String()
+}
+
+// WriteDnsmasqDirectWANDL записывает правило прямого WAN DNS для CDN загрузок PS4/PS5 (dl.playstation.net).
+func WriteDnsmasqDirectWANDL() error {
+	content := fmt.Sprintf("server=/dl.playstation.net/127.0.0.1#%d\n", DefaultDirectWANDNSPort)
+	return writeDnsmasqDropIn(directWANDnsmasqFilename, content)
 }
 
 func writeDnsmasqDropIn(filename, content string) error {

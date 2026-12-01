@@ -95,3 +95,12 @@ func (s *Session) TunIP() net.IP {
 	defer s.mu.Unlock()
 	return s.tunIP
 }
+
+func (s *Session) CloseTCP() {
+	s.mu.Lock()
+	c := s.tcpConn
+	s.mu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+}

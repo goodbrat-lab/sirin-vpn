@@ -238,26 +238,24 @@ if [ ! -f /etc/sirin/reality_keys.txt ]; then
 
   # Fallback if docker pull was delayed
   if [ -z "$REALITY_PRIV" ] || [ -z "$REALITY_PUB" ]; then
-    log_warn "Используем python3 fallback для генерации x25519 Reality ключей..."
+    log_warn "Используем python3 cryptography для генерации x25519 Reality ключей..."
     READ_KEYS=$(python3 -c "
-import os, base64
-try:
-    from cryptography.hazmat.primitives.asymmetric import x25519
-    from cryptography.hazmat.primitives import serialization
-    priv = x25519.X25519PrivateKey.generate()
-    pub = priv.public_key()
-    priv_bytes = priv.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
-    pub_bytes = pub.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    print(base64.urlsafe_b64encode(priv_bytes).decode().rstrip('='))
-    print(base64.urlsafe_b64encode(pub_bytes).decode().rstrip('='))
-except Exception:
-    import secrets
-    p = secrets.token_bytes(32)
-    print(base64.urlsafe_b64encode(p).decode().rstrip('='))
-    print(base64.urlsafe_b64encode(p).decode().rstrip('='))
+import base64
+from cryptography.hazmat.primitives.asymmetric import x25519
+from cryptography.hazmat.primitives import serialization
+priv = x25519.X25519PrivateKey.generate()
+pub = priv.public_key()
+priv_bytes = priv.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+pub_bytes = pub.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+print(base64.urlsafe_b64encode(priv_bytes).decode().rstrip('='))
+print(base64.urlsafe_b64encode(pub_bytes).decode().rstrip('='))
 " 2>/dev/null || true)
     REALITY_PRIV=$(echo "$READ_KEYS" | sed -n '1p')
     REALITY_PUB=$(echo "$READ_KEYS" | sed -n '2p')
+  fi
+  if [ -z "$REALITY_PRIV" ] || [ -z "$REALITY_PUB" ]; then
+    log_err "Не удалось сгенерировать пару ключей Reality X25519 ни через xray-core, ни через python3-cryptography."
+    exit 1
   fi
   echo "PRIVATE=$REALITY_PRIV" > /etc/sirin/reality_keys.txt
   echo "PUBLIC=$REALITY_PUB" >> /etc/sirin/reality_keys.txt
@@ -287,7 +285,7 @@ EOF
 
 # 11.2 sirinapi.toml
 cat > /etc/sirin/sirinapi.toml << EOF
-listen_addr = ":8080"
+listen_addr = "127.0.0.1:8080"
 storage_path = "/etc/sirin/clients.json"
 admin_token = "$ADMIN_TOKEN"
 server_host = "$SERVER_IP"
@@ -375,8 +373,7 @@ cat > /usr/local/etc/xray/config.json << EOF
           ],
           "privateKey": "$REALITY_PRIV",
           "shortIds": [
-            "$SHORT_ID",
-            ""
+            "$SHORT_ID"
           ]
         }
       }
@@ -414,8 +411,7 @@ cat > /usr/local/etc/xray/config.json << EOF
           ],
           "privateKey": "$REALITY_PRIV",
           "shortIds": [
-            "$SHORT_ID",
-            ""
+            "$SHORT_ID"
           ]
         }
       }
@@ -462,7 +458,8 @@ chmod 600 /etc/sirin/*.hex /etc/sirin/*.txt || true
 
 chown -R 65532:65532 /var/log/xray
 chmod 755 /var/log/xray
-chmod 644 /usr/local/etc/xray/config.json
+chown 0:65532 /usr/local/etc/xray/config.json
+chmod 640 /usr/local/etc/xray/config.json
 log_ok "Права доступа к конфигурационным файлам настроены."
 
 # 13. Firewall Configuration (UFW)
@@ -575,8 +572,12 @@ fi
 cd /opt/sirin/server
 if [ -f docker-compose.yml ]; then
   log_info "Запуск контейнеров (docker compose up -d --build)..."
-  docker compose build --pull || docker compose build
-  docker compose up -d
+  COMPOSE_PROFILES=""
+  if [ -n "$DOMAIN" ] || ls /etc/nginx/sites-enabled/* >/dev/null 2>&1; then
+    COMPOSE_PROFILES="--profile nginx"
+  fi
+  docker compose $COMPOSE_PROFILES build --pull || docker compose $COMPOSE_PROFILES build
+  docker compose $COMPOSE_PROFILES up -d
   
   # 16. Healthcheck verification
   log_info "Ожидание запуска сервисов и проверка healthcheck..."

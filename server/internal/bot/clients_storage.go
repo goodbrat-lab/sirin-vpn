@@ -132,7 +132,7 @@ func (s *ClientsStorage) saveLocked() error {
 	}
 
 	tmp := s.path + ".tmp." + strconv.FormatInt(time.Now().UnixNano(), 10)
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
 		return fmt.Errorf("write tmp %s: %w", tmp, err)
 	}
 
@@ -146,9 +146,9 @@ func (s *ClientsStorage) saveLocked() error {
 
 // List возвращает список всех клиентов.
 func (s *ClientsStorage) List() []*Client {
-	_ = s.Reload()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.loadOrCreate()
 
 	res := make([]*Client, 0, len(s.data.Clients))
 	for _, c := range s.data.Clients {
@@ -160,9 +160,9 @@ func (s *ClientsStorage) List() []*Client {
 
 // Get возвращает клиента по UUID.
 func (s *ClientsStorage) Get(key string) (*Client, bool) {
-	_ = s.Reload()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.loadOrCreate()
 
 	c, ok := s.data.Clients[key]
 	if !ok {
@@ -179,9 +179,9 @@ func (s *ClientsStorage) Add(name string, daysValid int) (*Client, error) {
 
 // AddWithRelay создаёт нового клиента с указанным relay_id.
 func (s *ClientsStorage) AddWithRelay(name string, daysValid int, relayID int) (*Client, error) {
-	_ = s.Reload()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.loadOrCreate()
 
 	newUUID := uuid.New().String()
 	now := time.Now().UTC()
@@ -212,9 +212,9 @@ func (s *ClientsStorage) AddWithRelay(name string, daysValid int, relayID int) (
 
 // SetRelayID устанавливает узел подключения клиента (0 = прямой NL, 1 = Relay 1).
 func (s *ClientsStorage) SetRelayID(key string, relayID int) (*Client, error) {
-	_ = s.Reload()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.loadOrCreate()
 
 	c, ok := s.data.Clients[key]
 	if !ok {
@@ -232,9 +232,9 @@ func (s *ClientsStorage) SetRelayID(key string, relayID int) (*Client, error) {
 
 // Rename переименовывает клиента.
 func (s *ClientsStorage) Rename(key, newName string) error {
-	_ = s.Reload()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.loadOrCreate()
 
 	c, ok := s.data.Clients[key]
 	if !ok {
@@ -247,9 +247,9 @@ func (s *ClientsStorage) Rename(key, newName string) error {
 
 // Extend продлевает или сокращает срок действия клиента на указанное число дней.
 func (s *ClientsStorage) Extend(key string, days int) (*Client, error) {
-	_ = s.Reload()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.loadOrCreate()
 
 	c, ok := s.data.Clients[key]
 	if !ok {
@@ -281,9 +281,9 @@ func (s *ClientsStorage) Extend(key string, days int) (*Client, error) {
 
 // SetRevoked включает или отключает клиента (soft-delete).
 func (s *ClientsStorage) SetRevoked(key string, revoked bool) (*Client, error) {
-	_ = s.Reload()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.loadOrCreate()
 
 	c, ok := s.data.Clients[key]
 	if !ok {
@@ -301,9 +301,9 @@ func (s *ClientsStorage) SetRevoked(key string, revoked bool) (*Client, error) {
 
 // Delete удаляет клиента из clients.json.
 func (s *ClientsStorage) Delete(key string) (*Client, error) {
-	_ = s.Reload()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.loadOrCreate()
 
 	c, ok := s.data.Clients[key]
 	if !ok {
@@ -323,9 +323,9 @@ func (s *ClientsStorage) Delete(key string) (*Client, error) {
 
 // UnbindDevice отвязывает указанное устройство (или все устройства, если deviceID == "") от ключа клиента.
 func (s *ClientsStorage) UnbindDevice(key, deviceID string) (*Client, error) {
-	_ = s.Reload()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.loadOrCreate()
 
 	c, ok := s.data.Clients[key]
 	if !ok {
@@ -359,17 +359,17 @@ func (s *ClientsStorage) UnbindDevice(key, deviceID string) (*Client, error) {
 	return &clone, nil
 }
 
-// SetMaxDevices устанавливает лимит одновременно привязанных устройств (1..20).
+// SetMaxDevices устанавливает лимит одновременно привязанных устройств (0..100, 0 — без ограничения).
 func (s *ClientsStorage) SetMaxDevices(key string, max int) (*Client, error) {
-	if max < 1 {
-		max = 1
-	} else if max > 20 {
-		max = 20
+	if max < 0 {
+		max = 0
+	} else if max > 100 {
+		max = 100
 	}
 
-	_ = s.Reload()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.loadOrCreate()
 
 	c, ok := s.data.Clients[key]
 	if !ok {

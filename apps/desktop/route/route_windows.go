@@ -7,10 +7,17 @@ import (
 	"net"
 	"os/exec"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+func runHiddenCmd(name string, args ...string) ([]byte, error) {
+	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd.CombinedOutput()
+}
 
 var (
 	modiphlpapi                  = windows.NewLazySystemDLL("iphlpapi.dll")
@@ -204,10 +211,13 @@ func Setup(cfg Config) error {
 			{"route", "add", "128.0.0.0", "mask", "128.0.0.0", cfg.Gateway, "metric", "1", "if", fmt.Sprint(cfg.IfIndex)},
 		}
 		for _, args := range cmds {
-			if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			if out, err := runHiddenCmd(args[0], args[1:]...); err != nil {
 				return fmt.Errorf("route add %v: %w (%s)", args, err, out)
 			}
 		}
+		// Блокируем утечку IPv6 через Wintun (чёрная дыра внутри туннеля для IPv6-only маршрутов)
+		_, _ = runHiddenCmd("netsh", "interface", "ipv6", "add", "route", "prefix=::/1", "interface="+fmt.Sprint(cfg.IfIndex), "metric=1", "store=active")
+		_, _ = runHiddenCmd("netsh", "interface", "ipv6", "add", "route", "prefix=8000::/1", "interface="+fmt.Sprint(cfg.IfIndex), "metric=1", "store=active")
 	}
 
 	toAdd := BuildDesiredRoutes(cfg, physGw, physIf, domainIPs)
@@ -315,12 +325,17 @@ func Cleanup() error {
 	routeMu.Lock()
 	defer routeMu.Unlock()
 
+	prevIf := lastCfg.IfIndex
 	hasActiveSetup = false
 	lastCfg = Config{}
 
-	// Удаляем маршруты /1
-	exec.Command("route", "delete", "0.0.0.0", "mask", "128.0.0.0").Run()
-	exec.Command("route", "delete", "128.0.0.0", "mask", "128.0.0.0").Run()
+	// Удаляем маршруты /1 (IPv4 и IPv6)
+	_, _ = runHiddenCmd("route", "delete", "0.0.0.0", "mask", "128.0.0.0")
+	_, _ = runHiddenCmd("route", "delete", "128.0.0.0", "mask", "128.0.0.0")
+	if prevIf > 0 {
+		_, _ = runHiddenCmd("netsh", "interface", "ipv6", "delete", "route", "prefix=::/1", "interface="+fmt.Sprint(prevIf))
+		_, _ = runHiddenCmd("netsh", "interface", "ipv6", "delete", "route", "prefix=8000::/1", "interface="+fmt.Sprint(prevIf))
+	}
 
 	// Удаляем все добавленные специфичные маршруты
 	for i := len(activeRoutes) - 1; i >= 0; i-- {
@@ -338,27 +353,30 @@ func ActiveRouteCount() int {
 	return len(activeRoutes)
 }
 
-// SetupDNS настраивает DNS на Wintun интерфейсе.
+// SetupDNS настраивает DNS и минимальную метрику интерфейса на Wintun для защиты от SMHNR-утечек DNS Windows.
 func SetupDNS(ifaceName string, dns []string) error {
 	if len(dns) == 0 {
 		return nil
 	}
+	_, _ = runHiddenCmd("netsh", "interface", "ip", "set", "interface", "interface="+ifaceName, "metric=1")
 	args := []string{"interface", "ip", "set", "dnsservers", "name=" + ifaceName,
 		"static", dns[0], "register=none"}
-	if out, err := exec.Command("netsh", args...).CombinedOutput(); err != nil {
+	if out, err := runHiddenCmd("netsh", args...); err != nil {
 		return fmt.Errorf("netsh set dnsservers: %w (%s)", err, out)
 	}
 	for i, d := range dns[1:] {
 		args := []string{"interface", "ip", "add", "dnsservers", "name=" + ifaceName,
 			d, fmt.Sprintf("index=%d", i+2)}
-		exec.Command("netsh", args...).Run()
+		_, _ = runHiddenCmd("netsh", args...)
 	}
+	_, _ = runHiddenCmd("netsh", "interface", "ipv6", "set", "dnsservers", "name="+ifaceName, "static", "::1", "validate=no")
 	return nil
 }
 
-// CleanupDNS восстанавливает DNS (dhcp).
+// CleanupDNS восстанавливает DNS (dhcp) и автоматическую метрику интерфейса.
 func CleanupDNS(ifaceName string) error {
-	args := []string{"interface", "ip", "set", "dnsservers", "name=" + ifaceName, "dhcp"}
-	exec.Command("netsh", args...).Run()
+	_, _ = runHiddenCmd("netsh", "interface", "ip", "set", "dnsservers", "name="+ifaceName, "dhcp")
+	_, _ = runHiddenCmd("netsh", "interface", "ip", "set", "interface", "interface="+ifaceName, "metric=automatic")
+	_, _ = runHiddenCmd("netsh", "interface", "ipv6", "set", "dnsservers", "name="+ifaceName, "dhcp")
 	return nil
 }

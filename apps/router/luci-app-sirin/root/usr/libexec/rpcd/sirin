@@ -1,7 +1,7 @@
 #!/bin/sh
 
 CONFIG_FILE="${CONFIG_FILE:-/etc/sirin/client.toml}"
-VERSION="2.2.0"
+VERSION="2.3.0"
 
 # ВЫЗОВ ЧЕРЕЗ GO-БИНАРНИК (W3.1).
 # Если скомпилированный sirin-client доступен в системе, передаём обработку
@@ -17,7 +17,7 @@ if [ -n "$BIN" ] && [ -x "$BIN" ]; then
         call)
             cmd="$2"
             case "$cmd" in
-                status|reconcile|get_config|set_config|get_split_config|set_split_config|get_antidpi_config|set_antidpi_config|get_force_vpn_config|set_force_vpn_config|get_whitelist_config|set_whitelist_config|get_psn_proxy_config|set_psn_proxy_config|get_service_proxy_config|set_service_proxy_config)
+                status|reconcile|get_config|set_config|get_split_config|set_split_config|get_antidpi_config|set_antidpi_config|get_force_vpn_config|set_force_vpn_config|get_whitelist_config|set_whitelist_config|get_psn_proxy_config|set_psn_proxy_config|get_service_proxy_config|set_service_proxy_config|set_all_config|get_ru_direct_info)
                     input="$3"
                     if [ -z "$input" ]; then
                         input="$(cat 2>/dev/null)"
@@ -298,22 +298,27 @@ method_set_config() {
 
     mkdir -p "$(dirname "$CONFIG_FILE")"
     if [ -f "$CONFIG_FILE" ]; then
-        cp "$CONFIG_FILE" "${CONFIG_FILE}.bak.$(date +%s 2>/dev/null || echo $$)"
+        cp -f "$CONFIG_FILE" "${CONFIG_FILE}.bak"
+        chmod 600 "${CONFIG_FILE}.bak" 2>/dev/null || true
     fi
 
     TMP_CONF="/tmp/client.toml.tmp.$$"
-    awk -v new_gw="$NEW_GW" \
-        -v new_pw="$NEW_PW" \
-        -v new_did="$NEW_DID" \
-        -v new_rud="$NEW_RUD" \
-        -v new_mtu="$NEW_MTU" \
-        -v new_ks="$NEW_KS" \
-        -v new_norm_ttl="$NEW_NORM_TTL" \
-        -v new_targ_ttl="$NEW_TARG_TTL" \
-        -v new_int_dns="$NEW_INT_DNS" \
-        -v new_blk_dot="$NEW_BLK_DOT" \
-        -v new_dd="$NEW_DD" '
+    NEW_GW="$NEW_GW" NEW_PW="$NEW_PW" NEW_DID="$NEW_DID" NEW_RUD="$NEW_RUD" \
+    NEW_MTU="$NEW_MTU" NEW_KS="$NEW_KS" NEW_NORM_TTL="$NEW_NORM_TTL" \
+    NEW_TARG_TTL="$NEW_TARG_TTL" NEW_INT_DNS="$NEW_INT_DNS" \
+    NEW_BLK_DOT="$NEW_BLK_DOT" NEW_DD="$NEW_DD" awk '
     BEGIN {
+        new_gw = ENVIRON["NEW_GW"]
+        new_pw = ENVIRON["NEW_PW"]
+        new_did = ENVIRON["NEW_DID"]
+        new_rud = ENVIRON["NEW_RUD"]
+        new_mtu = ENVIRON["NEW_MTU"]
+        new_ks = ENVIRON["NEW_KS"]
+        new_norm_ttl = ENVIRON["NEW_NORM_TTL"]
+        new_targ_ttl = ENVIRON["NEW_TARG_TTL"]
+        new_int_dns = ENVIRON["NEW_INT_DNS"]
+        new_blk_dot = ENVIRON["NEW_BLK_DOT"]
+        new_dd = ENVIRON["NEW_DD"]
         in_top = 1
         seen_gw = 0
         seen_pw = 0
@@ -425,6 +430,7 @@ method_set_config() {
 
     if [ -s "$TMP_CONF" ]; then
         mv "$TMP_CONF" "$CONFIG_FILE"
+        chmod 600 "$CONFIG_FILE" 2>/dev/null || true
         if [ -n "$PW_WARN" ]; then
             printf '{"ok":true,"warn":"%s"}\n' "$PW_WARN"
         else
@@ -702,19 +708,23 @@ method_set_split_config() {
 
     mkdir -p "$(dirname "$CONFIG_FILE")"
     if [ -f "$CONFIG_FILE" ]; then
-        cp "$CONFIG_FILE" "${CONFIG_FILE}.bak.$(date +%s 2>/dev/null || echo $$)"
+        cp -f "$CONFIG_FILE" "${CONFIG_FILE}.bak"
+        chmod 600 "${CONFIG_FILE}.bak" 2>/dev/null || true
     else
         touch "$CONFIG_FILE"
     fi
 
     TMP_CONF="/tmp/client.toml.split.$$"
-    awk -v new_mode="$SPLIT_MODE" \
-        -v new_use_ru="$SPLIT_RU" \
-        -v new_cidrs="$CLEAN_CIDRS" \
-        -v new_domains="$CLEAN_DOMAINS" \
-        -v new_ports="$CLEAN_PORTS" \
-        -v new_port_mode="$SPLIT_PORT_MODE" '
+    SPLIT_MODE="$SPLIT_MODE" SPLIT_RU="$SPLIT_RU" CLEAN_CIDRS="$CLEAN_CIDRS" \
+    CLEAN_DOMAINS="$CLEAN_DOMAINS" CLEAN_PORTS="$CLEAN_PORTS" \
+    SPLIT_PORT_MODE="$SPLIT_PORT_MODE" awk '
     BEGIN {
+        new_mode = ENVIRON["SPLIT_MODE"]
+        new_use_ru = ENVIRON["SPLIT_RU"]
+        new_cidrs = ENVIRON["CLEAN_CIDRS"]
+        new_domains = ENVIRON["CLEAN_DOMAINS"]
+        new_ports = ENVIRON["CLEAN_PORTS"]
+        new_port_mode = ENVIRON["SPLIT_PORT_MODE"]
         in_split = 0
         split_written = 0
     }
@@ -783,6 +793,7 @@ method_set_split_config() {
 
     if [ -s "$TMP_CONF" ]; then
         mv "$TMP_CONF" "$CONFIG_FILE"
+        chmod 600 "$CONFIG_FILE" 2>/dev/null || true
         printf '{"ok":true}\n'
     else
         rm -f "$TMP_CONF"
@@ -931,15 +942,18 @@ method_set_antidpi_config() {
 
     mkdir -p "$(dirname "$CONFIG_FILE")"
     TMP_CONF="/tmp/client.toml.tmp.$$"
-    awk -v en="$NEW_AD_EN" \
-        -v port="$NEW_AD_PORT" \
-        -v sp="$NEW_AD_SP" \
-        -v qr="$NEW_AD_QR" \
-        -v yt="$NEW_AD_YT" \
-        -v ig="$NEW_AD_IG" \
-        -v dc="$NEW_AD_DC" \
-        -v cd="$NEW_AD_CD" '
+    NEW_AD_EN="$NEW_AD_EN" NEW_AD_PORT="$NEW_AD_PORT" NEW_AD_SP="$NEW_AD_SP" \
+    NEW_AD_QR="$NEW_AD_QR" NEW_AD_YT="$NEW_AD_YT" NEW_AD_IG="$NEW_AD_IG" \
+    NEW_AD_DC="$NEW_AD_DC" NEW_AD_CD="$NEW_AD_CD" awk '
     BEGIN {
+        en = ENVIRON["NEW_AD_EN"]
+        port = ENVIRON["NEW_AD_PORT"]
+        sp = ENVIRON["NEW_AD_SP"]
+        qr = ENVIRON["NEW_AD_QR"]
+        yt = ENVIRON["NEW_AD_YT"]
+        ig = ENVIRON["NEW_AD_IG"]
+        dc = ENVIRON["NEW_AD_DC"]
+        cd = ENVIRON["NEW_AD_CD"]
         in_ad = 0
         seen_ad = 0
     }
@@ -980,6 +994,7 @@ method_set_antidpi_config() {
 
     if [ -s "$TMP_CONF" ]; then
         mv "$TMP_CONF" "$CONFIG_FILE"
+        chmod 600 "$CONFIG_FILE" 2>/dev/null || true
         printf '{"ok":true}\n'
     else
         rm -f "$TMP_CONF"
@@ -1158,10 +1173,19 @@ method_set_whitelist_config() {
     ')"
 
     TMP_CONF="/tmp/sirin_client_$$.tmp"
-    awk -v en="$NEW_WL_EN" -v mode="$NEW_WL_MODE" -v port="$NEW_WL_PORT" \
-        -v dtls="$NEW_WL_DTLS" -v turn="$NEW_WL_TURN" -v realm="$NEW_WL_REALM" \
-        -v target="$NEW_WL_TARGET" -v vk="$NEW_WL_VK" -v dion="$NEW_WL_DION" '
+    NEW_WL_EN="$NEW_WL_EN" NEW_WL_MODE="$NEW_WL_MODE" NEW_WL_PORT="$NEW_WL_PORT" \
+    NEW_WL_DTLS="$NEW_WL_DTLS" NEW_WL_TURN="$NEW_WL_TURN" NEW_WL_REALM="$NEW_WL_REALM" \
+    NEW_WL_TARGET="$NEW_WL_TARGET" NEW_WL_VK="$NEW_WL_VK" NEW_WL_DION="$NEW_WL_DION" awk '
     BEGIN {
+        en = ENVIRON["NEW_WL_EN"]
+        mode = ENVIRON["NEW_WL_MODE"]
+        port = ENVIRON["NEW_WL_PORT"]
+        dtls = ENVIRON["NEW_WL_DTLS"]
+        turn = ENVIRON["NEW_WL_TURN"]
+        realm = ENVIRON["NEW_WL_REALM"]
+        target = ENVIRON["NEW_WL_TARGET"]
+        vk = ENVIRON["NEW_WL_VK"]
+        dion = ENVIRON["NEW_WL_DION"]
         in_wl = 0
         seen_wl = 0
     }
@@ -1204,6 +1228,7 @@ method_set_whitelist_config() {
 
     if [ -s "$TMP_CONF" ]; then
         mv "$TMP_CONF" "$CONFIG_FILE"
+        chmod 600 "$CONFIG_FILE" 2>/dev/null || true
         printf '{"ok":true}\n'
     else
         rm -f "$TMP_CONF"
@@ -1295,8 +1320,9 @@ method_set_psn_proxy_config() {
     fi
 
     TMP_CONF="/tmp/sirin_client_$$.tmp"
-    awk -v en="$NEW_P_EN" -v typ="$NEW_P_TYPE" -v host="$NEW_P_HOST" -v port="$NEW_P_PORT" \
-        -v user="$NEW_P_USER" -v pass="$NEW_P_PASS" -v via="$NEW_P_VIA" -v dl="$NEW_P_DL" '
+    NEW_P_EN="$NEW_P_EN" NEW_P_TYPE="$NEW_P_TYPE" NEW_P_HOST="$NEW_P_HOST" \
+    NEW_P_PORT="$NEW_P_PORT" NEW_P_USER="$NEW_P_USER" NEW_P_PASS="$NEW_P_PASS" \
+    NEW_P_VIA="$NEW_P_VIA" NEW_P_DL="$NEW_P_DL" awk '
     function emit() {
         print "[psn_proxy]"
         print "enabled = " en
@@ -1309,7 +1335,17 @@ method_set_psn_proxy_config() {
         print "include_downloads = " dl
         print ""
     }
-    BEGIN { in_p = 0; seen = 0 }
+    BEGIN {
+        en = ENVIRON["NEW_P_EN"]
+        typ = ENVIRON["NEW_P_TYPE"]
+        host = ENVIRON["NEW_P_HOST"]
+        port = ENVIRON["NEW_P_PORT"]
+        user = ENVIRON["NEW_P_USER"]
+        pass = ENVIRON["NEW_P_PASS"]
+        via = ENVIRON["NEW_P_VIA"]
+        dl = ENVIRON["NEW_P_DL"]
+        in_p = 0; seen = 0
+    }
     /^\[psn_proxy\]/ { in_p = 1; seen = 1; emit(); next }
     /^\[/ && !/^\[psn_proxy\]/ { in_p = 0 }
     !in_p { print $0 }
@@ -1458,8 +1494,13 @@ method_set_force_vpn_config() {
     ')"
 
     TMP_CONF="/tmp/sirin_client_$$.tmp"
-    awk -v en="$NEW_FV_EN" -v srv="$NEW_FV_SRV" -v dom="$NEW_FV_DOM" -v cidr="$NEW_FV_CIDR" '
+    NEW_FV_EN="$NEW_FV_EN" NEW_FV_SRV="$NEW_FV_SRV" NEW_FV_DOM="$NEW_FV_DOM" \
+    NEW_FV_CIDR="$NEW_FV_CIDR" awk '
     BEGIN {
+        en = ENVIRON["NEW_FV_EN"]
+        srv = ENVIRON["NEW_FV_SRV"]
+        dom = ENVIRON["NEW_FV_DOM"]
+        cidr = ENVIRON["NEW_FV_CIDR"]
         in_fv = 0
         seen_fv = 0
     }
@@ -1492,6 +1533,7 @@ method_set_force_vpn_config() {
 
     if [ -s "$TMP_CONF" ]; then
         mv "$TMP_CONF" "$CONFIG_FILE"
+        chmod 600 "$CONFIG_FILE" 2>/dev/null || true
         printf '{"ok":true}\n'
     else
         rm -f "$TMP_CONF"
@@ -1892,25 +1934,32 @@ run_upgrade_bg() {
     fi
 
     set_upgrade_status '{"state":"running","step":"Проверка контрольной суммы SHA-256..."}'
-    if command -v sha256sum >/dev/null 2>&1; then
-        checksums_url="${url%/*}/checksums.txt"
-        asset_file="${url##*/}"
-        tmp_sums="/tmp/sirin_checksums.$$.txt"
-        rm -f "$tmp_sums"
-        if download_file "$checksums_url" "$tmp_sums" && [ -s "$tmp_sums" ]; then
-            expected_sha=$(awk -v f="$asset_file" '$2 == f || $2 == "*" f { print $1; exit }' "$tmp_sums")
-            rm -f "$tmp_sums"
-            if [ -n "$expected_sha" ]; then
-                actual_sha=$(sha256sum "$tmp_pkg" | awk '{print $1}')
-                if [ "$actual_sha" != "$expected_sha" ]; then
-                    rm -f "$tmp_pkg"
-                    set_upgrade_status "$(printf '{"state":"error","error":"Ошибка проверки SHA-256 (ожидалось %s, получено %s)"}' "$expected_sha" "$actual_sha")"
-                    return
-                fi
-            fi
-        else
-            rm -f "$tmp_sums"
-        fi
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        rm -f "$tmp_pkg"
+        set_upgrade_status '{"state":"error","error":"sha256sum не найден (невозможна безопасная проверка пакета)"}'
+        return
+    fi
+    checksums_url="${url%/*}/checksums.txt"
+    asset_file="${url##*/}"
+    tmp_sums="/tmp/sirin_checksums.$$.txt"
+    rm -f "$tmp_sums"
+    if ! download_file "$checksums_url" "$tmp_sums" || [ ! -s "$tmp_sums" ]; then
+        rm -f "$tmp_sums" "$tmp_pkg"
+        set_upgrade_status '{"state":"error","error":"Не удалось скачать checksums.txt для проверки целостности"}'
+        return
+    fi
+    expected_sha=$(ASSET_FILE="$asset_file" awk 'BEGIN{f=ENVIRON["ASSET_FILE"]} $2 == f || $2 == "*" f { print $1; exit }' "$tmp_sums")
+    rm -f "$tmp_sums"
+    if [ -z "$expected_sha" ]; then
+        rm -f "$tmp_pkg"
+        set_upgrade_status '{"state":"error","error":"Контрольная сумма для пакета не найдена в checksums.txt"}'
+        return
+    fi
+    actual_sha=$(sha256sum "$tmp_pkg" | awk '{print $1}')
+    if [ "$actual_sha" != "$expected_sha" ]; then
+        rm -f "$tmp_pkg"
+        set_upgrade_status "$(printf '{"state":"error","error":"Ошибка проверки SHA-256 (ожидалось %s, получено %s)"}' "$expected_sha" "$actual_sha")"
+        return
     fi
 
     set_upgrade_status '{"state":"running","step":"Установка пакета..."}'
@@ -1920,7 +1969,7 @@ run_upgrade_bg() {
         install_out=$(apk add --allow-untrusted "$tmp_pkg" 2>&1)
         ret=$?
     else
-        install_out=$(opkg install --force-reinstall "$tmp_pkg" 2>&1)
+        install_out=$(opkg install --force-reinstall --force-architecture "$tmp_pkg" 2>&1)
         ret=$?
     fi
 
@@ -1983,8 +2032,12 @@ method_upgrade() {
         return
     fi
 
-    # Строгий allowlist источника обновлений: запрещаем скачивание с произвольных URL
+    # Строгий allowlist источника обновлений: запрещаем скачивание с произвольных URL и path traversal
     case "$url" in
+        *..*)
+            printf '{"ok":false,"error":"Недопустимый URL обновления (обнаружен path traversal)"}\n'
+            return
+            ;;
         https://github.com/goodbrat-lab/sirin-vpn/releases/download/*) ;;
         *)
             printf '{"ok":false,"error":"Недопустимый URL обновления (разрешены только официальные релизы GitHub)"}\n'
@@ -2090,6 +2143,14 @@ case "$1" in
     "domains": "array",
     "exclude_domains": "array",
     "include_downloads": "bool"
+  },
+  "set_all_config": {
+    "config": "table",
+    "split": "table",
+    "antidpi": "table",
+    "force_vpn": "table",
+    "whitelist": "table",
+    "service_proxy": "table"
   },
   "start": {},
   "stop": {},

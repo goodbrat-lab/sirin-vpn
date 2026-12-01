@@ -379,3 +379,103 @@ dialog h2 {
 .action-btn:hover {
     opacity: 0.9;
 }
+
+.header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.status-pill {
+    display: inline-block;
+    margin-top: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.4px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--m-dim);
+}
+
+.status-pill.is-vpn {
+    color: #5cb85c;
+    border-color: rgba(92, 184, 92, 0.4);
+    background: rgba(92, 184, 92, 0.12);
+}
+
+.status-pill.is-zapret {
+    color: #00f0ff;
+    border-color: rgba(0, 240, 255, 0.45);
+    background: rgba(0, 240, 255, 0.12);
+}
+
+.key-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+
+.key-row input[type="text"] {
+    flex: 1;
+}
+
+.advanced-details {
+    margin: 10px 0 14px;
+    background: var(--m-space);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: var(--m-radius-input);
+    padding: 8px 10px;
+}
+
+.advanced-details summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--m-text);
+}
+
+.advanced-body {
+    margin-top: 10px;
+}
+
+.field select {
+    background: var(--m-space);
+    border: 1px solid var(--m-accent-off);
+    border-radius: var(--m-radius-input);
+    color: var(--m-text);
+    padding: 8px 10px;
+    font-size: var(--m-fs-body-medium);
+    outline: none;
+}
+
+.log-drawer {
+    flex-direction: column;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 8px 10px;
+    margin: 0 16px 10px;
+    max-height: 150px;
+}
+
+.log-drawer-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    color: var(--m-dim);
+    margin-bottom: 6px;
+}
+
+.log-output {
+    margin: 0;
+    font-family: monospace;
+    font-size: 10.5px;
+    line-height: 1.35;
+    color: var(--m-text);
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+}

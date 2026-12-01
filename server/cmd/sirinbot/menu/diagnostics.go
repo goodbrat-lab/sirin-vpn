@@ -439,6 +439,7 @@ func (m *Manager) ExecuteDiagnostics(c tele.Context) error {
 		Releases:   defaultReleaseCache,
 		TCPProbe:   diagnostics.DefaultTCPProbe,
 		IsAdmin:    m.bot.IsAdmin(userID),
+		AdminToken: m.bot.Config().APIAdminToken,
 	}
 
 	engine := diagnostics.NewEngine(deps)

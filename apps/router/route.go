@@ -925,8 +925,9 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 	// Chain prerouting (только для клиентов локальной сети lanIface!)
 	// Входящие пакеты из WAN/PPPoE не должны маркироваться, чтобы ответный трафик
 	// возвращался в LAN через таблицу main, а не отправлялся обратно в WAN/TUN.
+	// priority -90 (после dstnat -100, до filter 0): чтобы ct status dnat уже сработал для перенаправленного трафика.
 	b.WriteString("    chain prerouting {\n")
-	b.WriteString("        type filter hook prerouting priority mangle; policy accept;\n")
+	b.WriteString("        type filter hook prerouting priority -90; policy accept;\n")
 	b.WriteString(fmt.Sprintf("        iifname != \"%s\" return\n", lanIface))
 	b.WriteString("        ip daddr @local_cidrs return\n")
 	b.WriteString("        ct status dnat meta mark set 0x00000002 return\n")
@@ -1000,12 +1001,6 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 	// Chain forward (фильтрация LAN -> TUN + блокировка DoT + локальный отказ QUIC)
 	b.WriteString("    chain forward {\n")
 	b.WriteString("        type filter hook forward priority 0; policy accept;\n")
-	if antidpiOpts.Enabled && antidpiOpts.QUICReject {
-		// Шлюз на VPS также отклоняет udp dport 443 на sirin0; локальный reject на роутере
-		// мгновенно возвращает LAN-клиентам (Android TV / YouTube / Cronet) ICMP Port Unreachable
-		// вместо зависания [UNREPLIED] QUIC-сессий и ошибки «нет подключения».
-		b.WriteString(fmt.Sprintf("        iifname \"%s\" oifname \"%s\" udp dport 443 reject\n", lanIface, tunName))
-	}
 	if psnOpts.Enabled {
 		// QUIC к адресам PSN режем, чтобы клиент перешёл на TCP и попал в прокси
 		b.WriteString(fmt.Sprintf("        iifname \"%s\" ip daddr @psn_proxy_cidrs udp dport 443 reject\n", lanIface))
@@ -1017,6 +1012,10 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 		b.WriteString(fmt.Sprintf("        iifname \"%s\" ip daddr @force_vpn_cidrs oifname \"%s\" accept\n", lanIface, tunName))
 	}
 	if antidpiOpts.Enabled && antidpiOpts.QUICReject {
+		// Шлюз на VPS также отклоняет udp dport 443 на sirin0; локальный reject на роутере
+		// мгновенно возвращает LAN-клиентам (Android TV / YouTube / Cronet) ICMP Port Unreachable
+		// вместо зависания [UNREPLIED] QUIC-сессий и ошибки «нет подключения».
+		b.WriteString(fmt.Sprintf("        iifname \"%s\" oifname \"%s\" udp dport 443 reject\n", lanIface, tunName))
 		b.WriteString(fmt.Sprintf("        iifname \"%s\" ip daddr @antidpi_cidrs udp dport 443 reject\n", lanIface))
 	}
 	if opsecOpts.BlockDoT {
@@ -1032,6 +1031,21 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 	b.WriteString("    }\n")
 
 	b.WriteString("}\n")
+	if opsecOpts.BlockDoT || opsecOpts.InterceptDNS {
+		b.WriteString("table inet sirin_opsec {\n")
+		b.WriteString("    chain forward {\n")
+		b.WriteString("        type filter hook forward priority 0; policy accept;\n")
+		if opsecOpts.BlockDoT {
+			b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 tcp dport 853 reject\n", lanIface))
+			b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 udp dport 853 reject\n", lanIface))
+		}
+		if opsecOpts.InterceptDNS {
+			b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 tcp dport 53 reject\n", lanIface))
+			b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 udp dport 53 reject\n", lanIface))
+		}
+		b.WriteString("    }\n")
+		b.WriteString("}\n")
+	}
 	return b.String()
 }
 
@@ -1124,8 +1138,9 @@ func generateNftablesModeRulesExt(mode, portMode string, tcpPorts, udpPorts []st
 func cleanupRouting(cfg *Config, tun *tunDevice, serverHosts []string, wan wanInfo) {
 	log.Println("[route] Сброс маршрутов, ip rule и nftables...")
 
-	// 1. Удалить nftables таблицу
+	// 1. Удалить nftables таблицы (ip sirin и inet sirin_opsec)
 	_ = exec.Command("nft", "delete", "table", "ip", "sirin").Run()
+	_ = exec.Command("nft", "delete", "table", "inet", "sirin_opsec").Run()
 
 	// 2. Удалить ip rule для таблиц 100 и 200
 	_ = exec.Command("ip", "rule", "del", "pref", "10100").Run()
@@ -1166,11 +1181,12 @@ func cleanupRouting(cfg *Config, tun *tunDevice, serverHosts []string, wan wanIn
 	_ = exec.Command("iptables", "-t", "nat", "-D", "PREROUTING", "-i", lanIface, "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", "53").Run()
 	_ = exec.Command("iptables", "-D", "FORWARD", "-i", lanIface, "-p", "tcp", "--dport", "853", "-j", "REJECT").Run()
 	_ = exec.Command("iptables", "-D", "FORWARD", "-i", lanIface, "-p", "udp", "--dport", "853", "-j", "REJECT").Run()
+	_ = exec.Command("ip6tables", "-D", "FORWARD", "-i", lanIface, "-p", "tcp", "--dport", "853", "-j", "REJECT").Run()
+	_ = exec.Command("ip6tables", "-D", "FORWARD", "-i", lanIface, "-p", "udp", "--dport", "853", "-j", "REJECT").Run()
 	_ = exec.Command("iptables", "-t", "mangle", "-D", "POSTROUTING", "-o", tun.name, "-j", "TTL", "--ttl-set", "64").Run()
 	_ = exec.Command("iptables", "-t", "mangle", "-D", "POSTROUTING", "-o", tun.name, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu").Run()
-
-	// 7. Удалить nftables таблицу Kill Switch
-	cleanupKillSwitch()
+	// Примечание: inet sirin_killswitch НЕ удаляется при cleanupRouting() (переподключении),
+	// а снимается только явно при выключении Kill Switch или остановке сервиса (SIGINT/SIGTERM).
 }
 
 // getWanHostRoutes возвращает список IPv4 хост-маршрутов (/32), привязанных к WAN-интерфейсу.
@@ -1248,6 +1264,9 @@ func generateKillSwitchNftablesRules(lanIface, wanIface, mode string, allowedDes
 	b.WriteString("        type filter hook forward priority 10; policy accept;\n")
 	b.WriteString(fmt.Sprintf("        iifname != \"%s\" accept\n", lanIface))
 	b.WriteString(fmt.Sprintf("        oifname != \"%s\" accept\n", wanIface))
+	// Блокируем IPv6-утечки LAN -> WAN, так как туннель sirin0 работает только по IPv4
+	b.WriteString("        meta nfproto ipv6 meta l4proto tcp reject with tcp reset\n")
+	b.WriteString("        meta nfproto ipv6 drop\n")
 	if len(validDest) > 0 {
 		b.WriteString("        ip daddr @allowed_dest accept\n")
 	}
@@ -1291,8 +1310,15 @@ func setupIptables(tunName, lanIface string, opsec ...OpSecOptions) {
 		if targetTTL <= 0 || targetTTL > 255 {
 			targetTTL = 64
 		}
-		runCmd("iptables", "-t", "mangle", "-I", "POSTROUTING", "1", "-o", tunName, "-j", "TTL", "--ttl-set", strconv.Itoa(targetTTL))
+		if !strings.EqualFold(opts.TTLMode, "preserve") {
+			runCmd("iptables", "-t", "mangle", "-I", "POSTROUTING", "1", "-o", tunName, "-j", "TTL", "--ttl-set", strconv.Itoa(targetTTL))
+		}
 		runCmd("iptables", "-t", "mangle", "-I", "POSTROUTING", "2", "-o", tunName, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu")
+	}
+	// Минимальный IPv6 DoT / forwarding block на ip6tables при fallback
+	if opts.BlockDoT {
+		runCmd("ip6tables", "-I", "FORWARD", "1", "-i", lanIface, "-p", "tcp", "--dport", "853", "-j", "REJECT")
+		runCmd("ip6tables", "-I", "FORWARD", "2", "-i", lanIface, "-p", "udp", "--dport", "853", "-j", "REJECT")
 	}
 }
 

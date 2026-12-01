@@ -8,7 +8,7 @@
 # Логирование: /var/log/sirin-probe.log (logrotate)
 # ==============================================================================
 
-set -u
+set -euo pipefail
 
 CONFIG_FILE="/etc/sirin-probe/config.env"
 if [ -f "$CONFIG_FILE" ]; then
@@ -16,13 +16,14 @@ if [ -f "$CONFIG_FILE" ]; then
     . "$CONFIG_FILE"
 fi
 
+API_DOMAIN="${API_DOMAIN:-crp.guseynovia.ru}"
 VPN_HOST="${VPN_HOST:-${1:-}}"
 if [ -z "$VPN_HOST" ]; then
-    VPN_HOST=$(getent ahosts "crp.guseynovia.ru" 2>/dev/null | awk '{print $1}' | head -n 1)
+    VPN_HOST=$(getent ahosts "$API_DOMAIN" 2>/dev/null | awk '{print $1}' | head -n 1 || true)
 fi
 VPN_PORT="${VPN_PORT:-443}"
-VPN_HEALTH_URL="${VPN_HEALTH_URL:-https://${VPN_HOST}/health}"
-API_URL="${API_URL:-https://crp.guseynovia.ru/health}"
+VPN_HEALTH_URL="${VPN_HEALTH_URL:-https://${API_DOMAIN}/health}"
+API_URL="${API_URL:-https://${API_DOMAIN}/health}"
 TIMEOUT_SEC="${TIMEOUT_SEC:-5}"
 FAIL_THRESHOLD="${FAIL_THRESHOLD:-3}"
 LOG_FILE="${LOG_FILE:-/var/log/sirin-probe.log}"
@@ -51,23 +52,27 @@ send_telegram() {
         return 0
     fi
 
-    curl -s -m 10 -X POST "https://api.telegram.org/bot${TG_AUTH}/sendMessage" \
-        -d "chat_id=${TG_RECIPIENT}" \
-        -d "text=${text}" \
+    curl -s --max-time 10 -X POST "https://api.telegram.org/bot${TG_AUTH}/sendMessage" \
+        --data-urlencode "chat_id=${TG_RECIPIENT}" \
+        --data-urlencode "text=${text}" \
         -d "parse_mode=Markdown" > /dev/null 2>&1 || true
 }
 
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 # ------------------------------------------------------------------------------
-# 1. Проверка VPN эндпоинта (HTTPS health или TCP connect на 443)
+# 1. Проверка VPN эндпоинта (HTTPS health с --resolve или TCP connect на 443)
 # ------------------------------------------------------------------------------
 vpn_ok=0
 vpn_code="000"
 vpn_latency_ms=0
 
-# Попытка HTTPS health
-http_check=$(curl -s -k -o /dev/null -w "%{http_code}:%{time_total}" -m "$TIMEOUT_SEC" "$VPN_HEALTH_URL" 2>/dev/null || echo "000:0")
+# Попытка HTTPS health без отключения TLS-верификации
+resolve_opts=()
+if [ -n "$VPN_HOST" ]; then
+    resolve_opts=(--resolve "${API_DOMAIN}:443:${VPN_HOST}")
+fi
+http_check=$(curl -s "${resolve_opts[@]}" -o /dev/null -w "%{http_code}:%{time_total}" -m "$TIMEOUT_SEC" "$VPN_HEALTH_URL" 2>/dev/null || echo "000:0")
 h_code=$(echo "$http_check" | cut -d':' -f1)
 h_time=$(echo "$http_check" | cut -d':' -f2)
 
@@ -118,7 +123,7 @@ fi
 # 2. Проверка API эндпоинта (HTTP GET /health)
 # ------------------------------------------------------------------------------
 api_ok=0
-api_check=$(curl -s -k -o /dev/null -w "%{http_code}:%{time_total}" -m "$TIMEOUT_SEC" "$API_URL" 2>/dev/null || echo "000:0")
+api_check=$(curl -s -o /dev/null -w "%{http_code}:%{time_total}" -m "$TIMEOUT_SEC" "$API_URL" 2>/dev/null || echo "000:0")
 api_code=$(echo "$api_check" | cut -d':' -f1)
 api_time=$(echo "$api_check" | cut -d':' -f2)
 api_latency_ms=$(awk "BEGIN {print int($api_time * 1000)}")

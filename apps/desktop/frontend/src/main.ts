@@ -7,13 +7,64 @@ const feather = new SirinFeather(canvas, 'disconnected');
 
 const statusLabel = document.getElementById('status-label')!;
 const stateText = document.getElementById('state-text')!;
+const statusPill = document.getElementById('status-pill');
 const transportText = document.getElementById('transport-text')!;
 const connectBtn = document.getElementById('connect-btn') as HTMLButtonElement;
+const logsToggleBtn = document.getElementById('logs-toggle-btn');
+const closeLogsBtn = document.getElementById('close-logs-btn');
+const logDrawer = document.getElementById('log-drawer');
+const logOutput = document.getElementById('log-output');
 
 let currentState = 'disconnected';
+const logLines: string[] = [];
+
+function parseLines(text: string): string[] {
+    return text.split('\n').map(s => s.trim()).filter(s => s.length > 0);
+}
+
+function appendLog(line: string) {
+    if (!line) return;
+    logLines.push(line);
+    if (logLines.length > 200) {
+        logLines.splice(0, logLines.length - 200);
+    }
+    if (logOutput) {
+        logOutput.textContent = logLines.join('\n');
+        logOutput.scrollTop = logOutput.scrollHeight;
+    }
+}
+
+function updatePill(state: string, winner?: string) {
+    if (!statusPill) return;
+    statusPill.classList.remove('is-sleep', 'is-vpn', 'is-zapret');
+    if (state !== 'connected') {
+        statusPill.textContent = state === 'connecting' ? 'Handshake...' : 'Sleep';
+        statusPill.classList.add('is-sleep');
+        return;
+    }
+    if (winner && winner.toLowerCase().includes('zapret')) {
+        statusPill.textContent = 'Zapret 2';
+        statusPill.classList.add('is-zapret');
+    } else {
+        statusPill.textContent = 'Active VPN';
+        statusPill.classList.add('is-vpn');
+    }
+}
+
+function setUpdateMessage(accentText: string, color: string, bold: boolean, suffixText = '') {
+    updateMessage.textContent = '';
+    const span = document.createElement('span');
+    span.style.color = color;
+    if (bold) span.style.fontWeight = 'bold';
+    span.textContent = accentText;
+    updateMessage.appendChild(span);
+    if (suffixText) {
+        updateMessage.appendChild(document.createTextNode(suffixText));
+    }
+}
 
 connectBtn.addEventListener('click', async () => {
-    if (currentState === 'connected') {
+    if (currentState === 'connected' || currentState === 'connecting') {
         await App.Disconnect();
     } else if (currentState === 'disconnected' || currentState === 'error') {
         const key = await App.GetKey();
@@ -29,19 +80,22 @@ function handleStateUpdate(payload: any) {
     const state = payload?.state || 'disconnected';
     currentState = state;
     feather.setState(state);
-    
+
     switch (state) {
-        case 'disconnected': 
+        case 'disconnected':
             statusLabel.textContent = 'Отключено';
             stateText.textContent = 'Не подключено';
             connectBtn.textContent = 'Подключить';
             connectBtn.classList.remove('danger');
             transportText.textContent = '';
+            updatePill('disconnected');
             break;
         case 'connecting':
             statusLabel.textContent = 'Подключение...';
             stateText.textContent = 'Подключение...';
             connectBtn.textContent = 'Отмена';
+            connectBtn.classList.add('danger');
+            updatePill('connecting');
             break;
         case 'connected':
             statusLabel.textContent = 'Защищено';
@@ -52,34 +106,53 @@ function handleStateUpdate(payload: any) {
             break;
         case 'error':
             statusLabel.textContent = 'Ошибка';
-            stateText.textContent = payload.error || 'Ошибка';
+            stateText.textContent = payload?.error || 'Ошибка';
             connectBtn.textContent = 'Повторить';
+            connectBtn.classList.remove('danger');
+            updatePill('error');
             break;
     }
 }
 
-// Слушаем события через Wails v3 runtime
 Events.On('vpn:state', (ev: any) => {
     handleStateUpdate(ev?.data !== undefined ? ev.data : ev);
 });
 
 Events.On('vpn:log', (ev: any) => {
     const data = ev?.data !== undefined ? ev.data : ev;
-    console.log('[log]', data?.message || data);
+    const msg = data?.message || (typeof data === 'string' ? data : JSON.stringify(data));
+    appendLog(msg);
 });
-
-if ((window as any).runtime?.EventsOn) {
-    (window as any).runtime.EventsOn('vpn:state', handleStateUpdate);
-    (window as any).runtime.EventsOn('vpn:log', (payload: any) => {
-        console.log('[log]', payload?.message || payload);
-    });
-}
 
 async function refreshStatus() {
     const status = await App.GetStatus();
     if (status) {
         transportText.textContent = status.winner ? `via ${status.winner}` : '';
+        updatePill(status.state || currentState, status.winner);
     }
+}
+
+async function toggleLogs(show?: boolean) {
+    if (!logDrawer) return;
+    const shouldShow = show !== undefined ? show : logDrawer.style.display === 'none';
+    logDrawer.style.display = shouldShow ? 'flex' : 'none';
+    if (shouldShow && logLines.length === 0) {
+        try {
+            const history = await App.GetLogs();
+            if (Array.isArray(history)) {
+                history.forEach((line: string) => appendLog(line));
+            }
+        } catch (e) {
+            console.error('GetLogs error:', e);
+        }
+    }
+}
+
+if (logsToggleBtn) {
+    logsToggleBtn.addEventListener('click', () => toggleLogs());
+}
+if (closeLogsBtn) {
+    closeLogsBtn.addEventListener('click', () => toggleLogs(false));
 }
 
 // Настройки
@@ -87,7 +160,7 @@ let currentLatestUpdate: any = null;
 
 async function openSettings() {
     const dialog = document.getElementById('settings-dialog') as HTMLDialogElement;
-    
+
     try {
         const ver = await App.GetAppVersion();
         const verLabel = document.getElementById('app-version-label');
@@ -106,6 +179,12 @@ async function openSettings() {
     try {
         const cfg: any = await App.GetRoutingConfig();
         if (cfg) {
+            const autoToggle = document.getElementById('autoconnect-toggle') as HTMLInputElement;
+            if (autoToggle) autoToggle.checked = Boolean(cfg.auto_connect);
+
+            const ksToggle = document.getElementById('killswitch-toggle') as HTMLInputElement;
+            if (ksToggle) ksToggle.checked = cfg.kill_switch !== false;
+
             const ruToggle = document.getElementById('rudirect-toggle') as HTMLInputElement;
             if (ruToggle) ruToggle.checked = cfg.ru_direct !== false;
 
@@ -118,12 +197,37 @@ async function openSettings() {
 
             const cidrsInput = document.getElementById('cidrs-input') as HTMLTextAreaElement;
             if (cidrsInput) cidrsInput.value = (cfg.split_cidrs || []).join('\n');
+
+            const wlToggle = document.getElementById('whitelist-enabled-toggle') as HTMLInputElement;
+            if (wlToggle) wlToggle.checked = Boolean(cfg.whitelist_enabled);
+
+            const wlMode = document.getElementById('whitelist-mode-select') as HTMLSelectElement;
+            if (wlMode) wlMode.value = cfg.whitelist_mode === 'always' ? 'always' : 'auto';
+
+            const vkInput = document.getElementById('vk-hashes-input') as HTMLTextAreaElement;
+            if (vkInput) vkInput.value = (cfg.vk_hashes || []).join('\n');
+
+            const dionInput = document.getElementById('dion-slugs-input') as HTMLTextAreaElement;
+            if (dionInput) dionInput.value = (cfg.dion_slugs || []).join('\n');
+
+            const ddInput = document.getElementById('deaddrop-urls-input') as HTMLTextAreaElement;
+            if (ddInput) ddInput.value = (cfg.dead_drop_urls || []).join('\n');
         }
     } catch (e) {
         console.error('GetRoutingConfig error:', e);
     }
 
     dialog.showModal();
+}
+
+const clearKeyBtn = document.getElementById('clear-key-btn');
+if (clearKeyBtn) {
+    clearKeyBtn.addEventListener('click', async () => {
+        const keyInput = document.getElementById('key-input') as HTMLInputElement;
+        if (keyInput) keyInput.value = '';
+        await App.ClearKey();
+        statusLabel.textContent = 'Ключ удалён';
+    });
 }
 
 // Проверка обновлений десктопа
@@ -155,7 +259,12 @@ if (checkUpdateBtn) {
 
             if (info.available) {
                 currentLatestUpdate = info;
-                updateMessage.innerHTML = `<span style="color:#5cb85c; font-weight:bold;">Доступна версия ${info.latest_version}</span> (текущая: ${info.current_version})`;
+                setUpdateMessage(
+                    `Доступна версия ${info.latest_version}`,
+                    '#5cb85c',
+                    true,
+                    ` (текущая: ${info.current_version})`
+                );
                 if (info.release_notes) {
                     updateNotes.textContent = info.release_notes;
                     updateNotes.style.display = 'block';
@@ -163,7 +272,7 @@ if (checkUpdateBtn) {
                 applyUpdateBtn.textContent = `Обновить до v${info.latest_version}`;
                 applyUpdateBtn.style.display = 'block';
             } else {
-                updateMessage.innerHTML = `<span style="color:#5cb85c;">✓ У вас актуальная версия (${info.current_version})</span>`;
+                setUpdateMessage(`✓ У вас актуальная версия (${info.current_version})`, '#5cb85c', false);
             }
         } catch (e: any) {
             checkUpdateBtn.disabled = false;
@@ -184,7 +293,7 @@ if (applyUpdateBtn) {
 
         try {
             await App.InstallUpdate(currentLatestUpdate.download_url);
-            updateMessage.innerHTML = '<span style="color:#5cb85c; font-weight:bold;">✓ Обновление установлено! Перезапуск...</span>';
+            setUpdateMessage('✓ Обновление установлено! Перезапуск...', '#5cb85c', true);
         } catch (e: any) {
             applyUpdateBtn.disabled = false;
             applyUpdateBtn.textContent = 'Повторить обновление';
@@ -206,23 +315,40 @@ document.getElementById('save-settings')!.addEventListener('click', async () => 
         return;
     }
 
+    const autoToggle = document.getElementById('autoconnect-toggle') as HTMLInputElement;
+    const autoConnect = autoToggle ? autoToggle.checked : false;
+
+    const ksToggle = document.getElementById('killswitch-toggle') as HTMLInputElement;
+    const killSwitch = ksToggle ? ksToggle.checked : true;
+
     const ruToggle = document.getElementById('rudirect-toggle') as HTMLInputElement;
     const ruDirect = ruToggle ? ruToggle.checked : true;
 
     const selectedRadio = document.querySelector('input[name="split-mode"]:checked') as HTMLInputElement;
     const splitMode = selectedRadio ? selectedRadio.value : 'bypass';
 
-    const domainsText = (document.getElementById('domains-input') as HTMLTextAreaElement).value;
-    const domains = domainsText.split('\n').map(s => s.trim()).filter(s => s.length > 0);
+    const domains = parseLines((document.getElementById('domains-input') as HTMLTextAreaElement).value);
+    const cidrs = parseLines((document.getElementById('cidrs-input') as HTMLTextAreaElement).value);
 
-    const cidrsText = (document.getElementById('cidrs-input') as HTMLTextAreaElement).value;
-    const cidrs = cidrsText.split('\n').map(s => s.trim()).filter(s => s.length > 0);
+    const wlEnabled = (document.getElementById('whitelist-enabled-toggle') as HTMLInputElement)?.checked || false;
+    const wlMode = (document.getElementById('whitelist-mode-select') as HTMLSelectElement)?.value || 'auto';
+    const vkHashes = parseLines((document.getElementById('vk-hashes-input') as HTMLTextAreaElement)?.value || '');
+    const dionSlugs = parseLines((document.getElementById('dion-slugs-input') as HTMLTextAreaElement)?.value || '');
+    const deadDropURLs = parseLines((document.getElementById('deaddrop-urls-input') as HTMLTextAreaElement)?.value || '');
 
     if (key) {
         await App.SaveKey(key);
+    } else {
+        await App.ClearKey();
     }
+    await App.SaveBehaviorConfig(autoConnect, killSwitch);
     await App.SaveRoutingConfig(ruDirect, splitMode, cidrs, domains);
+    await App.SaveAdvancedConfig(deadDropURLs, wlEnabled, wlMode, vkHashes, dionSlugs);
 
     (document.getElementById('settings-dialog') as HTMLDialogElement).close();
-    statusLabel.textContent = 'Настройки сохранены';
+    statusLabel.textContent = (currentState === 'connected' || currentState === 'connecting')
+        ? 'Сохранено (переподключитесь)'
+        : 'Настройки сохранены';
 });
+
+refreshStatus();

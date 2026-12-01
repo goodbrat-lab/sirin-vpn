@@ -41,7 +41,7 @@ func buildXHTTPRequest(ctx context.Context, cfg *XHTTPConfig, pr io.Reader) (*ht
 
 	normPath := cfg.Path
 	if normPath == "" {
-		normPath = "/s1r1nxhttp2026k"
+		normPath = "/api/v2/stream"
 	}
 	if !strings.HasPrefix(normPath, "/") {
 		normPath = "/" + normPath
@@ -147,8 +147,10 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 	}
 	req.Header.Set("X-Accel-Buffering", "no")
 
+	hdrDone := make(chan error, 1)
 	go func() {
-		_, _ = pw.Write(hdr)
+		_, werr := pw.Write(hdr)
+		hdrDone <- werr
 	}()
 
 	resp, err := cc.RoundTrip(req)
@@ -169,13 +171,15 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 		return nil, fmt.Errorf("xhttp unexpected status: %s", resp.Status)
 	}
 
-	return &XHTTPConn{
+	xc := &XHTTPConn{
 		uConn:    conn,
 		h2Conn:   cc,
 		pr:       pr,
 		pw:       pw,
 		respBody: resp.Body,
-	}, nil
+		hdrDone:  hdrDone,
+	}
+	return xc, nil
 }
 
 // XHTTPConn реализует интерфейс net.Conn поверх HTTP/2 потока XHTTP.
@@ -185,41 +189,53 @@ type XHTTPConn struct {
 	pr           *io.PipeReader
 	pw           *io.PipeWriter
 	respBody     io.ReadCloser
-	mu           sync.Mutex
+	hdrDone      <-chan error
+	hdrWaited    bool
+	wmu          sync.Mutex
+	rmu          sync.Mutex
+	closeMu      sync.Mutex
 	responseRead bool
 	closed       bool
 }
 
 func (c *XHTTPConn) Read(b []byte) (int, error) {
-	c.mu.Lock()
+	c.rmu.Lock()
 	if !c.responseRead {
 		var respHeader [2]byte
 		if _, err := io.ReadFull(c.respBody, respHeader[:]); err != nil {
-			c.mu.Unlock()
+			c.rmu.Unlock()
 			return 0, fmt.Errorf("read vless response header: %w", err)
 		}
 		addonLen := int(respHeader[1])
 		if addonLen > 0 {
 			addonBuf := make([]byte, addonLen)
 			if _, err := io.ReadFull(c.respBody, addonBuf); err != nil {
-				c.mu.Unlock()
+				c.rmu.Unlock()
 				return 0, fmt.Errorf("read vless response addon: %w", err)
 			}
 		}
 		c.responseRead = true
 	}
-	c.mu.Unlock()
+	c.rmu.Unlock()
 
 	return c.respBody.Read(b)
 }
 
 func (c *XHTTPConn) Write(b []byte) (int, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if !c.hdrWaited && c.hdrDone != nil {
+		if err := <-c.hdrDone; err != nil {
+			return 0, fmt.Errorf("write vless request header: %w", err)
+		}
+		c.hdrWaited = true
+	}
 	return c.pw.Write(b)
 }
 
 func (c *XHTTPConn) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
 	if c.closed {
 		return nil
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -544,9 +545,10 @@ type session struct {
 	lazyLadder    *Ladder
 	lazyMu        sync.Mutex
 	upstreamReady atomic.Bool
+	wakingUp      atomic.Bool
 	escalating    atomic.Bool
 	localTunIP    [4]byte
-	upstreamTunIP [4]byte
+	upstreamTunIP atomic.Uint32
 	lastUpstream  atomic.Int64
 	upCancel      context.CancelFunc
 	ladderCh      chan struct{}
@@ -562,14 +564,25 @@ type session struct {
 }
 
 func newSession(log Logger) *session {
-	return &session{
-		log:           log,
-		done:          make(chan struct{}),
-		vk:            newVKCache(),
-		localTunIP:    [4]byte{10, 77, 77, 2},
-		upstreamTunIP: [4]byte{10, 77, 77, 2},
-		ladderCh:      make(chan struct{}, 1),
+	s := &session{
+		log:        log,
+		done:       make(chan struct{}),
+		vk:         newVKCache(),
+		localTunIP: [4]byte{10, 77, 77, 2},
+		ladderCh:   make(chan struct{}, 1),
 	}
+	s.setUpstreamTunIP([4]byte{10, 77, 77, 2})
+	return s
+}
+
+func (s *session) setUpstreamTunIP(ip [4]byte) {
+	s.upstreamTunIP.Store(binary.BigEndian.Uint32(ip[:]))
+}
+
+func (s *session) getUpstreamTunIP() [4]byte {
+	var ip [4]byte
+	binary.BigEndian.PutUint32(ip[:], s.upstreamTunIP.Load())
+	return ip
 }
 
 // Приём ресурсов поднявшейся ступени в собственность сессии — в
@@ -656,7 +669,7 @@ func (s *session) climb(gateway string, ladder *Ladder, password, deviceID strin
 		s.winner = "zapret2-direct"
 		s.mtu = rawTunMTU
 		s.localTunIP = [4]byte{10, 77, 77, 2}
-		s.upstreamTunIP = [4]byte{10, 77, 77, 2}
+		s.setUpstreamTunIP([4]byte{10, 77, 77, 2})
 		lastAuthGateway.Store("10.77.77.1")
 		lastAuthIP.Store("10.77.77.2")
 		lastAuthMaskHex.Store("ffff0000")
@@ -670,11 +683,11 @@ func (s *session) climb(gateway string, ladder *Ladder, password, deviceID strin
 			parts := strings.Split(addr, "/")
 			if ip := net.ParseIP(parts[0]).To4(); ip != nil {
 				copy(s.localTunIP[:], ip)
-				copy(s.upstreamTunIP[:], ip)
+				s.setUpstreamTunIP(s.localTunIP)
 			}
 		} else if ip := net.ParseIP(ipStr).To4(); ip != nil {
 			copy(s.localTunIP[:], ip)
-			copy(s.upstreamTunIP[:], ip)
+			s.setUpstreamTunIP(s.localTunIP)
 		}
 		s.upstreamReady.Store(true)
 	}
@@ -1732,8 +1745,16 @@ func (s *session) auth(
 	// AUTH|<пароль>|<устройство>|<возможности>
 	// Пароль в лог не попадает никогда. Возможности — попадают: там нет
 	// ничего тайного, а видеть, ушёл ли multi с поколением, надо.
-	authMsg := fmt.Sprintf("AUTH|%s|%s|%s", password, deviceID, caps)
-	s.logf("отправляю AUTH (%s), срок ответа %s", caps, budget)
+	sendCaps := caps
+	if needsNK {
+		if sendCaps == "" {
+			sendCaps = "fs"
+		} else if !strings.Contains(sendCaps, "fs") {
+			sendCaps += ",fs"
+		}
+	}
+	authMsg := fmt.Sprintf("AUTH|%s|%s|%s", password, deviceID, sendCaps)
+	s.logf("отправляю AUTH (%s), срок ответа %s", sendCaps, budget)
 
 	// Дедлайн сокета взводится на срок AUTH и НЕ снимается до конца
 	// обмена: участок обязан оставаться под предохранителем.
@@ -1855,6 +1876,15 @@ func (s *session) auth(
 
 	if len(parts) >= 5 && strings.Contains(parts[4], "echo") {
 		s.echoConf = true
+	}
+	if nkSend != nil && nkRecv != nil && len(parts) >= 5 && strings.Contains(parts[4], "fs") {
+		if rk, ok := link.(interface{ Rekey([]byte, []byte) error }); ok {
+			txKey, rxKey := deriveFSObfsKeys(nkSend.key[:], nkRecv.key[:])
+			if err := rk.Rekey(txKey, rxKey); err != nil {
+				return "", fmt.Errorf("переключение ключей Forward Secrecy: %w", err)
+			}
+			s.logf("Forward Secrecy для транспортного потока активирован")
+		}
 	}
 	s.logf("шлюз %s, маска /%d, эхо-keepalive=%v", parts[2], prefix, s.echoConf)
 	lastAuthGateway.Store(parts[2])
@@ -2012,7 +2042,10 @@ func (s *session) ensureUpstream() error {
 		s.lastUpstream.Store(time.Now().UnixNano())
 		return nil
 	}
-	if s.stopped || s.lazyLadder == nil {
+	s.mu.Lock()
+	stopped := s.stopped
+	s.mu.Unlock()
+	if stopped || s.lazyLadder == nil {
 		return errors.New("сессия остановлена или лестница не задана")
 	}
 
@@ -2024,8 +2057,24 @@ func (s *session) ensureUpstream() error {
 
 	parts := strings.Split(assigned, "/")
 	if ip := net.ParseIP(parts[0]).To4(); ip != nil {
-		copy(s.upstreamTunIP[:], ip)
+		var ip4 [4]byte
+		copy(ip4[:], ip)
+		s.setUpstreamTunIP(ip4)
 	}
+
+	list := s.slotList()
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		for _, r := range list {
+			r.retired.Store(true)
+			r.close()
+		}
+		return errors.New("сессия остановлена")
+	}
+	s.wg.Add(1 + len(list))
+	wName := s.winner
+	s.mu.Unlock()
 
 	s.upAt = time.Now()
 	s.lastUpstream.Store(time.Now().UnixNano())
@@ -2034,8 +2083,6 @@ func (s *session) ensureUpstream() error {
 	upCtx, upCancel := context.WithCancel(s.ctx)
 	s.upCancel = upCancel
 
-	list := s.slotList()
-	s.wg.Add(1 + len(list))
 	go func() { defer s.wg.Done(); s.keepaliveWithCtx(upCtx) }()
 	for _, r := range list {
 		r := r
@@ -2044,7 +2091,7 @@ func (s *session) ensureUpstream() error {
 	go s.lazyIdleWatch(upCtx)
 	go s.l3ThroughputWatch(upCtx)
 
-	s.logf("[zapret2] VPN-туннель до VPS поднят (ступень %s, адрес %s)", s.winner, assigned)
+	s.logf("[zapret2] VPN-туннель до VPS поднят (ступень %s, адрес %s)", wName, assigned)
 	return nil
 }
 
@@ -2064,7 +2111,9 @@ func (s *session) parkUpstream(reason string) {
 		r.close()
 	}
 	s.slots.Store(nil)
+	s.mu.Lock()
 	s.winner = "zapret2-direct"
+	s.mu.Unlock()
 	s.logf("[zapret2] VPN-туннель до VPS переведён в спящий режим (%s) — трафик на VPS = 0", reason)
 }
 
@@ -2088,7 +2137,9 @@ func (s *session) escalateVPN() {
 	notifyQualityDegraded("низкая скорость потока (буферизация)")
 
 	s.lazyMu.Lock()
+	s.mu.Lock()
 	lastWinner := s.winner
+	s.mu.Unlock()
 	lastHost := s.winCand.host
 	lastPort := s.winCand.port
 	s.lazyMu.Unlock()
@@ -2101,7 +2152,12 @@ func (s *session) escalateVPN() {
 
 	s.parkUpstream("низкая скорость CDN: переключение на более быстрый маршрут")
 	go func() {
-		defer s.escalating.Store(false)
+		cleared := false
+		defer func() {
+			if !cleared {
+				s.escalating.Store(false)
+			}
+		}()
 
 		// Ждём до 2.5 сек, пока платформа запросит /v1/params?escalate=1 и вызовет UpdateLazyLadder
 		select {
@@ -2125,11 +2181,15 @@ func (s *session) escalateVPN() {
 		s.lazyMu.Unlock()
 
 		// Снимаем флаг escalating перед ensureUpstream, чтобы поднять новый туннель
+		cleared = true
 		s.escalating.Store(false)
 		if err := s.ensureUpstream(); err != nil {
 			s.logf("[stream] не удалось переключиться: %v", err)
 		} else {
-			s.logf("[stream] переключено на новый маршрут (ступень %s)", s.winner)
+			s.mu.Lock()
+			wName := s.winner
+			s.mu.Unlock()
+			s.logf("[stream] переключено на новый маршрут (ступень %s)", wName)
 		}
 	}()
 }
@@ -2146,16 +2206,18 @@ func (s *session) updateLazyLadder(ladder *Ladder) {
 }
 
 // l3ThroughputWatch отслеживает реальную скорость входящего L3 VPN-трафика (YouTube / видео-CDN).
-// Если идёт активное скачивание (>= 64 КБ/с и есть исходящие ACK/запросы в L3), но скорость ниже
+// Если идёт активное скачивание (есть исходящие запросы/ACK и входящий поток >= 1 КБ/с), но скорость ниже
 // 5 Мбит/с (625 КБ/с) 4 секунды подряд — инициирует переключение на более быстрый сервер.
+// Нижний порог 1 КБ/с позволяет детектировать жёсткий шейпинг ТСПУ на мобильных сетях (1.3–15 КБ/с).
 func (s *session) l3ThroughputWatch(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 
 	const (
-		minActiveBytes = 64 * 1024                // 64 КБ/с = 512 кбит/с (отсекаем простой, keepalive и аудио 320 кбит/с)
-		minFastBytes   = streamMinKbps * 1000 / 8 // 625 КБ/с = 5 Мбит/с
-		lowSecTrigger  = 4
+		minActiveBytes   = 1024                      // 1 КБ/с (включая жёсткий шейпинг UDP ТСПУ 1–50 КБ/с)
+		minActiveTxBytes = 256                       // минимум 256 байт/с исходящих запросов/ACK (отсекает фоновые пуши)
+		minFastBytes     = streamMinKbps * 1000 / 8  // 625 КБ/с = 5 Мбит/с
+		lowSecTrigger    = 4
 	)
 
 	prevRx := s.vpnRxBytes.Load()
@@ -2178,7 +2240,7 @@ func (s *session) l3ThroughputWatch(ctx context.Context) {
 				lowCount = 0
 				continue
 			}
-			if dTx > 0 && dRx >= minActiveBytes && dRx < minFastBytes {
+			if dTx >= minActiveTxBytes && dRx >= minActiveBytes && dRx < minFastBytes {
 				lowCount++
 				if lowCount >= lowSecTrigger {
 					s.logf("[stream] скорость L3 VPN упала до %d кбит/с (<%d кбит/с %dс подряд) -> эскалация на быстрый сервер",
@@ -2220,10 +2282,11 @@ func (s *session) writeRawToUpstream(pkt []byte) error {
 	s.lastUpstream.Store(time.Now().UnixNano())
 
 	out := pkt
-	if s.localTunIP != s.upstreamTunIP && len(pkt) >= 20 && pkt[0]>>4 == 4 && bytes.Equal(pkt[12:16], s.localTunIP[:]) {
+	upIP := s.getUpstreamTunIP()
+	if s.localTunIP != upIP && len(pkt) >= 20 && pkt[0]>>4 == 4 && bytes.Equal(pkt[12:16], s.localTunIP[:]) {
 		out = make([]byte, len(pkt))
 		copy(out, pkt)
-		copy(out[12:16], s.upstreamTunIP[:])
+		copy(out[12:16], upIP[:])
 		recomputeIPv4Checksums(out)
 	}
 
@@ -2295,10 +2358,13 @@ func (s *session) tunToNet() {
 		}
 
 		// В гибридном режиме не блокируем цикл чтения TUN на время подъёма лестницы (до 25 с):
-		// если туннель ещё спит, будим его асинхронно.
+		// если туннель ещё спит, будим его асинхронно (ровно одной горутиной, без лавины на бурсте пакетов).
 		if s.lazyMode && !s.hasActiveUpstream() {
-			if !s.escalating.Load() {
-				go func() { _ = s.ensureUpstream() }()
+			if !s.escalating.Load() && s.wakingUp.CompareAndSwap(false, true) {
+				go func() {
+					defer s.wakingUp.Store(false)
+					_ = s.ensureUpstream()
+				}()
 			}
 			continue
 		}
@@ -2351,8 +2417,7 @@ func (s *session) netToTun(r *rung) {
 			s.stop("ошибка чтения туннеля")
 			return
 		}
-		s.lastUpstream.Store(time.Now().UnixNano())
-		// Всё короче 20 байт — не IP-пакет: это эхо keepalive.
+		// Всё короче 20 байт — не IP-пакет: это эхо keepalive (не обновляет lastUpstream, чтобы работал lazyIdleWatch).
 		if n < 20 {
 			if !s.echoArmed.Load() {
 				if s.echoEarly.Add(1) == 1 {
@@ -2372,7 +2437,9 @@ func (s *session) netToTun(r *rung) {
 		if p := s.probe; p != nil && p.active.Load() && p.take(buf[:n]) {
 			continue
 		}
-		if s.localTunIP != s.upstreamTunIP && buf[0]>>4 == 4 && bytes.Equal(buf[16:20], s.upstreamTunIP[:]) {
+		s.lastUpstream.Store(time.Now().UnixNano())
+		upIP := s.getUpstreamTunIP()
+		if s.localTunIP != upIP && buf[0]>>4 == 4 && bytes.Equal(buf[16:20], upIP[:]) {
 			copy(buf[16:20], s.localTunIP[:])
 			recomputeIPv4Checksums(buf[:n])
 		}
@@ -2758,12 +2825,39 @@ func (s *session) stop(reason string) {
 	s.mu.Unlock()
 	defer s.releaseDion()
 
-	// ПЕРВОЙ СТРОКОЙ, ДО ЗАКРЫТИЯ TUN НИЖЕ. Разбор — у OnStopping в
-	// engine.go: только так замена интерфейса на стороне Kotlin
-	// проходит АТОМАРНО, без окна без защиты. Флаг s.stopped выше уже
-	// сделал этот путь одноразовым — второй звонок сюда не попадёт.
-	if s.listener != nil {
-		s.listener.OnStopping(reason)
+	// СНАЧАЛА ЗАКРЫВАЕМ ДЕСКРИПТОР TUN И ОТМЕНЯЕМ КОНТЕКСТЫ!
+	//
+	// На Android (особенно Xiaomi HyperOS / Android 16 с демоном Qualcomm /vendor/bin/nicmd)
+	// вызов VpnService.Builder.establish() для заглушки Kill Switch внутри OnStopping
+	// ДО закрытия старого дескриптора s.tun приводит к тому, что старый tun-интерфейс
+	// остаётся жить в ядре в состоянии DOWN (пока Go держит fd), а Android создаёт
+	// параллельный tun1/tun2, после чего закрытие старого fd обнуляет имя интерфейса
+	// в ядре и роняет /vendor/bin/nicmd по SIGSEGV в if_nametoindex(NULL), обрывая LTE PDN (rmnet_data).
+	s.lazyMu.Lock()
+	upCancel := s.upCancel
+	s.upCancel = nil
+	s.lazyMu.Unlock()
+	if upCancel != nil {
+		upCancel()
+	}
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.tz != nil {
+		s.tz.closeAll()
+	}
+	for _, r := range s.slotList() {
+		r.close()
+	}
+	if s.tun != nil {
+		_ = s.tun.Close()
+	}
+
+	s.mu.Lock()
+	lst := s.listener
+	s.mu.Unlock()
+	if lst != nil {
+		lst.OnStopping(reason)
 	}
 
 	// Числа переживают сессию: приложение спросит их после остановки,
@@ -2791,21 +2885,6 @@ func (s *session) stop(reason string) {
 		len(s.slotList()), s.maxWire(), slow, v6)
 	if reason != "" {
 		s.logf("сессия остановлена: %s", reason)
-	}
-	if s.upCancel != nil {
-		s.upCancel()
-	}
-	if s.cancel != nil {
-		s.cancel()
-	}
-	if s.tz != nil {
-		s.tz.closeAll()
-	}
-	for _, r := range s.slotList() {
-		r.close()
-	}
-	if s.tun != nil {
-		_ = s.tun.Close()
 	}
 
 	// Дожидаться насосов ЗДЕСЬ нельзя: stop() зовётся из них самих —
@@ -2836,8 +2915,11 @@ func (s *session) reap(reason string) {
 	// Слушатель — последним: ресурсы закрыты, насосы вышли, current уже
 	// обнулён. Флаг s.stopped делает этот вызов РОВНО ОДНИМ на сессию,
 	// сколько бы путей ни привело в stop().
-	if s.listener != nil {
-		s.listener.OnStopped(reason)
+	s.mu.Lock()
+	lst := s.listener
+	s.mu.Unlock()
+	if lst != nil {
+		lst.OnStopped(reason)
 	}
 }
 

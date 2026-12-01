@@ -238,7 +238,7 @@ func PinMatches(rawCerts [][]byte, pins []string) bool {
 		}
 		p := SPKIPin(cert)
 		for _, want := range pins {
-			if p == want {
+			if want != "" && p == want {
 				return true
 			}
 		}

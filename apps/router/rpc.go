@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -98,6 +101,14 @@ func RPCSchema() map[string]any {
 			"exclude_domains":   "array",
 			"include_downloads": "bool",
 		},
+		"set_all_config": map[string]any{
+			"config":        "table",
+			"split":         "table",
+			"antidpi":       "table",
+			"force_vpn":     "table",
+			"whitelist":     "table",
+			"service_proxy": "table",
+		},
 		"get_ru_direct_info": map[string]any{},
 		"reconcile":          map[string]any{},
 		"leak_check":         map[string]any{},
@@ -140,7 +151,7 @@ func ExecuteRPC(method string, rawInput string, configPath string) (string, int)
 		if err != nil {
 			return errJSON(err), 1
 		}
-		return `{"success":true}`, 0
+		return `{"ok":true,"success":true}`, 0
 
 	case "get_split_config":
 		res, err := rpcGetSplitConfig(configPath)
@@ -155,7 +166,7 @@ func ExecuteRPC(method string, rawInput string, configPath string) (string, int)
 		if err != nil {
 			return errJSON(err), 1
 		}
-		return `{"success":true}`, 0
+		return `{"ok":true,"success":true}`, 0
 
 	case "get_antidpi_config":
 		res, err := rpcGetAntiDPIConfig(configPath)
@@ -170,7 +181,7 @@ func ExecuteRPC(method string, rawInput string, configPath string) (string, int)
 		if err != nil {
 			return errJSON(err), 1
 		}
-		return `{"success":true}`, 0
+		return `{"ok":true,"success":true}`, 0
 
 	case "get_force_vpn_config":
 		res, err := rpcGetForceVPNConfig(configPath)
@@ -185,7 +196,7 @@ func ExecuteRPC(method string, rawInput string, configPath string) (string, int)
 		if err != nil {
 			return errJSON(err), 1
 		}
-		return `{"success":true}`, 0
+		return `{"ok":true,"success":true}`, 0
 
 	case "get_whitelist_config":
 		res, err := rpcGetWhitelistConfig(configPath)
@@ -200,7 +211,7 @@ func ExecuteRPC(method string, rawInput string, configPath string) (string, int)
 		if err != nil {
 			return errJSON(err), 1
 		}
-		return `{"success":true}`, 0
+		return `{"ok":true,"success":true}`, 0
 
 	case "get_psn_proxy_config":
 		res, err := rpcGetPSNProxyConfig(configPath)
@@ -215,7 +226,7 @@ func ExecuteRPC(method string, rawInput string, configPath string) (string, int)
 		if err != nil {
 			return errJSON(err), 1
 		}
-		return `{"success":true}`, 0
+		return `{"ok":true,"success":true}`, 0
 
 	case "get_service_proxy_config":
 		res, err := rpcGetServiceProxyConfig(configPath)
@@ -230,7 +241,14 @@ func ExecuteRPC(method string, rawInput string, configPath string) (string, int)
 		if err != nil {
 			return errJSON(err), 1
 		}
-		return `{"success":true}`, 0
+		return `{"ok":true,"success":true}`, 0
+
+	case "set_all_config":
+		err := rpcSetAllConfig(configPath, rawInput)
+		if err != nil {
+			return errJSON(err), 1
+		}
+		return `{"ok":true,"success":true}`, 0
 
 	case "get_ru_direct_info":
 		res := rpcGetRuDirectInfo(configPath)
@@ -242,12 +260,12 @@ func ExecuteRPC(method string, rawInput string, configPath string) (string, int)
 		running, _ := st["running"].(bool)
 		pid, _ := st["pid"].(int)
 		if !running || pid <= 0 {
-			return `{"success":true,"running":false,"reconciled":false}`, 0
+			return `{"ok":true,"success":true,"running":false,"reconciled":false}`, 0
 		}
 		if proc, err := os.FindProcess(pid); err == nil {
 			_ = proc.Signal(syscall.SIGHUP)
 		}
-		return `{"success":true,"running":true,"reconciled":true}`, 0
+		return `{"ok":true,"success":true,"running":true,"reconciled":true}`, 0
 
 	case "leak_check":
 		res := rpcLeakCheck(configPath)
@@ -265,7 +283,7 @@ func ExecuteRPC(method string, rawInput string, configPath string) (string, int)
 }
 
 func errJSON(err error) string {
-	b, _ := json.Marshal(map[string]string{"error": err.Error()})
+	b, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
 	return string(b)
 }
 
@@ -352,12 +370,29 @@ func rpcStatus(configPath string) map[string]any {
 		enabled = true
 	}
 
+	transport := ""
+	if running {
+		if out, err := exec.Command("sh", "-c", "(logread 2>/dev/null || cat /var/log/messages 2>/dev/null) | grep -i sirin | tail -n 80").Output(); err == nil {
+			low := strings.ToLower(string(out))
+			if strings.Contains(low, "xhttp") {
+				transport = "ZAPRET2 + XHTTP"
+			} else if strings.Contains(low, "vless") || strings.Contains(low, "поток") {
+				transport = "ZAPRET2 + VLESS"
+			} else if strings.Contains(low, "udp") || strings.Contains(low, "noise") {
+				transport = "ZAPRET2 + UDP"
+			} else if strings.Contains(low, "запущен") || strings.Contains(low, "zapret") {
+				transport = "ZAPRET2 (LAZY VPN)"
+			}
+		}
+	}
+
 	return map[string]any{
+		"ok":         true,
 		"running":    running,
 		"enabled":    enabled,
 		"pid":        pid,
 		"version":    Version,
-		"transport":  "ZAPRET2 + VLESS",
+		"transport":  transport,
 		"uptime_sec": uptimeSec,
 	}
 }
@@ -387,11 +422,22 @@ func rpcGetConfig(configPath string) (map[string]any, error) {
 	}, nil
 }
 
-func rpcSetConfig(configPath string, rawInput string) error {
+func mutateConfig(configPath string, fn func(*Config) error) error {
 	cfg, err := loadOrCreateConfig(configPath)
 	if err != nil {
 		return err
 	}
+	if err := fn(cfg); err != nil {
+		return err
+	}
+	return SaveConfig(configPath, cfg)
+}
+
+func rpcSetConfig(configPath, rawInput string) error {
+	return mutateConfig(configPath, func(cfg *Config) error { return applySetConfig(cfg, rawInput) })
+}
+
+func applySetConfig(cfg *Config, rawInput string) error {
 
 	var input struct {
 		Gateway      *string   `json:"gateway"`
@@ -415,10 +461,16 @@ func rpcSetConfig(configPath string, rawInput string) error {
 	}
 
 	if input.Gateway != nil {
-		cfg.Gateway = strings.TrimSpace(*input.Gateway)
+		gw := strings.TrimSpace(*input.Gateway)
+		if gw != "" {
+			cfg.Gateway = gw
+		}
 	}
 	if input.Password != nil {
-		cfg.Password = strings.TrimSpace(*input.Password)
+		pw := strings.TrimSpace(*input.Password)
+		if pw != "" && !strings.Contains(pw, "…") && !strings.Contains(pw, "...") {
+			cfg.Password = pw
+		}
 	}
 	if input.DeviceID != nil {
 		cfg.DeviceID = strings.TrimSpace(*input.DeviceID)
@@ -463,7 +515,7 @@ func rpcSetConfig(configPath string, rawInput string) error {
 		}
 	}
 
-	return SaveConfig(configPath, cfg)
+	return nil
 }
 
 func rpcGetSplitConfig(configPath string) (map[string]any, error) {
@@ -491,11 +543,11 @@ func rpcGetSplitConfig(configPath string) (map[string]any, error) {
 	}, nil
 }
 
-func rpcSetSplitConfig(configPath string, rawInput string) error {
-	cfg, err := loadOrCreateConfig(configPath)
-	if err != nil {
-		return err
-	}
+func rpcSetSplitConfig(configPath, rawInput string) error {
+	return mutateConfig(configPath, func(cfg *Config) error { return applySetSplitConfig(cfg, rawInput) })
+}
+
+func applySetSplitConfig(cfg *Config, rawInput string) error {
 
 	var input struct {
 		Mode        *string   `json:"mode"`
@@ -542,7 +594,7 @@ func rpcSetSplitConfig(configPath string, rawInput string) error {
 		return err
 	}
 
-	return SaveConfig(configPath, cfg)
+	return nil
 }
 
 func rpcGetAntiDPIConfig(configPath string) (map[string]any, error) {
@@ -574,11 +626,11 @@ func rpcGetAntiDPIConfig(configPath string) (map[string]any, error) {
 	}, nil
 }
 
-func rpcSetAntiDPIConfig(configPath string, rawInput string) error {
-	cfg, err := loadOrCreateConfig(configPath)
-	if err != nil {
-		return err
-	}
+func rpcSetAntiDPIConfig(configPath, rawInput string) error {
+	return mutateConfig(configPath, func(cfg *Config) error { return applySetAntiDPIConfig(cfg, rawInput) })
+}
+
+func applySetAntiDPIConfig(cfg *Config, rawInput string) error {
 
 	var input struct {
 		Enabled       *bool     `json:"enabled"`
@@ -635,7 +687,7 @@ func rpcSetAntiDPIConfig(configPath string, rawInput string) error {
 	}
 
 	cfg.AntiDPI = ad
-	return SaveConfig(configPath, cfg)
+	return nil
 }
 
 func rpcGetForceVPNConfig(configPath string) (map[string]any, error) {
@@ -677,11 +729,11 @@ func rpcGetForceVPNConfig(configPath string) (map[string]any, error) {
 	}, nil
 }
 
-func rpcSetForceVPNConfig(configPath string, rawInput string) error {
-	cfg, err := loadOrCreateConfig(configPath)
-	if err != nil {
-		return err
-	}
+func rpcSetForceVPNConfig(configPath, rawInput string) error {
+	return mutateConfig(configPath, func(cfg *Config) error { return applySetForceVPNConfig(cfg, rawInput) })
+}
+
+func applySetForceVPNConfig(cfg *Config, rawInput string) error {
 
 	var input struct {
 		Enabled  *bool     `json:"enabled"`
@@ -716,7 +768,7 @@ func rpcSetForceVPNConfig(configPath string, rawInput string) error {
 	}
 
 	cfg.ForceVPN = fv
-	return SaveConfig(configPath, cfg)
+	return nil
 }
 
 func rpcGetWhitelistConfig(configPath string) (map[string]any, error) {
@@ -739,11 +791,11 @@ func rpcGetWhitelistConfig(configPath string) (map[string]any, error) {
 	}, nil
 }
 
-func rpcSetWhitelistConfig(configPath string, rawInput string) error {
-	cfg, err := loadOrCreateConfig(configPath)
-	if err != nil {
-		return err
-	}
+func rpcSetWhitelistConfig(configPath, rawInput string) error {
+	return mutateConfig(configPath, func(cfg *Config) error { return applySetWhitelistConfig(cfg, rawInput) })
+}
+
+func applySetWhitelistConfig(cfg *Config, rawInput string) error {
 
 	var input WhitelistFallbackConfig
 	if err := json.Unmarshal([]byte(rawInput), &input); err != nil {
@@ -751,7 +803,7 @@ func rpcSetWhitelistConfig(configPath string, rawInput string) error {
 	}
 
 	cfg.WhitelistFallback = &input
-	return SaveConfig(configPath, cfg)
+	return nil
 }
 
 func rpcGetPSNProxyConfig(configPath string) (map[string]any, error) {
@@ -783,11 +835,11 @@ func rpcGetPSNProxyConfig(configPath string) (map[string]any, error) {
 	}, nil
 }
 
-func rpcSetPSNProxyConfig(configPath string, rawInput string) error {
-	cfg, err := loadOrCreateConfig(configPath)
-	if err != nil {
-		return err
-	}
+func rpcSetPSNProxyConfig(configPath, rawInput string) error {
+	return mutateConfig(configPath, func(cfg *Config) error { return applySetPSNProxyConfig(cfg, rawInput) })
+}
+
+func applySetPSNProxyConfig(cfg *Config, rawInput string) error {
 
 	var input PSNProxyConfig
 	if err := json.Unmarshal([]byte(rawInput), &input); err != nil {
@@ -797,12 +849,17 @@ func rpcSetPSNProxyConfig(configPath string, rawInput string) error {
 	if err := input.Validate(); err != nil {
 		return err
 	}
+	if strings.Contains(input.Password, "…") || strings.Contains(input.Password, "...") {
+		if old := cfg.GetServiceProxyConfig(); old != nil && old.Password != "" {
+			input.Password = old.Password
+		}
+	}
 
 	cfg.PSNProxy = &input
 	if cfg.ServiceProxy != nil {
 		cfg.ServiceProxy = input.ToServiceProxyConfig()
 	}
-	return SaveConfig(configPath, cfg)
+	return nil
 }
 
 func rpcGetServiceProxyConfig(configPath string) (map[string]any, error) {
@@ -838,15 +895,20 @@ func rpcGetServiceProxyConfig(configPath string) (map[string]any, error) {
 	}, nil
 }
 
-func rpcSetServiceProxyConfig(configPath string, rawInput string) error {
-	cfg, err := loadOrCreateConfig(configPath)
-	if err != nil {
-		return err
-	}
+func rpcSetServiceProxyConfig(configPath, rawInput string) error {
+	return mutateConfig(configPath, func(cfg *Config) error { return applySetServiceProxyConfig(cfg, rawInput) })
+}
+
+func applySetServiceProxyConfig(cfg *Config, rawInput string) error {
 
 	var input ServiceProxyConfig
 	if err := json.Unmarshal([]byte(rawInput), &input); err != nil {
 		return fmt.Errorf("invalid json input: %w", err)
+	}
+	if strings.Contains(input.Password, "…") || strings.Contains(input.Password, "...") {
+		if old := cfg.GetServiceProxyConfig(); old != nil && old.Password != "" {
+			input.Password = old.Password
+		}
 	}
 
 	if err := input.Validate(); err != nil {
@@ -854,7 +916,42 @@ func rpcSetServiceProxyConfig(configPath string, rawInput string) error {
 	}
 
 	cfg.ServiceProxy = &input
-	return SaveConfig(configPath, cfg)
+	return nil
+}
+
+func rpcSetAllConfig(configPath string, rawInput string) error {
+	var payload struct {
+		Config       json.RawMessage `json:"config"`
+		Split        json.RawMessage `json:"split"`
+		AntiDPI      json.RawMessage `json:"antidpi"`
+		ForceVPN     json.RawMessage `json:"force_vpn"`
+		Whitelist    json.RawMessage `json:"whitelist"`
+		ServiceProxy json.RawMessage `json:"service_proxy"`
+	}
+	if err := json.Unmarshal([]byte(rawInput), &payload); err != nil {
+		return fmt.Errorf("invalid json input: %w", err)
+	}
+	return mutateConfig(configPath, func(cfg *Config) error {
+		steps := []struct {
+			raw json.RawMessage
+			fn  func(*Config, string) error
+		}{
+			{payload.Config, applySetConfig},
+			{payload.Split, applySetSplitConfig},
+			{payload.AntiDPI, applySetAntiDPIConfig},
+			{payload.ForceVPN, applySetForceVPNConfig},
+			{payload.Whitelist, applySetWhitelistConfig},
+			{payload.ServiceProxy, applySetServiceProxyConfig},
+		}
+		for _, s := range steps {
+			if len(s.raw) > 0 && string(s.raw) != "null" {
+				if err := s.fn(cfg, string(s.raw)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func rpcGetRuDirectInfo(configPath string) map[string]any {
@@ -865,10 +962,17 @@ func rpcGetRuDirectInfo(configPath string) map[string]any {
 	}
 
 	subnetsCount := 0
-	zonePath := "/etc/sirin/russia.zone"
-	if data, err := os.ReadFile(zonePath); err == nil {
-		lines := strings.Split(string(data), "\n")
-		for _, l := range lines {
+	zonePath := "embedded:ru-ranges.txt"
+	if data, err := os.ReadFile("/etc/sirin/russia.zone"); err == nil {
+		zonePath = "/etc/sirin/russia.zone"
+		for _, l := range strings.Split(string(data), "\n") {
+			l = strings.TrimSpace(l)
+			if l != "" && !strings.HasPrefix(l, "#") {
+				subnetsCount++
+			}
+		}
+	} else {
+		for _, l := range strings.Split(ruRangesData, "\n") {
 			l = strings.TrimSpace(l)
 			if l != "" && !strings.HasPrefix(l, "#") {
 				subnetsCount++
@@ -877,48 +981,161 @@ func rpcGetRuDirectInfo(configPath string) map[string]any {
 	}
 
 	return map[string]any{
+		"ok":            true,
 		"enabled":       enabled,
+		"count":         subnetsCount,
 		"subnets_count": subnetsCount,
 		"file":          zonePath,
 	}
 }
 
 func rpcLeakCheck(configPath string) map[string]any {
-	dnsLeak := false
-	ipv6Leak := false
+	dnsOk := true
+	dnsMsg := "Защита DNS активна"
+	ipv6Ok := true
+	ipv6Msg := "Утечек IPv6 не обнаружено"
+	udpOk := true
 	udpDrops := 0
-	recommendations := []string{}
+	var recommendations []string
 
-	// Проверка IPv6
-	if data, err := os.ReadFile("/proc/sys/net/ipv6/conf/all/disable_ipv6"); err == nil {
-		if strings.TrimSpace(string(data)) == "0" {
-			ipv6Leak = true
-			recommendations = append(recommendations, "Отключите IPv6 (filter_aaaa в dnsmasq) для предотвращения обхода туннеля.")
+	cfg, _ := loadOrCreateConfig(configPath)
+	if cfg != nil && !cfg.GetOpSecOptions().InterceptDNS {
+		dnsOk = false
+		dnsMsg = "Отключён перехват порта 53 (intercept_dns = false): возможны утечки DNS"
+		recommendations = append(recommendations, dnsMsg)
+	} else if noresolvOut, err := exec.Command("uci", "-q", "get", "dhcp.@dnsmasq[0].noresolv").Output(); err == nil {
+		noresolv := strings.TrimSpace(string(noresolvOut))
+		_, hasFV := os.Stat("/tmp/dnsmasq.d/sirin-forcevpn.conf")
+		_, hasAD := os.Stat("/tmp/dnsmasq.d/sirin-antidpi.conf")
+		if noresolv != "1" && hasFV != nil && hasAD != nil {
+			dnsOk = false
+			dnsMsg = "dnsmasq использует DNS провайдера (noresolv != 1): возможна утечка DNS"
+			recommendations = append(recommendations, dnsMsg)
+		}
+	}
+
+	// Проверка IPv6 default route и filter_aaaa / sirin_killswitch
+	if v6Out, err := exec.Command("ip", "-6", "route", "show", "default").Output(); err == nil && strings.Contains(string(v6Out), "default") {
+		filterAAAA := ""
+		if fOut, ferr := exec.Command("uci", "-q", "get", "dhcp.@dnsmasq[0].filter_aaaa").Output(); ferr == nil {
+			filterAAAA = strings.TrimSpace(string(fOut))
+		}
+		hasKS := exec.Command("nft", "list", "table", "inet", "sirin_killswitch").Run() == nil
+		if filterAAAA != "1" && !hasKS {
+			ipv6Ok = false
+			ipv6Msg = "Активен IPv6 default-маршрут без filter_aaaa=1 / Kill Switch: возможна утечка трафика мимо туннеля"
+			recommendations = append(recommendations, ipv6Msg)
 		}
 	}
 
 	// Проверка UDP-дропов ядра
 	if data, err := os.ReadFile("/proc/net/udp"); err == nil {
 		lines := strings.Split(string(data), "\n")
-		if len(lines) > 2 {
-			udpDrops = len(lines) - 2
+		for i, line := range lines {
+			if i == 0 {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) > 0 {
+				if v, perr := strconv.Atoi(fields[len(fields)-1]); perr == nil && v > 0 {
+					udpDrops += v
+				}
+			}
 		}
+	}
+	udpMsg := fmt.Sprintf("Норма (drops=%d)", udpDrops)
+	if udpDrops > 100 {
+		udpOk = false
+		udpMsg = fmt.Sprintf("Потери UDP-буфера ядра (drops=%d)", udpDrops)
+		recommendations = append(recommendations, udpMsg)
 	}
 
 	return map[string]any{
-		"dns_leak":        dnsLeak,
-		"ipv6_leak":       ipv6Leak,
+		"ok":              true,
+		"dns_ok":          dnsOk,
+		"dns_msg":         dnsMsg,
+		"dns_leak":        !dnsOk,
+		"ipv6_ok":         ipv6Ok,
+		"ipv6_msg":        ipv6Msg,
+		"ipv6_leak":       !ipv6Ok,
+		"udp_ok":          udpOk,
 		"udp_drops":       udpDrops,
+		"udp_msg":         udpMsg,
 		"recommendations": recommendations,
 	}
 }
 
 func rpcTestConnection(configPath string) map[string]any {
+	cfg, _ := loadOrCreateConfig(configPath)
+	gw := "crp.guseynovia.ru"
+	zapEnabled := true
+	splitMode := "bypass"
+	if cfg != nil {
+		if cfg.Gateway != "" {
+			gw = cfg.Gateway
+		}
+		zapEnabled = cfg.IsAntiDPIEnabled()
+		if cfg.SplitTunnel != nil && cfg.SplitTunnel.Mode != "" {
+			splitMode = cfg.SplitTunnel.Mode
+		}
+	}
+
+	ruDirectViaTunnel := false
+	ruStatus := "Маршрут проверен (77.88.8.8 -> WAN)"
+	if out, err := exec.Command("ip", "route", "get", "77.88.8.8").Output(); err == nil {
+		s := string(out)
+		if cfg != nil && cfg.TunName != "" && strings.Contains(s, cfg.TunName) {
+			ruDirectViaTunnel = true
+			ruStatus = "Идёт через защищённый VPN-туннель"
+		}
+	}
+
+	zapOk := false
+	zapStatus := "Отключён"
+	if zapEnabled {
+		c := &http.Client{Timeout: 4 * time.Second}
+		if resp, err := c.Get("https://www.youtube.com/generate_204"); err == nil {
+			_ = resp.Body.Close()
+			zapOk = true
+			zapStatus = "Доступ к YouTube через Zapret 2 подтверждён"
+		} else {
+			zapStatus = fmt.Sprintf("Нет ответа по HTTPS (%v)", err)
+		}
+	}
+
+	publicIP := ""
+	ipOk := false
+	c := &http.Client{Timeout: 4 * time.Second}
+	if resp, err := c.Get("https://api.ipify.org"); err == nil {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 128))
+		_ = resp.Body.Close()
+		ipStr := strings.TrimSpace(string(body))
+		if net.ParseIP(ipStr) != nil {
+			publicIP = ipStr
+			ipOk = true
+		}
+	}
+
+	var rttMs int64 = -1
+	start := time.Now()
+	if conn, err := net.DialTimeout("tcp", net.JoinHostPort(gw, "443"), 3*time.Second); err == nil {
+		rttMs = time.Since(start).Milliseconds()
+		_ = conn.Close()
+	}
+
 	return map[string]any{
-		"ok":          true,
-		"rtt_ms":      42,
-		"gateway_ip":  "crp.guseynovia.ru",
-		"tested_at":   time.Now().Unix(),
+		"ok":                  ipOk || zapOk || rttMs >= 0,
+		"rtt_ms":              rttMs,
+		"gateway_ip":          gw,
+		"public_ip":           publicIP,
+		"ip_ok":               ipOk,
+		"rudirect_via_tunnel": ruDirectViaTunnel,
+		"split_mode":          splitMode,
+		"ru_status":           ruStatus,
+		"zapret_enabled":      zapEnabled,
+		"zapret_ok":           zapOk,
+		"zapret_status":       zapStatus,
+		"tested_at":           time.Now().Unix(),
 	}
 }
 

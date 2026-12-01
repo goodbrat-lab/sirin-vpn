@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -115,5 +117,40 @@ func TestDesktop_BuildLadder_WhitelistFallback(t *testing.T) {
 	}
 	if gwAlways != "127.0.0.1" {
 		t.Errorf("expected gwAlways 127.0.0.1, got %s", gwAlways)
+	}
+}
+
+func TestDesktop_SignedDeadDrop(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey failed: %v", err)
+	}
+	payload := []byte(`{"status":"ok","entries":[{"proto":"udp","host":"203.0.113.10","port":443}]}`)
+	signed, err := SignDeadDropPayload(payload, priv)
+	if err != nil {
+		t.Fatalf("SignDeadDropPayload failed: %v", err)
+	}
+
+	resp, err := ParseSignedDeadDropPayload(signed, pub)
+	if err != nil {
+		t.Fatalf("ParseSignedDeadDropPayload valid signature failed: %v", err)
+	}
+	if resp.Status != "ok" || len(resp.Entries) != 1 || resp.Entries[0].Host != "203.0.113.10" {
+		t.Fatalf("unexpected parsed payload: %+v", resp)
+	}
+
+	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	if _, err := ParseSignedDeadDropPayload(signed, otherPub); err == nil {
+		t.Fatal("expected error for wrong Ed25519 public key, got nil")
+	}
+
+	var env SignedDeadDropEnvelope
+	if err := json.Unmarshal(signed, &env); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	env.Payload[0] ^= 0xff
+	tampered, _ := json.Marshal(env)
+	if _, err := ParseSignedDeadDropPayload(tampered, pub); err == nil {
+		t.Fatal("expected error for tampered signed payload, got nil")
 	}
 }

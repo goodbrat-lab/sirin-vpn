@@ -39,12 +39,22 @@ jobs:
       - name: Install Task
         run: choco install go-task -y
 
-      - name: Copy wintun.dll to bin (if missing)
+      - name: Verify and copy wintun.dll to bin
+        shell: pwsh
         run: |
-          if (!(Test-Path "apps/desktop/bin/wintun.dll")) {
-            New-Item -ItemType Directory -Force -Path "apps/desktop/bin"
-            Copy-Item "apps/desktop/build/windows/wintun.dll" -Destination "apps/desktop/bin/wintun.dll"
+          $expectedWintunSha = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+          $srcWintun = "apps/desktop/build/windows/wintun.dll"
+          if (!(Test-Path $srcWintun)) {
+            Write-Error "Missing $srcWintun"
+            exit 1
           }
+          $actualSha = (Get-FileHash -Algorithm SHA256 -Path $srcWintun).Hash.ToLower()
+          if ($actualSha -ne $expectedWintunSha) {
+            Write-Error "wintun.dll SHA-256 mismatch! expected=$expectedWintunSha actual=$actualSha"
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path "apps/desktop/bin"
+          Copy-Item $srcWintun -Destination "apps/desktop/bin/wintun.dll" -Force
 
       - name: Build Wails app
         working-directory: apps/desktop
@@ -57,8 +67,11 @@ jobs:
           if (!(Test-Path $iscc)) { $iscc = "${env:ProgramFiles}\Inno Setup 6\ISCC.exe" }
           & $iscc installer.iss
 
-      - name: Generate SHA-256 Checksums
+      - name: Generate SHA-256 Checksums and GPG Signature
         shell: pwsh
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           $files = @(Get-ChildItem "apps/desktop/dist/Sirin-VPN-*-Setup.exe") + @(Get-Item "apps/desktop/bin/sirin.exe")
           $lines = foreach ($f in $files) {
@@ -68,6 +81,17 @@ jobs:
           $lines | Out-File -FilePath "apps/desktop/dist/checksums.txt" -Encoding ascii
           Get-Content "apps/desktop/dist/checksums.txt"
 
+          if (-not [string]::IsNullOrEmpty($env:GPG_PRIVATE_KEY)) {
+            $env:GPG_PRIVATE_KEY | gpg --batch --yes --import
+            $env:GPG_PASSPHRASE | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --armor apps/desktop/dist/checksums.txt
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif ($env:GITHUB_REF -like "refs/tags/*") {
+            Write-Error "GPG_PRIVATE_KEY secret is required for tagged releases!"
+            exit 1
+          } else {
+            Write-Warning "GPG_PRIVATE_KEY not set, skipping GPG signature"
+          }
+
       - name: Upload installer as artifact
         uses: actions/upload-artifact@v5
         with:
@@ -76,6 +100,7 @@ jobs:
             apps/desktop/dist/Sirin-VPN-*-Setup.exe
             apps/desktop/bin/sirin.exe
             apps/desktop/dist/checksums.txt
+            apps/desktop/dist/checksums.txt.asc
 
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/desktop-v')
@@ -85,6 +110,7 @@ jobs:
             apps/desktop/dist/Sirin-VPN-*-Setup.exe
             apps/desktop/bin/sirin.exe
             apps/desktop/dist/checksums.txt
+            apps/desktop/dist/checksums.txt.asc
           generate_release_notes: true
           draft: false
           prerelease: false

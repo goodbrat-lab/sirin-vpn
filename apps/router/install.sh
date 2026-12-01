@@ -31,8 +31,15 @@ if [ -z "$ARCH" ]; then
     echo "Detected: $ARCH"
 fi
 
-VERSION=${VERSION:-2.2.0}
+VERSION=${VERSION:-2.3.0}
 URL=${URL:-"https://github.com/goodbrat-lab/sirin-vpn/releases/download/router-v$VERSION/sirin-client-$VERSION-$ARCH.tar.gz"}
+
+case "$URL" in
+    *..*)
+        echo "ERROR: недопустимый URL ($URL)"
+        exit 1
+        ;;
+esac
 
 # Определить пакетный менеджер
 if command -v apk >/dev/null 2>&1; then
@@ -60,27 +67,35 @@ else
     fi
 fi
 
-# Проверка SHA-256 по checksums.txt из релиза (если доступно)
-if command -v sha256sum >/dev/null 2>&1; then
-    CHECKSUMS_URL="${URL%/*}/checksums.txt"
-    ASSET_NAME="${URL##*/}"
-    if { wget -qO /tmp/sirin_checksums.txt "$CHECKSUMS_URL" 2>/dev/null || wget -qO /tmp/sirin_checksums.txt "https://ghproxy.net/$CHECKSUMS_URL" 2>/dev/null; } && [ -s /tmp/sirin_checksums.txt ]; then
-        EXPECTED_SHA=$(awk -v f="$ASSET_NAME" '$2 == f || $2 == "*" f { print $1; exit }' /tmp/sirin_checksums.txt)
-        rm -f /tmp/sirin_checksums.txt
-        if [ -n "$EXPECTED_SHA" ]; then
-            ACTUAL_SHA=$(sha256sum /tmp/sirin.tar.gz | awk '{print $1}')
-            if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-                echo "ERROR: SHA-256 mismatch for $ASSET_NAME!"
-                echo "  expected: $EXPECTED_SHA"
-                echo "  actual:   $ACTUAL_SHA"
-                rm -f /tmp/sirin.tar.gz
-                exit 1
-            fi
-            echo "SHA-256 verified OK ($ACTUAL_SHA)"
-        fi
-    else
-        rm -f /tmp/sirin_checksums.txt
+# Проверка SHA-256 по checksums.txt из релиза (fail-closed)
+if ! command -v sha256sum >/dev/null 2>&1; then
+    echo "ERROR: sha256sum не найден (невозможно проверить целостность пакета)"
+    rm -f /tmp/sirin.tar.gz
+    exit 1
+fi
+CHECKSUMS_URL="${URL%/*}/checksums.txt"
+ASSET_NAME="${URL##*/}"
+if { wget -qO /tmp/sirin_checksums.txt "$CHECKSUMS_URL" 2>/dev/null || wget -qO /tmp/sirin_checksums.txt "https://ghproxy.net/$CHECKSUMS_URL" 2>/dev/null; } && [ -s /tmp/sirin_checksums.txt ]; then
+    EXPECTED_SHA=$(awk -v f="$ASSET_NAME" '$2 == f || $2 == "*" f { print $1; exit }' /tmp/sirin_checksums.txt)
+    rm -f /tmp/sirin_checksums.txt
+    if [ -z "$EXPECTED_SHA" ]; then
+        echo "ERROR: контрольная сумма для $ASSET_NAME не найдена в checksums.txt"
+        rm -f /tmp/sirin.tar.gz
+        exit 1
     fi
+    ACTUAL_SHA=$(sha256sum /tmp/sirin.tar.gz | awk '{print $1}')
+    if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+        echo "ERROR: SHA-256 mismatch for $ASSET_NAME!"
+        echo "  expected: $EXPECTED_SHA"
+        echo "  actual:   $ACTUAL_SHA"
+        rm -f /tmp/sirin.tar.gz
+        exit 1
+    fi
+    echo "SHA-256 verified OK ($ACTUAL_SHA)"
+else
+    rm -f /tmp/sirin_checksums.txt /tmp/sirin.tar.gz
+    echo "ERROR: не удалось загрузить checksums.txt для проверки целостности"
+    exit 1
 fi
 
 tar -xzf /tmp/sirin.tar.gz -C /tmp/
@@ -124,6 +139,7 @@ if [ ! -f /etc/sirin/client.toml ]; then
 
     if [ -n "$CONF_SRC" ]; then
         cp "$CONF_SRC" /etc/sirin/client.toml
+        chmod 600 /etc/sirin/client.toml 2>/dev/null || true
         echo "Config: /etc/sirin/client.toml (из $CONF_SRC)"
     else
         echo "WARNING: шаблон client.toml не найден, создайте /etc/sirin/client.toml вручную"

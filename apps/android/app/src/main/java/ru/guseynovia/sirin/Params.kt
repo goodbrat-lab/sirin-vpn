@@ -241,6 +241,22 @@ object Params {
         }
     }
 
+    private fun openDeadDropConnection(rawUrl: String): java.net.HttpURLConnection? {
+        if (!rawUrl.startsWith("https://", ignoreCase = true)) return null
+        val url = java.net.URL(rawUrl)
+        val cm = appCtx?.getSystemService(android.net.ConnectivityManager::class.java)
+        val conn = try {
+            cm?.activeNetwork?.openConnection(url) as? java.net.HttpURLConnection
+        } catch (_: Throwable) {
+            null
+        } ?: (url.openConnection() as? java.net.HttpURLConnection)
+        return conn?.apply {
+            connectTimeout = 4000
+            readTimeout = 4000
+            instanceFollowRedirects = true
+        }
+    }
+
     /**
      * Резервный канал Dead Drop: опрашивает публичные ссылки Яндекс Диска или S3,
      * если основной API заблокирован или недоступен.
@@ -254,32 +270,34 @@ object Params {
                 if (u.contains("disk.yandex.ru") || u.contains("yadi.sk")) {
                     val apiUrl = "https://cloud-api.yandex.net/v1/disk/public/resources/download?public_key=" +
                             java.net.URLEncoder.encode(u, "UTF-8")
-                    val conn = (java.net.URL(apiUrl).openConnection() as java.net.HttpURLConnection).apply {
-                        connectTimeout = 3000
-                        readTimeout = 3000
-                    }
-                    if (conn.responseCode == 200) {
-                        val text = conn.inputStream.bufferedReader().use { it.readText() }
-                        val linkObj = JSONObject(text)
-                        targetUrl = linkObj.optString("href", "")
-                        if (targetUrl.isEmpty()) continue
-                    } else {
-                        continue
-                    }
-                }
-                val directConn = (java.net.URL(targetUrl).openConnection() as java.net.HttpURLConnection).apply {
-                    connectTimeout = 4000
-                    readTimeout = 4000
-                }
-                if (directConn.responseCode == 200) {
-                    val bodyStr = directConn.inputStream.bufferedReader().use { it.readText() }
-                    val json = JSONObject(bodyStr)
-                    if (hasNodes(json)) {
-                        TunnelLog.add("параметры: получены через Dead Drop ($u)")
-                        return json
+                    val conn = openDeadDropConnection(apiUrl) ?: continue
+                    try {
+                        if (conn.responseCode == 200) {
+                            val text = conn.inputStream.bufferedReader().use { it.readText() }
+                            val linkObj = JSONObject(text)
+                            targetUrl = linkObj.optString("href", "")
+                            if (targetUrl.isEmpty()) continue
+                        } else {
+                            continue
+                        }
+                    } finally {
+                        conn.disconnect()
                     }
                 }
-            } catch (e: Exception) {
+                val directConn = openDeadDropConnection(targetUrl) ?: continue
+                try {
+                    if (directConn.responseCode == 200) {
+                        val bodyStr = directConn.inputStream.bufferedReader().use { it.readText() }
+                        val json = JSONObject(bodyStr)
+                        if (hasNodes(json)) {
+                            TunnelLog.add("параметры: получены через Dead Drop ($u)")
+                            return json
+                        }
+                    }
+                } finally {
+                    directConn.disconnect()
+                }
+            } catch (_: Exception) {
                 // Игнорируем и пробуем следующий источник
             }
         }
@@ -349,22 +367,24 @@ object Params {
     val DEFAULT_NODES = listOf(
         Node(
             id = "sirin-main-vless",
-            host = "94.183.159.114",
+            host = Config.GATEWAY,
             port = 443,
             dtls = false,
             transport = "vless",
             sni = "sun8-21.userapi.com",
             snis = listOf("sun8-21.userapi.com", "www.kinopoisk.ru", "wildberries.ru", "www.ikea.com"),
-            pbk = "bMDgBlmM7-KUEPbnuqll6ObqzDTVhh_aXeAfsc3N3A4",
-            sid = "8283f99ec6a0f52e"
         ),
         Node(
-            id = "sirin-main-udp",
-            host = "94.183.159.114",
-            port = 56005,
+            id = "sirin-main-xhttp",
+            host = Config.GATEWAY,
+            port = 8443,
             dtls = false,
-            transport = "udp",
-            sni = ""
+            transport = "xhttp",
+            sni = "sun8-21.userapi.com",
+            snis = listOf("sun8-21.userapi.com", "www.kinopoisk.ru", "wildberries.ru", "www.ikea.com"),
+            path = "/api/v2/stream",
+            mode = "auto",
+            cdnHost = Config.EDGE_HOST
         )
     )
 

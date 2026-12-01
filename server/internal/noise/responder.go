@@ -188,6 +188,14 @@ func (r *Responder) EncryptResponse(plaintext []byte) ([]byte, error) {
 	return r.send.Encrypt(nil, plaintext)
 }
 
+// TransportKeys возвращает сырые 32-байтные ключи c2s (k1) и s2c (k2) после Split() для вывода ключей Forward Secrecy.
+func (r *Responder) TransportKeys() (c2s, s2c []byte, ok bool) {
+	if r.recv == nil || r.send == nil || !r.recv.hasKey || !r.send.hasKey {
+		return nil, nil, false
+	}
+	return append([]byte(nil), r.recv.key[:]...), append([]byte(nil), r.send.key[:]...), true
+}
+
 // StaticPublicKey возвращает публичный ключ сервера (32 байта).
 func (r *Responder) StaticPublicKey() []byte {
 	return append([]byte{}, r.staticPub...)

@@ -114,11 +114,22 @@ func attachBindingFixIfNeeded(res *CheckResult, client *bot.Client, user *bot.Us
 
 // CheckAPI проверяет доступность управляющего API и возвращает egress IP сервера.
 func CheckAPI(ctx context.Context, httpClient *http.Client, apiURL string, isAdmin bool) (CheckResult, string) {
+	return CheckAPIWithToken(ctx, httpClient, apiURL, isAdmin, "")
+}
+
+// CheckAPIWithToken проверяет доступность управляющего API, используя /v1/admin/health для администратора при наличии токена.
+func CheckAPIWithToken(ctx context.Context, httpClient *http.Client, apiURL string, isAdmin bool, adminToken string) (CheckResult, string) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 5 * time.Second}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL+"/health", nil)
+	endpoint := apiURL + "/health"
+	useAdminEndpoint := isAdmin && adminToken != ""
+	if useAdminEndpoint {
+		endpoint = apiURL + "/v1/admin/health"
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return CheckResult{
 			Name:    "Сервер управления",
@@ -126,6 +137,9 @@ func CheckAPI(ctx context.Context, httpClient *http.Client, apiURL string, isAdm
 			Message: "Ошибка создания запроса к API",
 			Details: err.Error(),
 		}, ""
+	}
+	if useAdminEndpoint {
+		req.Header.Set("Authorization", "Bearer "+adminToken)
 	}
 
 	resp, err := httpClient.Do(req)

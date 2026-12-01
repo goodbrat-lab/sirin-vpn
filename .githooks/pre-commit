@@ -11,8 +11,8 @@ fi
 
 for file in $files; do
     case "$file" in
-        shared/geoip/*|shared/geosite/*|*_test.go|*.md|AUDIT_ENDPOINTS.md|.gitignore|.githooks/*|*.example|*.template|go.sum|.github/*|scripts/*)
-            # Пропускаем проверку для публичных баз, тестов, документации, шаблонов, CI и скриптов развёртывания
+        shared/geoip/*|shared/geosite/*|*_test.go|*.md|AUDIT_ENDPOINTS.md|.gitignore|.githooks/*|*.example|*.template|*.asc|go.sum)
+            # Пропускаем публичные базы, тесты, документацию, шаблоны, публичные PGP-ключи и хеш-суммы
             continue
             ;;
     esac
@@ -23,8 +23,8 @@ for file in $files; do
         has_violation=1
     fi
 
-    # Проверка 2: пароли и токены
-    if git diff --cached "$file" | grep -E -i -q "^\+.*(password|token|api_key|secret)[[:space:]]*=[[:space:]]*[\"']"; then
+    # Проверка 2: пароли и токены (исключаем подстановки env вида "${VAR:-}")
+    if git diff --cached "$file" | grep -E "^\+[^+]" | grep -v '\${' | grep -E -i -q "(password|token|api_key|secret)[[:space:]]*=[[:space:]]*[\"'][^\"']+[\"']"; then
         echo "[SECURITY HOOK] Пароль/токен в $file"
         has_violation=1
     fi
@@ -42,15 +42,15 @@ for file in $files; do
     fi
 
     # Проверка 5: base64-строки 43+ символов / ключи X25519 (S-10)
-    # Исключаем явные публичные ключи (PBK) и docker image sha256 digests
-    if git diff --cached "$file" | grep -E "^\+[^+]" | grep -v "PBK:" | grep -v "sha256:" | grep -E -q "[\"'][A-Za-z0-9+/=_-]{43,}[\"']|[A-Za-z0-9+/]{40,}={1,2}"; then
+    # Исключаем PBK, sha256, 64-символьные hex-дайджесты, файловые пути и нулевые плейсхолдеры AAAA...=
+    if git diff --cached "$file" | grep -E "^\+[^+]" | grep -v "PBK:" | grep -v "sha256:" | grep -E -v '^[+].*"[0-9a-fA-F]{64}"' | grep -v "AAAA" | grep -E -q "[\"'][A-Za-z0-9+=_-]{43,}[\"']|[A-Za-z0-9+/]{40,}={1,2}"; then
         echo "[SECURITY HOOK] Потенциальный секрет / base64 ключ (43+ симв.) в $file"
         has_violation=1
     fi
 
-    # Проверка 6: IP-адреса
-    if git diff --cached "$file" | grep -E "^\+[^+]" | grep -E -o "([0-9]{1,3}\.){3}[0-9]{1,3}" | grep -E -v "^(127\.0\.0\.1|0\.0\.0\.0)$" | grep -q .; then
-        echo "[SECURITY HOOK] IP-адрес в $file"
+    # Проверка 6: публичные IPv4-адреса (допускаются локальные, маски подсетей, документационные, DNS и 4-компонентные версии)
+    if git diff --cached "$file" | grep -E "^\+[^+]" | grep -E -v 'file_version|product_version' | grep -E -o "([0-9]{1,3}\.){3}[0-9]{1,3}" | grep -E -v "^(127\.|0\.0\.0\.0$|128\.0\.0\.0$|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|169\.254\.|100\.64\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|1\.1\.1\.1$|8\.8\.8\.8$|77\.88\.8\.8$|9\.9\.9\.9$|255\.)" | grep -q .; then
+        echo "[SECURITY HOOK] Потенциальный публичный IP-адрес в $file"
         has_violation=1
     fi
 done

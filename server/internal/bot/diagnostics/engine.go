@@ -46,7 +46,7 @@ func (e *Engine) Run(ctx context.Context, client *bot.Client, user *bot.UserKey,
 
 	go func() {
 		defer wg.Done()
-		apiRes, egressIP = CheckAPI(diagCtx, e.deps.HTTPClient, e.deps.APIURL, e.deps.IsAdmin)
+		apiRes, egressIP = CheckAPIWithToken(diagCtx, e.deps.HTTPClient, e.deps.APIURL, e.deps.IsAdmin, e.deps.AdminToken)
 	}()
 
 	go func() {

@@ -149,6 +149,29 @@ func TestCheckAPI(t *testing.T) {
 		}
 	})
 
+	t.Run("admin view with token hits /v1/admin/health with Bearer", func(t *testing.T) {
+		adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/admin/health" && r.Header.Get("Authorization") == "Bearer sec-tok" {
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"status":    "ok",
+					"clients":   12,
+					"egress_ip": "198.51.100.1",
+				})
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer adminSrv.Close()
+
+		res, egressIP := CheckAPIWithToken(context.Background(), adminSrv.Client(), adminSrv.URL, true, "sec-tok")
+		if res.Status != StatusOK {
+			t.Fatalf("expected StatusOK, got %s: %s", res.Status, res.Message)
+		}
+		if egressIP != "198.51.100.1" || res.Details == "" {
+			t.Fatalf("unexpected admin response: egress=%q details=%q", egressIP, res.Details)
+		}
+	})
+
 	t.Run("server error", func(t *testing.T) {
 		res, _ := CheckAPI(context.Background(), srv.Client(), "http://127.0.0.1:59999", false)
 		if res.Status != StatusFail {

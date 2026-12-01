@@ -59,26 +59,92 @@ jobs:
             core/engine/go.sum
             apps/desktop/go.sum
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build Desktop Frontend
+        working-directory: apps/desktop/frontend
+        run: |
+          npm ci
+          npm run build
+
       - name: Test & Vet apps/desktop
         working-directory: apps/desktop
         run: |
-          if (!(Test-Path "frontend/dist")) { New-Item -ItemType Directory -Force -Path "frontend/dist" | Out-Null; Set-Content -Path "frontend/dist/index.html" -Value "<html></html>" }
           go vet ./...
-          go test ./...
+          go test -count=1 ./...
+
+  android-check:
+    name: Android Compile & Unit Tests
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+          cache-dependency-path: core/engine/go.sum
+
+      - name: Build engine.aar (arm64 for CI)
+        run: |
+          chmod +x core/engine/build-aar.sh
+          cd core/engine
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;30.0.16248370"
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370
+          gomobile init
+          ./build-aar.sh
+
+      - name: Prepare template configs & run Gradle checks
+        run: |
+          cp apps/android/app/src/main/java/ru/guseynovia/sirin/Config.kt.template \
+             apps/android/app/src/main/java/ru/guseynovia/sirin/Config.kt
+          cp apps/android/app/src/debug/java/ru/guseynovia/sirin/DebugHashes.kt.template \
+             apps/android/app/src/debug/java/ru/guseynovia/sirin/DebugHashes.kt
+          chmod +x apps/android/gradlew
+          cd apps/android
+          ./gradlew compileDirectDebugKotlin compilePlayDebugKotlin testDirectDebugUnitTest testPlayDebugUnitTest --no-daemon
 
   shell-lint:
-    name: Shell Syntax Check
+    name: Shell, JS & Version Sync Check
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Check POSIX sh & bash syntax
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Check POSIX sh, bash, JS & version sync
         run: |
           sh -n apps/router/install.sh
           sh -n apps/router/uninstall.sh
           sh -n apps/router/luci-app-sirin/root/usr/libexec/rpcd/sirin
+          bash -n scripts/deploy-gateway.sh
+          bash -n scripts/rotate-keys.sh
+          bash -n scripts/watchdog_multi_path.sh
           bash -n scripts/monitor_availability.sh
           bash -n scripts/feedback_digest.sh
+          bash -n scripts/check-versions.sh
           sh -n .githooks/pre-commit
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S warning scripts/deploy-gateway.sh scripts/rotate-keys.sh scripts/watchdog_multi_path.sh scripts/monitor_availability.sh scripts/check-versions.sh || true
+          fi
+          node --check apps/router/luci-app-sirin/htdocs/luci-static/resources/view/sirin/overview.js
+          bash scripts/check-versions.sh

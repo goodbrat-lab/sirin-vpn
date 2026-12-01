@@ -43,6 +43,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
@@ -157,7 +159,7 @@ class MainActivity : ComponentActivity() {
                 // нажатие «назад» там означало бы выход, а VPN сворачивают
                 // кнопкой «домой». Проглотить нажатие — единственный
                 // способ этого не допустить.
-                BackHandler {
+                BackHandler(enabled = screen != Screen.TUNNEL) {
                     screen = when (screen) {
                         Screen.TUNNEL -> Screen.TUNNEL
                         Screen.SETTINGS -> Screen.TUNNEL
@@ -302,69 +304,11 @@ fun TunnelScreen(modifier: Modifier = Modifier, onSettings: () -> Unit = {}) {
 
     NotificationsAsk()
 
-    // Проверка обновлений при старте с соблюдением 24-часового кэша
     LaunchedEffect(Unit) {
-        UpdateChecker.checkOnStart(context)
+        checkFlavorUpdatesOnStart(context)
     }
 
-    // Всплывающий диалог при наличии новой версии на GitHub
-    val pendingRelease = UpdateChecker.pendingDialogRelease.value
-    if (pendingRelease != null) {
-        AlertDialog(
-            onDismissRequest = { UpdateChecker.pendingDialogRelease.value = null },
-            title = { Text("Доступно обновление", color = Brand.text) },
-            text = {
-                Text(
-                    "Доступна версия ${pendingRelease.versionName}. Обновить?",
-                    color = Brand.dim
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val r = pendingRelease
-                    UpdateChecker.pendingDialogRelease.value = null
-                    UpdateChecker.startDownloadAndInstall(context, r)
-                }) {
-                    Text("Скачать", color = Brand.cyberBlue)
-                }
-            },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = {
-                        UpdateChecker.dismissVersion(context, pendingRelease.versionName)
-                        UpdateChecker.pendingDialogRelease.value = null
-                    }) {
-                        Text("Не напоминать", color = Brand.dim)
-                    }
-                    TextButton(onClick = {
-                        UpdateChecker.pendingDialogRelease.value = null
-                    }) {
-                        Text("Позже", color = Brand.dim)
-                    }
-                }
-            }
-        )
-    }
-
-    if (UpdateChecker.isDownloading.value) {
-        val prog = UpdateChecker.downloadProgress.floatValue
-        AlertDialog(
-            onDismissRequest = {},
-            title = { Text("Загрузка обновления…", color = Brand.text) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Загрузка APK: ${(prog * 100).toInt()}%", color = Brand.dim)
-                    androidx.compose.material3.LinearProgressIndicator(
-                        progress = { prog },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = Brand.cyberBlue,
-                        trackColor = Brand.space
-                    )
-                }
-            },
-            confirmButton = {}
-        )
-    }
+    FlavorUpdateDialogs()
 
     Column(
         modifier = modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -406,7 +350,15 @@ fun TunnelScreen(modifier: Modifier = Modifier, onSettings: () -> Unit = {}) {
         }
 
         Box(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics {
+                    contentDescription = when {
+                        connected -> "Отключить VPN"
+                        TunnelState.busy.value -> "Отменить подключение"
+                        else -> "Подключить VPN"
+                    }
+                },
             contentAlignment = Alignment.Center,
         ) {
             SirinFeather(
@@ -587,15 +539,24 @@ private fun SessionStatusPill() {
     var txBps by remember(since) { mutableStateOf(0L) }
 
     LaunchedEffect(since) {
-        var prevRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
-        var prevTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
+        val uid = android.os.Process.myUid()
+        fun sampleRx(): Long {
+            val v = TrafficStats.getUidRxBytes(uid)
+            return if (v >= 0L) v else (TrafficStats.getTotalRxBytes().coerceAtLeast(0L) / 2L)
+        }
+        fun sampleTx(): Long {
+            val v = TrafficStats.getUidTxBytes(uid)
+            return if (v >= 0L) v else (TrafficStats.getTotalTxBytes().coerceAtLeast(0L) / 2L)
+        }
+        var prevRx = sampleRx()
+        var prevTx = sampleTx()
         while (true) {
             delay(1000L)
             if (since > 0L) {
                 elapsedSec = ((System.currentTimeMillis() - since) / 1000L).coerceAtLeast(0L)
             }
-            val nowRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
-            val nowTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
+            val nowRx = sampleRx()
+            val nowTx = sampleTx()
             rxBps = (nowRx - prevRx).coerceAtLeast(0L)
             txBps = (nowTx - prevTx).coerceAtLeast(0L)
             prevRx = nowRx

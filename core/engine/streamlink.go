@@ -27,9 +27,10 @@ import (
 // длина и длина больше tcpFrameMax — структурная поломка потока, а не
 // пустой кадр.
 type streamLink struct {
-	conn  net.Conn
-	state *obfsState
-	logf  func(string, ...interface{})
+	conn    net.Conn
+	state   *obfsState
+	rxState atomic.Pointer[obfsState]
+	logf    func(string, ...interface{})
 
 	// wmu держит упаковку и запись одним неделимым куском: номер, который
 	// wrap присвоил кадру, и порядок его ухода в поток совпадают. Тот же
@@ -64,7 +65,25 @@ type streamLink struct {
 const tcpFrameMax = 2048
 
 func newStreamLink(conn net.Conn, state *obfsState, logf func(string, ...interface{})) *streamLink {
-	return &streamLink{conn: conn, state: state, logf: logf, rbuf: make([]byte, tcpFrameMax)}
+	sl := &streamLink{conn: conn, state: state, logf: logf, rbuf: make([]byte, tcpFrameMax)}
+	sl.rxState.Store(&obfsState{aead: state.aead})
+	return sl
+}
+
+func (l *streamLink) Rekey(txKey, rxKey []byte) error {
+	l.wmu.Lock()
+	defer l.wmu.Unlock()
+	txSt, err := newObfsState(txKey)
+	if err != nil {
+		return err
+	}
+	rxSt, err := newObfsState(rxKey)
+	if err != nil {
+		return err
+	}
+	l.state = txSt
+	l.rxState.Store(rxSt)
+	return nil
 }
 
 // Read отдаёт один распакованный пакет.
@@ -96,7 +115,11 @@ func (l *streamLink) Read(p []byte) (int, error) {
 			return 0, err
 		}
 
-		out, ok := l.state.unwrap(l.rbuf[:n], p)
+		rxSt := l.rxState.Load()
+		if rxSt == nil {
+			rxSt = l.state
+		}
+		out, ok := rxSt.unwrap(l.rbuf[:n], p)
 		if !ok {
 			// БИТЫЙ ИЛИ ЧУЖОЙ КАДР СОЕДИНЕНИЕ НЕ РВЁТ. Считаем и читаем
 			// дальше — как на UDP: один испорченный пакет не убивает

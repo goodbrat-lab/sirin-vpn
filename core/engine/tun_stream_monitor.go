@@ -139,12 +139,15 @@ func (m *streamMonitor) run(escalateFn func()) {
 				m.lowCount = 0
 			}
 
-			// Детектор «тихой заморозки на 16 КБ»: хэндшейк прошёл (totalRecv > 0), объём в зоне риска (<= 64 КБ),
-			// клиент отправил запрос после последнего ответа сервера и ждёт данных >= 1с, но сервер отдаёт 0 Б/с.
+			// Детектор «тихой заморозки на 16 КБ»:
+			// 1) Клиент отправил запрос после ответа сервера (waitingForServer) и получил 0 Б/с в зоне <= 64 КБ, ИЛИ
+			// 2) Сервер начал отдавать ответ на недавний запрос клиента, упёрся в стену ТСПУ 14..64 КБ и замолчал (mid-response freeze).
+			inMidResponseStallZone := m.totalRecv >= 14*1024 && m.totalRecv <= stallMaxTotalBytes
 			stallDetected := bytesInSec == 0 &&
 				m.totalRecv > 0 && m.totalRecv <= stallMaxTotalBytes &&
-				m.waitingForServer &&
-				now.Sub(m.lastServerRecv) >= time.Second && now.Sub(m.lastClientSend) <= 6*time.Second
+				(m.waitingForServer || inMidResponseStallZone) &&
+				!m.lastClientSend.IsZero() &&
+				now.Sub(m.lastServerRecv) >= time.Second && now.Sub(m.lastClientSend) <= 8*time.Second
 			if stallDetected {
 				m.stallCount++
 			} else {

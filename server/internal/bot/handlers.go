@@ -892,7 +892,7 @@ func (b *Bot) handleCallback(c tele.Context) error {
 		if !ok {
 			return c.Respond(&tele.CallbackResponse{Text: "Клиент не найден", ShowAlert: true})
 		}
-		b.logAdminAction(userID, "show_uuid", uuidKey[:8], true)
+		b.logAdminAction(userID, "show_uuid", uuidKey, true)
 		return c.Respond(&tele.CallbackResponse{
 			Text:      fmt.Sprintf("⚠️ НЕ ДЕЛАЙТЕ СКРИНШОТОВ!\n\nUUID клиента %s:\n%s", cl.Name, cl.UUID),
 			ShowAlert: true,
@@ -909,7 +909,7 @@ func (b *Bot) handleCallback(c tele.Context) error {
 		if err != nil {
 			return c.Respond(&tele.CallbackResponse{Text: "Ошибка: " + err.Error(), ShowAlert: true})
 		}
-		b.logAdminAction(userID, "extend_30", uuidKey[:8], true)
+		b.logAdminAction(userID, "extend_30", uuidKey, true)
 		_ = c.Respond(&tele.CallbackResponse{Text: "✅ Продлён на 30 дней"})
 		text, markup := b.buildInfoCard(updated)
 		return c.Edit(text, markup, tele.ModeMarkdown)
@@ -925,7 +925,7 @@ func (b *Bot) handleCallback(c tele.Context) error {
 		if err != nil {
 			return c.Respond(&tele.CallbackResponse{Text: "Ошибка: " + err.Error(), ShowAlert: true})
 		}
-		b.logAdminAction(userID, "shorten_30", uuidKey[:8], true)
+		b.logAdminAction(userID, "shorten_30", uuidKey, true)
 		_ = c.Respond(&tele.CallbackResponse{Text: "✅ Срок сокращён на 30 дней"})
 		text, markup := b.buildInfoCard(updated)
 		return c.Edit(text, markup, tele.ModeMarkdown)
@@ -941,7 +941,7 @@ func (b *Bot) handleCallback(c tele.Context) error {
 		if err != nil {
 			return c.Respond(&tele.CallbackResponse{Text: "Ошибка: " + err.Error(), ShowAlert: true})
 		}
-		b.logAdminAction(userID, "disable", uuidKey[:8], true)
+		b.logAdminAction(userID, "disable", uuidKey, true)
 		_ = c.Respond(&tele.CallbackResponse{Text: "⛔ Клиент отключён"})
 		text, markup := b.buildInfoCard(updated)
 		return c.Edit(text, markup, tele.ModeMarkdown)
@@ -957,7 +957,7 @@ func (b *Bot) handleCallback(c tele.Context) error {
 		if err != nil {
 			return c.Respond(&tele.CallbackResponse{Text: "Ошибка: " + err.Error(), ShowAlert: true})
 		}
-		b.logAdminAction(userID, "enable", uuidKey[:8], true)
+		b.logAdminAction(userID, "enable", uuidKey, true)
 		_ = c.Respond(&tele.CallbackResponse{Text: "✅ Клиент включён"})
 		text, markup := b.buildInfoCard(updated)
 		return c.Edit(text, markup, tele.ModeMarkdown)
@@ -1013,13 +1013,16 @@ func (b *Bot) handleCallback(c tele.Context) error {
 			return c.Respond(&tele.CallbackResponse{Text: "Ошибка: " + err.Error(), ShowAlert: true})
 		}
 
-		b.logAdminAction(userID, "delete_confirmed", uuidKey[:8], true)
+		b.logAdminAction(userID, "delete_confirmed", uuidKey, true)
 		_ = c.Respond(&tele.CallbackResponse{Text: "🗑 Клиент удалён"})
 		return c.Edit(fmt.Sprintf("🗑 Клиент *%s* успешно удалён из базы.", escapeMarkdown(deleted.Name)), tele.ModeMarkdown)
 	}
 
 	// 10. Отмена удаления del_ccl:<uuid>
 	if strings.HasPrefix(data, "del_ccl:") {
+		if !b.isAdmin(userID) {
+			return c.Respond(&tele.CallbackResponse{Text: "⛔ Доступно только администратору", ShowAlert: true})
+		}
 		uuidKey := strings.TrimPrefix(data, "del_ccl:")
 		b.pendingDelMu.Lock()
 		delete(b.pendingDeletes, uuidKey)
@@ -1061,7 +1064,7 @@ func (b *Bot) handleCallback(c tele.Context) error {
 		if err != nil {
 			return c.Respond(&tele.CallbackResponse{Text: "Ошибка: " + err.Error(), ShowAlert: true})
 		}
-		b.logAdminAction(userID, "unbind", uuidKey[:8], true)
+		b.logAdminAction(userID, "unbind", uuidKey, true)
 		_ = c.Respond(&tele.CallbackResponse{Text: "✅ Устройства отвязаны"})
 		text, markup := b.buildInfoCard(updated)
 		return c.Edit(text, markup, tele.ModeMarkdown)
@@ -1070,6 +1073,10 @@ func (b *Bot) handleCallback(c tele.Context) error {
 	// 14. Продление через Stars my_stars:<uuid>
 	if strings.HasPrefix(data, "my_stars:") {
 		uuidKey := strings.TrimPrefix(data, "my_stars:")
+		uk, hasUK := b.storage.Get(userID)
+		if (!hasUK || uk.UUID != uuidKey) && !b.isAdmin(userID) {
+			return c.Respond(&tele.CallbackResponse{Text: "⛔ Доступ запрещён", ShowAlert: true})
+		}
 		text := "⭐ *Продление подписки Sirin VPN через Telegram Stars*\n\n" +
 			"Выберите тариф для моментального продления доступа:\n\n" +
 			"• *1 месяц (30 дн.)* — 75 ⭐\n" +
@@ -1109,6 +1116,10 @@ func (b *Bot) handleCallback(c tele.Context) error {
 	// 16. Показ QR-кода ключа my_qr:<uuid>
 	if strings.HasPrefix(data, "my_qr:") {
 		uuidKey := strings.TrimPrefix(data, "my_qr:")
+		uk, ok := b.storage.Get(userID)
+		if (!ok || uk.UUID != uuidKey) && !b.isAdmin(userID) {
+			return c.Respond(&tele.CallbackResponse{Text: "⛔ Доступ запрещён", ShowAlert: true})
+		}
 		openURL := fmt.Sprintf("https://crp.guseynovia.ru/key?uuid=%s", uuidKey)
 		pngBytes, err := GenerateKeyQR(openURL)
 		if err != nil {
@@ -1152,6 +1163,27 @@ func (b *Bot) handleCheckout(c tele.Context) error {
 		return nil
 	}
 	if strings.HasPrefix(pcq.Payload, "sirin_stars:") {
+		parts := strings.Split(pcq.Payload, ":")
+		if len(parts) < 4 {
+			return c.Accept("Некорректный формат заказа")
+		}
+		clientUUID, tariffID := parts[1], parts[2]
+		tariff, ok := FindTariff(tariffID)
+		if !ok {
+			return c.Accept("Тариф не найден")
+		}
+		if pcq.Currency != "XTR" || pcq.Total != tariff.Stars {
+			return c.Accept("Несоответствие суммы или валюты оплаты")
+		}
+		if clientUUID != "" && clientUUID != "new" {
+			cl, exists := b.clientsStorage.Get(clientUUID)
+			if !exists {
+				return c.Accept("Ключ не найден")
+			}
+			if cl.Revoked {
+				return c.Accept("Ключ заблокирован администратором")
+			}
+		}
 		return c.Accept()
 	}
 	return c.Accept("Неизвестный тип заказа")
@@ -1174,12 +1206,29 @@ func (b *Bot) handlePayment(c tele.Context) error {
 	}
 	clientUUID := parts[1]
 	tariffID := parts[2]
-	days, _ := strconv.Atoi(parts[3])
+	tariff, ok := FindTariff(tariffID)
+	if !ok || payment.Currency != "XTR" || payment.Total != tariff.Stars {
+		log.Printf("[SirinBot] tampered/invalid stars payment: payload=%s currency=%s total=%d",
+			payment.Payload, payment.Currency, payment.Total)
+		return nil
+	}
+	days := tariff.Days
 
 	userID := c.Sender().ID
 	userName := strings.TrimSpace(c.Sender().FirstName + " " + c.Sender().LastName)
 	if userName == "" {
 		userName = fmt.Sprintf("User_%d", userID)
+	}
+
+	notifyAdminPaymentError := func(opErr error) {
+		for _, adminID := range b.cfg.AdminIDs() {
+			alert := fmt.Sprintf(
+				"🚨 *Ошибка выдачи оплаченного Stars-заказа!*\n\nПользователь: %s (ID: `%d`, @%s)\nТариф: *%s* (%d ⭐)\nCharge ID: `%s`\nОшибка: `%v`",
+				escapeMarkdown(userName), userID, escapeMarkdown(c.Sender().Username),
+				escapeMarkdown(tariff.Name), payment.Total, escapeMarkdown(payment.TelegramChargeID), opErr,
+			)
+			_, _ = b.bot.Send(&tele.User{ID: adminID}, alert, tele.ModeMarkdown)
+		}
 	}
 
 	var updated *Client
@@ -1190,6 +1239,7 @@ func (b *Bot) handlePayment(c tele.Context) error {
 		resp, createErr := b.api.CreateClient(userName, days)
 		if createErr != nil {
 			log.Printf("[SirinBot] failed to create client after stars payment: %v", createErr)
+			notifyAdminPaymentError(createErr)
 			return c.Send(fmt.Sprintf("⚠️ Оплата (%d ⭐) получена, но произошла ошибка создания ключа: %v. Администратор оповещён.", payment.Total, createErr))
 		}
 		clientUUID = resp.Key
@@ -1201,15 +1251,12 @@ func (b *Bot) handlePayment(c tele.Context) error {
 		})
 		updated, _ = b.clientsStorage.Get(clientUUID)
 	} else {
-		// Продление существующего клиента
+		// Продление существующего клиента (без авто-разбана отозванных ключей)
 		updated, err = b.clientsStorage.Extend(clientUUID, days)
 		if err != nil {
 			log.Printf("[SirinBot] failed to extend client %s: %v", clientUUID, err)
+			notifyAdminPaymentError(err)
 			return c.Send(fmt.Sprintf("⚠️ Оплата (%d ⭐) получена, но произошла ошибка продления ключа: %v. Администратор оповещён.", payment.Total, err))
-		}
-		if updated != nil && updated.Revoked {
-			_, _ = b.clientsStorage.SetRevoked(clientUUID, false)
-			updated, _ = b.clientsStorage.Get(clientUUID)
 		}
 	}
 
@@ -1232,10 +1279,7 @@ func (b *Bot) handlePayment(c tele.Context) error {
 	btnDevs := markup.Data("📱 Мои устройства", "my_dev:"+clientUUID)
 	markup.Inline(markup.Row(btnOpen), markup.Row(btnDevs))
 
-	tariffName := tariffID
-	if t, ok := FindTariff(tariffID); ok {
-		tariffName = t.Name
-	}
+	tariffName := tariff.Name
 
 	text := fmt.Sprintf(
 		"🎉 *Оплата успешно получена!*\n\n"+
@@ -1243,7 +1287,7 @@ func (b *Bot) handlePayment(c tele.Context) error {
 			"Подписка активна до: *%s*\n"+
 			"Ключ: `%s`\n\n"+
 			"Спасибо за доверие к Sirin VPN! Нажмите кнопку ниже, чтобы открыть приложение:",
-		tariffName, days, payment.Total, expiryStr, maskUUID(clientUUID),
+		escapeMarkdown(tariffName), days, payment.Total, expiryStr, maskUUID(clientUUID),
 	)
 
 	// Уведомление администраторам
@@ -1254,8 +1298,8 @@ func (b *Bot) handlePayment(c tele.Context) error {
 				"Тариф: *%s* (%d дней)\n"+
 				"Оплачено: *%d ⭐* (Telegram Charge ID: `%s`)\n"+
 				"Ключ: `%s` (до %s)",
-			userName, userID, c.Sender().Username,
-			tariffName, days, payment.Total, payment.TelegramChargeID,
+			escapeMarkdown(userName), userID, escapeMarkdown(c.Sender().Username),
+			escapeMarkdown(tariffName), days, payment.Total, escapeMarkdown(payment.TelegramChargeID),
 			clientUUID, expiryStr,
 		)
 		_, _ = b.bot.Send(&tele.User{ID: adminID}, adminText, tele.ModeMarkdown)

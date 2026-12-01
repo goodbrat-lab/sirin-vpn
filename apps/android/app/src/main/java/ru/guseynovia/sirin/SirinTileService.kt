@@ -64,10 +64,13 @@ class SirinTileService : TileService() {
 
         // Даём немедленное видимое следствие, как нажатие на планету.
         TunnelState.setBusy(true)
-        startService(
-            Intent(this, SirinVpnService::class.java)
-                .setAction(SirinVpnService.ACTION_CONNECT)
-        )
+        val connectIntent = Intent(this, SirinVpnService::class.java)
+            .setAction(SirinVpnService.ACTION_CONNECT)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(connectIntent)
+        } else {
+            startService(connectIntent)
+        }
         render()
     }
 

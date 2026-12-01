@@ -12,14 +12,14 @@ object Config {
     data class Candidate(val port: Int, val useDtls: Boolean)
 
     const val EDGE_HOST = "crp.guseynovia.ru"
-    const val GATEWAY = "94.183.159.114"
+    const val GATEWAY = "198.51.100.1"
     const val PASSWORD = ""  // CI: пустой, локально: реальный UUID
 
     val DIRECT_CANDIDATES = listOf(
         Candidate(port = 56005, useDtls = false)
     )
 
-    const val TURN_ADDR_BACKUP = "95.163.34.180:19302"
+    const val TURN_ADDR_BACKUP = "198.51.100.2:3478"
     const val TURN_REALM = ""
     const val RELAY_GATEWAY_PORT = 56005
     const val RELAY_USE_DTLS = false
