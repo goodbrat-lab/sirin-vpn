@@ -36,21 +36,31 @@ const (
 	// streamLowSeconds — сколько секунд подряд непрерывный поток должен быть ниже порога.
 	streamLowSeconds = 3
 
+	// stallMaxTotalBytes — верхняя граница «зоны риска 16 КБ» для детектора тихой заморозки ТСПУ.
+	// Если соединение уже передало > 64 КБ, это не обрыв на 16 КБ.
+	stallMaxTotalBytes = 64 * 1024
+
+	// stallTriggerSeconds — сколько секунд тишины (0 Б/с при ожидающем ответа клиенте) считать заморозкой.
+	stallTriggerSeconds = 3
+
 	// sessionEscalateCooldown — пауза между переключениями серверов, чтобы не
 	// вызвать шторм переподключений при параллельных чанках видео.
 	sessionEscalateCooldown = 30 * time.Second
 )
 
-// streamMonitor отслеживает скорость одного соединения.
+// streamMonitor отслеживает скорость одного соединения и детектирует тихую заморозку ТСПУ на 16 КБ.
 type streamMonitor struct {
-	mu             sync.Mutex
-	minActiveBytes int64     // минимальный порог активности в секунду (чтобы игнорировать keepalive)
-	currentBucket  int64     // байты входящего потока за текущую секунду
-	lowCount       int       // число секунд подряд со скоростью >= minActiveBytes и < streamMinKbps
-	lastClientSend time.Time // время последнего запроса клиента
-	totalRecv      int64
-	done           chan struct{}
-	once           sync.Once
+	mu               sync.Mutex
+	minActiveBytes   int64     // минимальный порог активности в секунду (чтобы игнорировать keepalive)
+	currentBucket    int64     // байты входящего потока за текущую секунду
+	lowCount         int       // число секунд подряд со скоростью >= minActiveBytes и < streamMinKbps
+	stallCount       int       // число секунд подряд полной тишины (0 Б/с) в зоне <= 64 КБ при активном запросе клиента
+	waitingForServer bool      // true после отправки данных клиентом до прихода ответа от сервера
+	lastClientSend   time.Time // время последнего запроса клиента
+	lastServerRecv   time.Time // время последнего байта от сервера
+	totalRecv        int64
+	done             chan struct{}
+	once             sync.Once
 }
 
 // newStreamMonitor создаёт монитор для потоковых доменов (с порогом активности 1 байт/с)
@@ -82,6 +92,9 @@ func (m *streamMonitor) AddServerBytes(n int) {
 	defer m.mu.Unlock()
 	m.currentBucket += int64(n)
 	m.totalRecv += int64(n)
+	m.lastServerRecv = time.Now()
+	m.waitingForServer = false
+	m.stallCount = 0
 }
 
 // AddClientBytes регистрирует n байт исходящих запросов (client → server).
@@ -92,6 +105,7 @@ func (m *streamMonitor) AddClientBytes(n int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.lastClientSend = time.Now()
+	m.waitingForServer = true
 }
 
 // Close сигнализирует монитору, что соединение закрыто.
@@ -113,7 +127,8 @@ func (m *streamMonitor) run(escalateFn func()) {
 			m.mu.Lock()
 			bytesInSec := m.currentBucket
 			m.currentBucket = 0
-			clientActive := !m.lastClientSend.IsZero() && time.Since(m.lastClientSend) <= 5*time.Second
+			now := time.Now()
+			clientActive := !m.lastClientSend.IsZero() && now.Sub(m.lastClientSend) <= 5*time.Second
 
 			if clientActive && bytesInSec >= m.minActiveBytes && bytesInSec < thresholdBytes {
 				m.lowCount++
@@ -124,7 +139,19 @@ func (m *streamMonitor) run(escalateFn func()) {
 				m.lowCount = 0
 			}
 
-			shouldEscalate := m.lowCount >= streamLowSeconds
+			// Детектор «тихой заморозки на 16 КБ»: хэндшейк прошёл (totalRecv > 0), объём в зоне риска (<= 64 КБ),
+			// клиент отправил запрос после последнего ответа сервера и ждёт данных >= 1с, но сервер отдаёт 0 Б/с.
+			stallDetected := bytesInSec == 0 &&
+				m.totalRecv > 0 && m.totalRecv <= stallMaxTotalBytes &&
+				m.waitingForServer &&
+				now.Sub(m.lastServerRecv) >= time.Second && now.Sub(m.lastClientSend) <= 6*time.Second
+			if stallDetected {
+				m.stallCount++
+			} else {
+				m.stallCount = 0
+			}
+
+			shouldEscalate := m.lowCount >= streamLowSeconds || m.stallCount >= stallTriggerSeconds
 			m.mu.Unlock()
 
 			if shouldEscalate {

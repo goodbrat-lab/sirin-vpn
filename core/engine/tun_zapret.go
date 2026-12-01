@@ -730,10 +730,10 @@ func (tz *tunZapret) handleOutbound(pkt []byte) bool {
 
 		payload := l4[8:]
 		// Защита от утечки реального IP через WebRTC STUN при активном VPN-туннеле:
-		// если VPS уже пробуждён (открыт гео-заблокированный сайт или активен фоллбэк),
+		// если VPS уже пробуждён (или находится в процессе пробуждения),
 		// отправляем STUN-пакеты через L3 VPN-туннель, чтобы ICE-кандидат srflx совпадал с IP VPS.
 		// При спящем VPS прямой обход (Discord / звонки) работает через WAN без изменений.
-		if tz.s != nil && tz.s.hasActiveUpstream() && isSTUNBindingRequest(payload, dstPort) {
+		if tz.s != nil && (tz.s.hasActiveUpstream() || tz.s.escalating.Load()) && isSTUNBindingRequest(payload, dstPort) {
 			return false
 		}
 
@@ -932,17 +932,19 @@ func (tz *tunZapret) handleOutboundDNS(srcIP [4]byte, srcPort uint16, dstIP [4]b
 		return
 	}
 
-	// СОГЛАСОВАННЫЙ GEO-DNS: для гео-заблокированных и ForceVPN доменов (ChatGPT, Claude, PSN, YouTube)
-	// пробуждаем VPS ДО разрешения DNS и отправляем запрос через туннель, чтобы CDN выдал узел региона VPS,
-	// а не российский POP. При недоступности VPS прозрачно откатываемся на WAN DoH ниже.
+	// СОГЛАСОВАННЫЙ GEO-DNS: для гео-заблокированных доменов (ChatGPT, Claude, PSN и др.),
+	// которым критичен зарубежный Geo-DNS, отправляем DNS-запрос через туннель, если он уже активен
+	// (или пробуждаем для строго гео-заблокированных). Для ForceVPN-доменов (YouTube / GoogleVideo)
+	// ВСЕГДА разрешаем через локальный DoH + dnsParseARecords ниже, чтобы гарантированно перехватить
+	// и зарегистрировать все IPv4 CDN в RecordDNSResolvedIPs до первого TCP SYN!
 	if qname := dnsQueryName(query); qname != "" {
-		needVPN := zapret.IsGeoBlockedSNI(qname) || zapret.IsForceVPNDomain(qname) ||
-			zapret.GlobalEngine.IsFallbackActive(qname, "", zapret.MatchBaseDomain(qname))
-		if needVPN && len(origPkt) >= 28 && tz.s.lazyMode && tz.s.lazyLadder != nil {
-			if err := tz.s.ensureUpstream(); err == nil {
+		if zapret.IsGeoBlockedSNI(qname) && !zapret.IsForceVPNDomain(qname) && len(origPkt) >= 28 && tz.s.lazyMode && tz.s.lazyLadder != nil {
+			if tz.s.hasActiveUpstream() {
 				if werr := tz.s.writeRawToUpstream(origPkt); werr == nil {
 					return
 				}
+			} else {
+				go func() { _ = tz.s.ensureUpstream() }()
 			}
 		}
 	}
@@ -1072,13 +1074,16 @@ func (tz *tunZapret) serveInterceptedTCP(clientConn *tunTCPConn) {
 				minActive = 1 // для видеосервисов ловим даже жёсткий троттлинг 112 Б/с
 			}
 			monitor = newStreamMonitorWithMin(minActive, func() {
-				tz.s.logf("[stream] прямая скорость WAN для %q (%s) ниже %d кбит/с — эскалация на быстрый VPN",
-					sni, targetAddr, streamMinKbps)
+				tz.s.logf("[stream] прямая скорость WAN для %q (%s) упала или поток заморожен ТСПУ — эскалация на VPN",
+					sni, targetAddr)
 				zapret.GlobalEngine.MarkIPFallback(targetIPStr, sni)
 				maybeEscalate(tz.s.escalateVPN)
 				_ = remoteConn.Close()
 				clientConn.sendRST()
 			})
+			if len(firstReply) > 0 {
+				monitor.AddServerBytes(len(firstReply))
+			}
 		}
 		bridgeMonitored(clientConn, remoteConn, monitor)
 		return
@@ -1417,15 +1422,22 @@ func (c *tunTCPConn) notifyAck() {
 	}
 }
 
-// activeSynTCPOptions — стандартный 12-байтовый блок TCP-опций для активного SYN в VPN-фоллбэке:
-// MSS=1200 (0x04b0), NOP, WScale=0 (множитель 1 — сохраняет точное окно 65535 байт), NOP, NOP, SACK Permitted.
-// Исключает детектирование антифродом (JA4T) голого 20-байтового user-space заголовка без опций.
-var activeSynTCPOptions = [12]byte{
-	0x02, 0x04, byte(tunTCPMaxSeg >> 8), byte(tunTCPMaxSeg & 0xff),
-	0x01,
-	0x03, 0x03, 0x00,
-	0x01, 0x01,
-	0x04, 0x02,
+// buildActiveSynTCPOptions формирует стандартный 24-байтовый блок TCP-опций для активного SYN в VPN-фоллбэке:
+// MSS=1200 (0x04b0), SACK Permitted, TCP Timestamps (актуальный монотонный тик), NOP, WScale=0.
+// Полностью имитирует нативный стек ОС (JA4T) и исключает детектирование голого user-space заголовка.
+func buildActiveSynTCPOptions(now time.Time) [24]byte {
+	ts := uint32(now.UnixMilli() & 0x7fffffff)
+	if ts == 0 {
+		ts = 1
+	}
+	return [24]byte{
+		0x02, 0x04, byte(tunTCPMaxSeg >> 8), byte(tunTCPMaxSeg & 0xff), // MSS (4)
+		0x04, 0x02, // SACK Permitted (2)
+		0x08, 0x0a, byte(ts >> 24), byte(ts >> 16), byte(ts >> 8), byte(ts), 0x00, 0x00, 0x00, 0x00, // Timestamps (10)
+		0x01, 0x01, // NOP, NOP (2)
+		0x01, 0x03, 0x03, 0x00, // NOP, WScale=0 (4)
+		0x01, 0x01, // Padding NOP, NOP (2) -> 24 bytes
+	}
 }
 
 func activeInitialTTL(goos string) byte {
@@ -1505,14 +1517,16 @@ func (c *tunTCPConn) sendSyn() {
 	seq := c.mySeq
 	c.mySeq++
 	c.mu.Unlock()
-	_ = c.writePacketWithOpts(0x02, activeSynTCPOptions[:], nil, seq, 0) // SYN
+	opts := buildActiveSynTCPOptions(time.Now())
+	_ = c.writePacketWithOpts(0x02, opts[:], nil, seq, 0) // SYN
 }
 
 func (c *tunTCPConn) retransmitSyn() {
 	c.mu.Lock()
 	seq := c.mySeq - 1
 	c.mu.Unlock()
-	_ = c.writePacketWithOpts(0x02, activeSynTCPOptions[:], nil, seq, 0) // SYN retransmit
+	opts := buildActiveSynTCPOptions(time.Now())
+	_ = c.writePacketWithOpts(0x02, opts[:], nil, seq, 0) // SYN retransmit
 }
 
 func (c *tunTCPConn) sendRST() {

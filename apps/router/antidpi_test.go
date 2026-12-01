@@ -5,7 +5,10 @@ import (
 	"encoding/binary"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // makeTestClientHello генерирует валидный ClientHello с заданным SNI для тестов парсинга и фрагментации.
@@ -279,5 +282,43 @@ func TestAntiDPI_WildcardAndBaseDomain(t *testing.T) {
 	otherSNI := "api.github.com"
 	if server.isFallbackActive(otherSNI, matchBaseDomain(otherSNI)) {
 		t.Errorf("Несвязанный домен %s не должен быть затронут wildcard кэшем", otherSNI)
+	}
+}
+
+func TestPipeConnWithStallDetect_16KBFreeze(t *testing.T) {
+	c1, clientApp := net.Pipe()
+	c2, remoteSrv := net.Pipe()
+	defer clientApp.Close()
+	defer remoteSrv.Close()
+
+	pool := sync.Pool{
+		New: func() interface{} {
+			b := make([]byte, 4096)
+			return &b
+		},
+	}
+
+	var stalled atomic.Bool
+	var stalledBytes atomic.Int64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pipeConnWithStallDetect(c1, c2, &pool, 16*1024, 250*time.Millisecond, func(totalRx int64) {
+			stalled.Store(true)
+			stalledBytes.Store(totalRx)
+		})
+	}()
+
+	// Клиент отправляет HTTP-запрос после получения первых 16 КБ, но сервер/ТСПУ молчит
+	_, _ = clientApp.Write([]byte("GET /chunk HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("pipeConnWithStallDetect должен был оборвать зависшее на 16 КБ соединение")
+	}
+
+	if !stalled.Load() || stalledBytes.Load() != 16*1024 {
+		t.Fatalf("ожидался вызов onStall с 16384 байтами, получено stalled=%v bytes=%d", stalled.Load(), stalledBytes.Load())
 	}
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## [v2.2.1 / router-v2.2.1 / desktop-v2.2.1] - 2026-12-01
+
+### Added
+- **Защита от 16KB TCP Freeze (DPI Stall) и усиление Anti-Leak / `JA4T` (`core/engine`, `apps/router`)**:
+  - **Детектор пост-хендшейк зависания (`tun_stream_monitor.go`, `tun_zapret.go`)**: при прохождении TLS-хендшейка и получении `1–64 КБ` с последующим падением скорости до `0 B/s` на 3 секунды при активном ожидании ответа от сервера соединение эскалируется в VPN.
+  - **Роутер Anti-DPI (`apps/router/antidpi.go`)**: `pipeConnWithStallDetect` с 3-секундным таймаутом на пост-хендшейк зависание — при срабатывании помечает домен/IP (`recordFailure`, `promoteIPToVPN`) и сбрасывает клиентский сокет (`SetLinger(0)` RST) для мгновенного переподключения через VPN.
+  - **Расширенный `JA4T` и STUN-маршрутизация (`tun_zapret.go`)**: `buildActiveSynTCPOptions` формирует 24-байтные TCP SYN-опции с `TCP Timestamps` (`MSS=1200`, `SACK Permitted`, `Timestamps`, `NOP`, `WScale=0`); WebRTC STUN (`isSTUNBindingRequest`) направляется в VPN также во время `escalating`.
+- **Опциональное разделение входного и выходного IP на VPS-шлюзе (`scripts/deploy-gateway.sh`, `server/configs/xray/config.json.example`)**:
+  - Добавлен флаг `--exit-ip <ipv4>`: генерирует `/opt/sirin/scripts/set-exit-ip.sh` и юнит `sirin-exit-ip.service` (SNAT для `10.77.77.0/24` поверх Docker `MASQUERADE` со сбросом `conntrack`), а также настраивает `"sendThrough"` в `freedom` outbound Xray.
+
 ## [v2.2.0 / router-v2.2.0 / desktop-v2.2.0] - 2026-11-24
 
 ### Added

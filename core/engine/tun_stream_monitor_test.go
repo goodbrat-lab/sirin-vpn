@@ -63,3 +63,43 @@ func TestStreamMonitorEscalatesOnThrottledStream(t *testing.T) {
 		t.Fatalf("монитор обязан был эскалировать на задушенном потоке!")
 	}
 }
+
+func TestStreamMonitorEscalatesOn16KBStall(t *testing.T) {
+	var escalated atomic.Bool
+	m := newStreamMonitorWithMin(16*1024, func() {
+		escalated.Store(true)
+	})
+	defer m.Close()
+
+	// Имитируем успешный TLS-хэндшейк + 16 КБ данных от сервера, после чего ТСПУ делает silent drop
+	m.AddServerBytes(16 * 1024)
+	time.Sleep(50 * time.Millisecond)
+	m.AddClientBytes(512) // клиент шлёт HTTP/TLS запрос и ждёт ответа
+
+	deadline := time.Now().Add(5500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if escalated.Load() {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("монитор обязан был детектировать заморозку потока после 16 КБ (0 Б/с)!")
+}
+
+func TestStreamMonitorNoStallAfterLargeTransfer(t *testing.T) {
+	var escalated atomic.Bool
+	m := newStreamMonitorWithMin(16*1024, func() {
+		escalated.Store(true)
+	})
+	defer m.Close()
+
+	// Уже передано > 64 КБ (зона риска 16 КБ пройдена)
+	m.AddServerBytes(128 * 1024)
+	time.Sleep(50 * time.Millisecond)
+	m.AddClientBytes(128)
+	time.Sleep(3500 * time.Millisecond)
+
+	if escalated.Load() {
+		t.Fatalf("монитор не должен срабатывать как 16KB stall после передачи > 64 КБ")
+	}
+}

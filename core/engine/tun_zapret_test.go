@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"testing"
+	"time"
 )
 
 const (
@@ -319,18 +320,19 @@ func TestActiveTunTCPSynOptionsAndTTL(t *testing.T) {
 		targetPort: 61005,
 	}
 	activeConn := newActiveTunTCPConn(tz, key, 61005)
-	synPkt := activeConn.buildPacket(0x02, activeSynTCPOptions[:], nil, 123456, 0)
+	opts := buildActiveSynTCPOptions(time.Unix(1700000000, 0))
+	synPkt := activeConn.buildPacket(0x02, opts[:], nil, 123456, 0)
 
-	if len(synPkt) != 52 {
-		t.Fatalf("expected 52-byte SYN packet (20 IP + 20 TCP + 12 opts), got %d", len(synPkt))
+	if len(synPkt) != 64 {
+		t.Fatalf("expected 64-byte SYN packet (20 IP + 20 TCP + 24 opts), got %d", len(synPkt))
 	}
 	tcp := synPkt[20:]
 	dataOff := int(tcp[12]>>4) * 4
-	if dataOff != 32 {
-		t.Fatalf("expected TCP header length 32 bytes, got %d", dataOff)
+	if dataOff != 44 {
+		t.Fatalf("expected TCP header length 44 bytes, got %d", dataOff)
 	}
-	if !bytes.Equal(tcp[20:32], activeSynTCPOptions[:]) {
-		t.Fatalf("unexpected TCP SYN options: %x", tcp[20:32])
+	if !bytes.Equal(tcp[20:44], opts[:]) {
+		t.Fatalf("unexpected TCP SYN options: %x", tcp[20:44])
 	}
 	// Проверяем валидность контрольной суммы TCP вместе с 12 байтами опций
 	tcpSum := pseudoHeaderSum(synPkt[12:16], synPkt[16:20], 6, len(tcp)) + checksumBytes(tcp)

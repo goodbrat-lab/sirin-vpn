@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sirin/engine/zapret"
@@ -596,7 +597,18 @@ func (s *AntiDPIServer) handleConn(ctx context.Context, clientConn net.Conn) {
 					return
 				}
 			}
-			pipeConn(clientConn, remoteConn, &s.bufferPool)
+			pipeConnWithStallDetect(clientConn, remoteConn, &s.bufferPool, len(firstReply), 3*time.Second, func(totalRx int64) {
+				s.recordFailure(exactKey, baseDomain)
+				zapret.GlobalEngine.RecordFailure(sni, targetAddr.IP.String(), baseDomain)
+				s.promoteIPToVPN(targetAddr.IP.String())
+				if sni != "" {
+					log.Printf("[antidpi] Заморозка потока на %d Б (16KB DPI stall) для %q (%s) -> перевод на VPN",
+						totalRx, sni, targetAddr)
+				}
+				if tc, ok := clientConn.(*net.TCPConn); ok {
+					_ = tc.SetLinger(0) // мгновенный RST клиенту для переоткрытия через @force_vpn_cidrs
+				}
+			})
 			remoteConn.Close()
 			return
 		}
@@ -631,22 +643,109 @@ func (s *AntiDPIServer) handleConn(ctx context.Context, clientConn net.Conn) {
 }
 
 func pipeConn(c1, c2 net.Conn, pool *sync.Pool) {
-	errCh := make(chan error, 2)
+	pipeConnWithStallDetect(c1, c2, pool, 0, 0, nil)
+}
 
-	copyHalf := func(dst, src net.Conn) {
+// pipeConnWithStallDetect соединяет clientConn и remoteConn, дополнительно отслеживая
+// «тихую заморозку ТСПУ на 16 КБ» (клиент отправил запрос и ждёт ответа, totalRx в [1..64 КБ],
+// а входящий поток от сервера замер на 0 Б/с дольше stallTimeout).
+func pipeConnWithStallDetect(clientConn, remoteConn net.Conn, pool *sync.Pool, initialServerBytes int, stallTimeout time.Duration, onStall func(totalRx int64)) {
+	errCh := make(chan error, 2)
+	done := make(chan struct{})
+
+	var totalServerRx atomic.Int64
+	var lastServerRxNano atomic.Int64
+	var lastClientTxNano atomic.Int64
+	var waitingForServer atomic.Bool
+	nowNano := time.Now().UnixNano()
+	if initialServerBytes > 0 {
+		totalServerRx.Store(int64(initialServerBytes))
+		lastServerRxNano.Store(nowNano)
+	}
+
+	if stallTimeout > 0 && onStall != nil {
+		go func() {
+			tick := stallTimeout / 3
+			if tick < 50*time.Millisecond {
+				tick = 50 * time.Millisecond
+			}
+			if tick > time.Second {
+				tick = time.Second
+			}
+			t := time.NewTicker(tick)
+			defer t.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-t.C:
+					rxTotal := totalServerRx.Load()
+					if rxTotal <= 0 || rxTotal > 64*1024 || !waitingForServer.Load() {
+						continue
+					}
+					cTx := lastClientTxNano.Load()
+					sRx := lastServerRxNano.Load()
+					now := time.Now().UnixNano()
+					if time.Duration(now-sRx) >= stallTimeout && time.Duration(now-cTx) <= stallTimeout+3*time.Second {
+						onStall(rxTotal)
+						_ = remoteConn.Close()
+						_ = clientConn.Close()
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	// remote -> client
+	go func() {
 		bufPtr := pool.Get().(*[]byte)
 		defer pool.Put(bufPtr)
 		buf := *bufPtr
-		_, err := io.CopyBuffer(dst, src, buf)
-		errCh <- err
-	}
+		for {
+			nr, rerr := remoteConn.Read(buf)
+			if nr > 0 {
+				totalServerRx.Add(int64(nr))
+				lastServerRxNano.Store(time.Now().UnixNano())
+				waitingForServer.Store(false)
+				if _, werr := clientConn.Write(buf[:nr]); werr != nil {
+					errCh <- werr
+					return
+				}
+			}
+			if rerr != nil {
+				errCh <- rerr
+				return
+			}
+		}
+	}()
 
-	go copyHalf(c1, c2)
-	go copyHalf(c2, c1)
+	// client -> remote
+	go func() {
+		bufPtr := pool.Get().(*[]byte)
+		defer pool.Put(bufPtr)
+		buf := *bufPtr
+		for {
+			nr, rerr := clientConn.Read(buf)
+			if nr > 0 {
+				lastClientTxNano.Store(time.Now().UnixNano())
+				waitingForServer.Store(true)
+				if _, werr := remoteConn.Write(buf[:nr]); werr != nil {
+					errCh <- werr
+					return
+				}
+			}
+			if rerr != nil {
+				errCh <- rerr
+				return
+			}
+		}
+	}()
 
 	<-errCh
-	_ = c1.Close()
-	_ = c2.Close()
+	close(done)
+	_ = clientConn.Close()
+	_ = remoteConn.Close()
 	<-errCh
 }
 

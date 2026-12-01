@@ -22,6 +22,7 @@ BOT_TOKEN=""
 ADMIN_ID="0"
 REALITY_DEST="sun8-21.userapi.com:443"
 REALITY_SNI="sun8-21.userapi.com"
+EXIT_IP=""
 NON_INTERACTIVE=false
 
 for arg in "$@"; do
@@ -32,6 +33,7 @@ for arg in "$@"; do
     echo "  --admin-id <id>        Telegram ID администратора"
     echo "  --reality-dest <dest>  Маскировочный хост:порт Reality (default: sun8-21.userapi.com:443)"
     echo "  --reality-sni <sni>    Маскировочный SNI Reality (default: sun8-21.userapi.com)"
+    echo "  --exit-ip <ipv4>       Второй публичный IPv4 сервера для исходящего трафика (SNAT 10.77.77.0/24)"
     echo "  --non-interactive      Запуск без интерактивных запросов"
     exit 0
   fi
@@ -63,6 +65,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --reality-sni)
       REALITY_SNI="$2"
+      shift 2
+      ;;
+    --exit-ip)
+      EXIT_IP="$2"
       shift 2
       ;;
     --non-interactive)
@@ -151,7 +157,7 @@ log_ok "Сетевые параметры ядра настроены."
 log_info "Обновление списка пакетов и установка зависимостей..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq curl jq openssl ca-certificates gnupg ufw cron iproute2 iptables
+apt-get install -y -qq curl jq openssl ca-certificates gnupg ufw cron iproute2 iptables conntrack
 
 # 8. Docker & Docker Compose setup
 if ! command -v docker &>/dev/null; then
@@ -419,6 +425,7 @@ cat > /usr/local/etc/xray/config.json << EOF
     {
       "protocol": "freedom",
       "tag": "sirind-forward",
+      $(if [ -n "$EXIT_IP" ]; then echo "\"sendThrough\": \"$EXIT_IP\","; fi)
       "settings": {
         "domainStrategy": "UseIP"
       }
@@ -474,6 +481,74 @@ ufw allow 8443/tcp comment "VLESS XHTTP" >/dev/null || true
 ufw allow 56005/udp comment "Sirin Noise Protocol" >/dev/null || true
 ufw --force enable >/dev/null || true
 log_ok "Фаервол настроен (открыты порты $SSH_PORT/tcp, 443/tcp, 8443/tcp, 56005/udp)."
+
+# 13.5 Split Input/Output IP (SNAT POSTROUTING for 10.77.77.0/24)
+cat > /opt/sirin/scripts/set-exit-ip.sh << 'EOF'
+#!/usr/bin/env bash
+# Разделение входного и выходного IPv4 на одном VPS (SNAT выше общего MASQUERADE).
+# Использование:
+#   sudo /opt/sirin/scripts/set-exit-ip.sh <EXIT_IP>
+#   sudo /opt/sirin/scripts/set-exit-ip.sh off
+set -euo pipefail
+
+TARGET="${1:-}"
+if [ -z "$TARGET" ]; then
+  echo "Использование: $0 <EXIT_IP|off>" >&2
+  exit 1
+fi
+
+WAN_NIC=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')
+if [ -z "$WAN_NIC" ]; then
+  echo "Не удалось определить внешний WAN-интерфейс" >&2
+  exit 1
+fi
+
+# Удаляем все старые SNAT-правила для клиентской подсети 10.77.77.0/24
+while read -r rule; do
+  [ -n "$rule" ] || continue
+  del_rule=$(echo "$rule" | sed 's/^-A /-D /')
+  iptables -t nat $del_rule 2>/dev/null || true
+done < <(iptables -t nat -S POSTROUTING | grep -E '^-A POSTROUTING -s 10\.77\.77\.0/24 .*-j SNAT' || true)
+
+if [ "$TARGET" = "off" ]; then
+  command -v conntrack >/dev/null 2>&1 && conntrack -D -s 10.77.77.0/24 >/dev/null 2>&1 || true
+  echo "SNAT exit-ip снят (трафик выходит с основного IP)."
+  exit 0
+fi
+
+if ! ip -4 addr show dev "$WAN_NIC" | grep -qw "$TARGET"; then
+  echo "ОШИБКА: IPv4 $TARGET не назначен на интерфейсе $WAN_NIC (добавьте его в netplan/interfaces)." >&2
+  exit 1
+fi
+
+iptables -t nat -I POSTROUTING 1 -s 10.77.77.0/24 -o "$WAN_NIC" -j SNAT --to-source "$TARGET"
+command -v conntrack >/dev/null 2>&1 && conntrack -D -s 10.77.77.0/24 >/dev/null 2>&1 || true
+echo "SNAT активирован: 10.77.77.0/24 -> $TARGET (dev $WAN_NIC)"
+EOF
+chmod 755 /opt/sirin/scripts/set-exit-ip.sh
+
+if [ -n "$EXIT_IP" ]; then
+  log_info "Настройка разделения входного и выходного IP (--exit-ip $EXIT_IP)..."
+  /opt/sirin/scripts/set-exit-ip.sh "$EXIT_IP"
+  cat > /etc/systemd/system/sirin-exit-ip.service << EOF
+[Unit]
+Description=Sirin Exit IP SNAT (above Docker MASQUERADE)
+After=network-online.target docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/sirin/scripts/set-exit-ip.sh $EXIT_IP
+ExecStop=/opt/sirin/scripts/set-exit-ip.sh off
+
+[Install]
+WantedBy=docker.service
+EOF
+  systemctl daemon-reload
+  systemctl enable sirin-exit-ip.service >/dev/null 2>&1 || true
+  log_ok "Разделение IP активно: вход=$SERVER_IP, выход=$EXIT_IP (systemd: sirin-exit-ip)."
+fi
 
 # 14. Key Rotation Script & Cron Installation
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

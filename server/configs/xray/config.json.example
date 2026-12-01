@@ -93,6 +93,8 @@
       "settings": {
         "domainStrategy": "UseIP"
       }
+      // Опционально для разделения входного и выходного IPv4 на одном VPS (вместе с SNAT 10.77.77.0/24):
+      // "sendThrough": "<EXIT_IPV4>"
     },
     {
       "protocol": "blackhole",
