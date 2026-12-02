@@ -195,3 +195,69 @@ func TestForceVPNYouTubeAndDNSSnooping(t *testing.T) {
 		t.Fatalf("expected target IP to be recorded in VPN fallback cache for next L3 fast-path SYN")
 	}
 }
+
+func TestBuildRawFakeTCPv4Packet_MD5SigAndBadSeq(t *testing.T) {
+	payload := BuildFakeClientHello("www.vk.com")
+	srcIP := [4]byte{192, 168, 1, 10}
+	dstIP := [4]byte{104, 18, 32, 7}
+	baseSeq := uint32(100000)
+	baseAck := uint32(200000)
+
+	// 1. MD5 Signature (Option 19) + exact seq + badsum
+	pktMD5 := buildRawFakeTCPv4Packet(srcIP, dstIP, 54321, 443, baseSeq, baseAck, 4, payload, false, true)
+	if len(pktMD5) != 20+40+len(payload) {
+		t.Fatalf("expected pktMD5 len %d, got %d", 20+40+len(payload), len(pktMD5))
+	}
+	if pktMD5[8] != 4 {
+		t.Fatalf("expected TTL 4, got %d", pktMD5[8])
+	}
+	tcpMD5 := pktMD5[20:]
+	if gotSeq := binary.BigEndian.Uint32(tcpMD5[4:8]); gotSeq != baseSeq {
+		t.Fatalf("expected exact seq %d, got %d", baseSeq, gotSeq)
+	}
+	if dataOff := int(tcpMD5[12]>>4) * 4; dataOff != 40 {
+		t.Fatalf("expected TCP header len 40 with MD5 option, got %d", dataOff)
+	}
+	if tcpMD5[20] != 19 || tcpMD5[21] != 18 {
+		t.Fatalf("expected TCP MD5 option (kind=19, len=18), got kind=%d len=%d", tcpMD5[20], tcpMD5[21])
+	}
+	if badsum := binary.BigEndian.Uint16(tcpMD5[16:18]); badsum != 0xdead {
+		t.Fatalf("expected badsum 0xdead, got 0x%04x", badsum)
+	}
+
+	// 2. BadSeq (seq - 10000) + TTL=6 + badsum
+	pktBadSeq := buildRawFakeTCPv4Packet(srcIP, dstIP, 54321, 443, baseSeq, baseAck, 6, payload, true, false)
+	if len(pktBadSeq) != 20+20+len(payload) {
+		t.Fatalf("expected pktBadSeq len %d, got %d", 20+20+len(payload), len(pktBadSeq))
+	}
+	if pktBadSeq[8] != 6 {
+		t.Fatalf("expected TTL 6, got %d", pktBadSeq[8])
+	}
+	tcpBad := pktBadSeq[20:]
+	if gotSeq := binary.BigEndian.Uint32(tcpBad[4:8]); gotSeq != baseSeq-10000 {
+		t.Fatalf("expected badseq %d, got %d", baseSeq-10000, gotSeq)
+	}
+}
+
+func TestFakeQUICInitialAndHTTPBlockRedirect(t *testing.T) {
+	q0 := buildFakeQUICInitialPacket(0)
+	q1 := buildFakeQUICInitialPacket(1)
+	if len(q0) < 72 || len(q1) <= len(q0) {
+		t.Fatalf("expected varied non-trivial QUIC fake lengths, got %d and %d", len(q0), len(q1))
+	}
+	if q0[0] != 0xc3 || q0[4] != 0x01 {
+		t.Fatalf("unexpected QUIC v1 Initial header: %x", q0[:5])
+	}
+	if bytes.Equal(q0[24:], make([]byte, len(q0)-24)) {
+		t.Fatalf("expected non-zero fake QUIC payload")
+	}
+
+	blockRedirect := []byte("HTTP/1.1 302 Found\r\nLocation: http://warning.rt.ru/?id=123\r\n\r\n")
+	if !isInvalidServerResponse(false, blockRedirect) {
+		t.Fatalf("expected ISP 302 warning redirect to be detected as invalid server response")
+	}
+	normalRedirect := []byte("HTTP/1.1 302 Found\r\nLocation: https://example.com/login\r\n\r\n")
+	if isInvalidServerResponse(false, normalRedirect) {
+		t.Fatalf("normal 302 redirect must not be treated as ISP block page")
+	}
+}

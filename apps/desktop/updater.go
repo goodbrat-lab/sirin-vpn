@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const DesktopVersion = "2.3.0"
+const DesktopVersion = "2.3.1"
 
 //go:embed sirin_pubkey.asc
 var sirinPubKeyASC []byte

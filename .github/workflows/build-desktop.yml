@@ -68,29 +68,33 @@ jobs:
           & $iscc installer.iss
 
       - name: Generate SHA-256 Checksums and GPG Signature
-        shell: pwsh
+        shell: bash
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          $files = @(Get-ChildItem "apps/desktop/dist/Sirin-VPN-*-Setup.exe") + @(Get-Item "apps/desktop/bin/sirin.exe")
-          $lines = foreach ($f in $files) {
-            $h = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLower()
-            "$h  $($f.Name)"
-          }
-          $lines | Out-File -FilePath "apps/desktop/dist/checksums.txt" -Encoding ascii
-          Get-Content "apps/desktop/dist/checksums.txt"
+          set -euo pipefail
+          mkdir -p apps/desktop/dist
+          {
+            for f in apps/desktop/dist/Sirin-VPN-*-Setup.exe apps/desktop/bin/sirin.exe; do
+              [ -f "$f" ] || continue
+              h=$(sha256sum "$f" | awk '{print $1}')
+              printf "%s  %s\n" "$h" "$(basename "$f")"
+            done
+          } > apps/desktop/dist/checksums.txt
+          cat apps/desktop/dist/checksums.txt
 
-          if (-not [string]::IsNullOrEmpty($env:GPG_PRIVATE_KEY)) {
-            $env:GPG_PRIVATE_KEY | gpg --batch --yes --import
-            $env:GPG_PASSPHRASE | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --armor apps/desktop/dist/checksums.txt
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } elseif ($env:GITHUB_REF -like "refs/tags/*") {
-            Write-Error "GPG_PRIVATE_KEY secret is required for tagged releases!"
+          if [ -n "$GPG_PRIVATE_KEY" ]; then
+            echo "$GPG_PRIVATE_KEY" | gpg --batch --yes --import
+            printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+              --passphrase-fd 0 --detach-sign --armor apps/desktop/dist/checksums.txt
+            echo "Generated apps/desktop/dist/checksums.txt.asc"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            echo "::error::GPG_PRIVATE_KEY secret is required for tagged releases!"
             exit 1
-          } else {
-            Write-Warning "GPG_PRIVATE_KEY not set, skipping GPG signature"
-          }
+          else
+            echo "::warning::GPG_PRIVATE_KEY not set, skipping GPG signature"
+          fi
 
       - name: Upload installer as artifact
         uses: actions/upload-artifact@v5

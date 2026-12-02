@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -681,23 +682,151 @@ func ApplyStrategy(conn net.Conn, strategy StrategyID, data []byte, splitPos int
 	}
 }
 
-// SendUDPWithFakeBurst отправляет серию из 2 фейковых UDP-пакетов (Fake QUIC/STUN) с малым IP_TTL=3,
-// после чего восстанавливает IP_TTL=64 и отправляет реальный UDP-пакет.
-// Позволяет обходить эвристические UDP-блокировки ТСПУ (например, Discord Voice / STUN / QUIC).
-func SendUDPWithFakeBurst(pc net.PacketConn, dst net.Addr, payload []byte) (int, error) {
-	fakePkt := make([]byte, 64)
-	fakePkt[0] = 0xc3 // Похоже на заголовок QUIC Initial (Long Header)
-	fakePkt[1] = 0x00
-	fakePkt[2] = 0x00
-	fakePkt[3] = 0x00
-	fakePkt[4] = 0x01
+// defaultNativeTTL возвращает нативный IP TTL текущей ОС (128 на Windows, 64 на Linux/Android/macOS),
+// чтобы восстановление TTL после отправки фейк-пакетов не создавало аномалию в пассивном фингерпринте (p0f/JA4T).
+func defaultNativeTTL() int {
+	if runtime.GOOS == "windows" {
+		return 128
+	}
+	return 64
+}
 
+// buildRawFakeTCPv4Packet собирает сырой IPv4+TCP пакет-приманку (Zapret 2026: badsum + опционально badseq / md5sig).
+// Вынесена в платформонезависимый код для модульного тестирования на всех ОС.
+func buildRawFakeTCPv4Packet(
+	srcIP, dstIP [4]byte,
+	srcPort, dstPort uint16,
+	seqNum, ackNum uint32,
+	ttl int,
+	fakePayload []byte,
+	useBadSeq, useMD5Sig bool,
+) []byte {
+	if len(fakePayload) == 0 {
+		return nil
+	}
+	tcpHdrLen := 20
+	if useMD5Sig {
+		// TCP Option 19 (MD5 Signature, len=18: 2 bytes header + 16 bytes digest) + 2 bytes NOP padding = 20 bytes
+		tcpHdrLen = 40
+	}
+	totalLen := 20 + tcpHdrLen + len(fakePayload)
+	if totalLen > 1500 {
+		return nil
+	}
+	pkt := make([]byte, totalLen)
+
+	// IPv4 заголовок
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen))
+	binary.BigEndian.PutUint16(pkt[4:6], 0x1337)
+	pkt[6] = 0x40 // DF
+	if ttl <= 0 {
+		ttl = 4
+	}
+	pkt[8] = byte(ttl)
+	pkt[9] = 6 // IPPROTO_TCP
+	copy(pkt[12:16], srcIP[:])
+	copy(pkt[16:20], dstIP[:])
+
+	// IPv4 контрольная сумма
+	var ipSum uint32
+	for i := 0; i < 20; i += 2 {
+		ipSum += uint32(binary.BigEndian.Uint16(pkt[i : i+2]))
+	}
+	for (ipSum >> 16) > 0 {
+		ipSum = (ipSum & 0xffff) + (ipSum >> 16)
+	}
+	binary.BigEndian.PutUint16(pkt[10:12], ^uint16(ipSum))
+
+	// TCP заголовок
+	tcp := pkt[20:]
+	binary.BigEndian.PutUint16(tcp[0:2], srcPort)
+	binary.BigEndian.PutUint16(tcp[2:4], dstPort)
+	seq := seqNum
+	if useBadSeq {
+		// Техника Zapret --dpi-desync-fooling=badseq: сдвиг SEQ на -10000 за пределы окна сервера
+		seq = seqNum - 10000
+	}
+	binary.BigEndian.PutUint32(tcp[4:8], seq)
+	binary.BigEndian.PutUint32(tcp[8:12], ackNum)
+	tcp[12] = byte((tcpHdrLen / 4) << 4)
+	tcp[13] = 0x18 // PSH | ACK
+	binary.BigEndian.PutUint16(tcp[14:16], 4096)
+	// Заведомо неверная контрольная сумма TCP (badsum)
+	binary.BigEndian.PutUint16(tcp[16:18], 0xdead)
+
+	if useMD5Sig {
+		// TCP Option 19 (RFC 2385 TCP MD5 Signature): конечный сервер без MD5-ключа отбрасывает сегмент,
+		// тогда как промежуточный DPI парсит payload.
+		tcp[20] = 19 // Kind: MD5 Signature
+		tcp[21] = 18 // Length: 18
+		for i := 0; i < 16; i++ {
+			tcp[22+i] = byte(0xa5 ^ (i * 17))
+		}
+		tcp[38] = 1 // NOP
+		tcp[39] = 1 // NOP
+	}
+
+	copy(tcp[tcpHdrLen:], fakePayload)
+	return pkt
+}
+
+// buildFakeQUICInitialPacket формирует правдоподобный ненулевой QUIC v1 Initial пакет-приманку
+// для UDP Fake Burst (Zapret 2026: обход эвристических и энтропийных фильтров ТСПУ на UDP/Discord/QUIC).
+func buildFakeQUICInitialPacket(variant int) []byte {
+	pktLen := 72 + (variant%4)*16 // 72, 88, 104, 120 байт
+	pkt := make([]byte, pktLen)
+	pkt[0] = 0xc3 // Long Header, Fixed Bit=1, Initial (0x00), Packet Number Length=4
+	// QUIC Version 1 (0x00000001)
+	pkt[1] = 0x00
+	pkt[2] = 0x00
+	pkt[3] = 0x00
+	pkt[4] = 0x01
+	// DCID len = 8
+	pkt[5] = 8
+	for i := 0; i < 8; i++ {
+		pkt[6+i] = byte(0x31 + variant*13 + i*7)
+	}
+	// SCID len = 8
+	pkt[14] = 8
+	for i := 0; i < 8; i++ {
+		pkt[15+i] = byte(0x73 + variant*19 + i*11)
+	}
+	// Token length = 0, Payload length (varint) + псевдослучайное заполнение (не нули)
+	pkt[23] = 0x00
+	for i := 24; i < pktLen; i++ {
+		pkt[i] = byte((i*37 + variant*53 + 0x5a) & 0xff)
+	}
+	return pkt
+}
+
+// SendUDPWithFakeBurstRepeats отправляет серию из repeats (2..6) фейковых UDP-пакетов (Fake QUIC Initial)
+// с пониженным IP_TTL (чередование 3 и 4, техника Zapret 2026 --dpi-desync=fake --dpi-desync-repeats=6),
+// затем восстанавливает нативный IP_TTL ОС (128 на Windows, 64 на Linux/Android) и отправляет реальный UDP-пакет.
+func SendUDPWithFakeBurstRepeats(pc net.PacketConn, dst net.Addr, payload []byte, repeats int) (int, error) {
+	if repeats < 2 {
+		repeats = 2
+	}
+	if repeats > 6 {
+		repeats = 6
+	}
 	if err := setPacketConnTTL(pc, 3); err == nil {
-		_, _ = pc.WriteTo(fakePkt, dst)
-		_, _ = pc.WriteTo(fakePkt, dst)
-		_ = setPacketConnTTL(pc, 64)
+		for i := 0; i < repeats; i++ {
+			if i == repeats/2 {
+				_ = setPacketConnTTL(pc, 4)
+			}
+			_, _ = pc.WriteTo(buildFakeQUICInitialPacket(i), dst)
+		}
+		_ = setPacketConnTTL(pc, defaultNativeTTL())
 	}
 	return pc.WriteTo(payload, dst)
+}
+
+// SendUDPWithFakeBurst отправляет серию из 4 фейковых UDP-пакетов (Fake QUIC/STUN) с малым IP_TTL=3..4,
+// после чего восстанавливает нативный IP_TTL ОС и отправляет реальный UDP-пакет.
+// Позволяет обходить эвристические UDP-блокировки ТСПУ (например, Discord Voice / STUN / QUIC).
+func SendUDPWithFakeBurst(pc net.PacketConn, dst net.Addr, payload []byte) (int, error) {
+	return SendUDPWithFakeBurstRepeats(pc, dst, payload, 4)
 }
 
 type failCounter struct {
@@ -991,9 +1120,22 @@ func isInvalidServerResponse(isTLS bool, reply []byte) bool {
 		}
 		return false
 	}
-	// Для HTTP проверяем 451 Unavailable For Legal Reasons или редирект на заглушку провайдера
+	// Для HTTP проверяем 451 Unavailable For Legal Reasons или 302/307 редирект на заглушку провайдера / ТСПУ
 	if bytes.HasPrefix(reply, []byte("HTTP/1.1 451")) || bytes.HasPrefix(reply, []byte("HTTP/1.0 451")) {
 		return true
+	}
+	if bytes.HasPrefix(reply, []byte("HTTP/1.1 302")) || bytes.HasPrefix(reply, []byte("HTTP/1.0 302")) ||
+		bytes.HasPrefix(reply, []byte("HTTP/1.1 307")) {
+		lower := bytes.ToLower(reply)
+		if bytes.Contains(lower, []byte("location:")) &&
+			(bytes.Contains(lower, []byte("warning.")) ||
+				bytes.Contains(lower, []byte("blocked")) ||
+				bytes.Contains(lower, []byte("rkn")) ||
+				bytes.Contains(lower, []byte("eais")) ||
+				bytes.Contains(lower, []byte("fz139")) ||
+				bytes.Contains(lower, []byte("zapret-info"))) {
+			return true
+		}
 	}
 	return false
 }
@@ -1058,9 +1200,10 @@ func (e *Engine) DialAndDesync(
 		probeTimeout = DefaultWanProbeTimeout
 	}
 
-	// Пробуем до 2 стратегий из каскада zapret-auto перед переключением на VPN,
+	// Пробуем до 3 стратегий из каскада zapret-auto перед переключением на VPN,
 	// чтобы при смене правил ТСПУ автоматически находить рабочую стратегию без участия VPS.
-	strategies := e.CandidateStrategies(domainKey, 2)
+	// При жёсткой блокировке по IP цикл прерывается уже на 1-й попытке (dial error).
+	strategies := e.CandidateStrategies(domainKey, 3)
 	var lastErr error
 
 	for _, strat := range strategies {

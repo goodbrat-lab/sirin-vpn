@@ -343,3 +343,12 @@ func TestActiveTunTCPSynOptionsAndTTL(t *testing.T) {
 		t.Fatalf("invalid TCP checksum on SYN with options: 0x%04x", tcpSum)
 	}
 }
+
+func TestIsDiscordOrVoiceUDPPort(t *testing.T) {
+	if !isDiscordOrVoiceUDPPort(19294) || !isDiscordOrVoiceUDPPort(19302) || !isDiscordOrVoiceUDPPort(50000) || !isDiscordOrVoiceUDPPort(50100) {
+		t.Fatalf("expected Discord/WebRTC voice ports to match")
+	}
+	if isDiscordOrVoiceUDPPort(53) || isDiscordOrVoiceUDPPort(123) || isDiscordOrVoiceUDPPort(443) || isDiscordOrVoiceUDPPort(8080) {
+		t.Fatalf("non-voice ports must not match Discord/WebRTC voice range")
+	}
+}

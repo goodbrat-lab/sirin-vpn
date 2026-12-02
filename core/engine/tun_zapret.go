@@ -749,6 +749,12 @@ func (tz *tunZapret) handleOutbound(pkt []byte) bool {
 	return false
 }
 
+// isDiscordOrVoiceUDPPort определяет диапазоны UDP-портов голосовых каналов Discord / WebRTC,
+// для которых в Zapret 2026 требуется усиленная серия фейк-пакетов (--dpi-desync=fake --dpi-desync-repeats=6).
+func isDiscordOrVoiceUDPPort(dstPort uint16) bool {
+	return (dstPort >= 19294 && dstPort <= 19344) || (dstPort >= 50000 && dstPort <= 50100)
+}
+
 func (tz *tunZapret) handleOutboundUDP(srcIP [4]byte, srcPort uint16, dstIP [4]byte, dstPort uint16, payload []byte) bool {
 	key := udpFlowKey{
 		clientIP:   srcIP,
@@ -797,12 +803,20 @@ func (tz *tunZapret) handleOutboundUDP(srcIP [4]byte, srcPort uint16, dstIP [4]b
 		return false
 	}
 
-	// На первом пакете не-DNS потока отправляем Zapret 2 UDP Fake Burst (IP_TTL=3) для обхода DPI (Discord Voice / STUN)
-	if sent == 1 && dstPort != 53 && dstPort != 123 {
-		_, _ = zapret.SendUDPWithFakeBurst(flow.pc, dstAddr, payload)
-	} else {
-		_, _ = flow.pc.WriteTo(payload, dstAddr)
+	// Zapret 2026 UDP Fake Burst:
+	// - Для голосовых каналов Discord / WebRTC (19294-19344, 50000-50100): 6 фейк-пакетов на первых 2 пакетах потока.
+	// - Для остальных не-DNS/не-NTP UDP потоков (STUN и др.): 4 фейк-пакета на первом пакете потока.
+	if dstPort != 53 && dstPort != 123 {
+		if isDiscordOrVoiceUDPPort(dstPort) && sent <= 2 {
+			_, _ = zapret.SendUDPWithFakeBurstRepeats(flow.pc, dstAddr, payload, 6)
+			return true
+		}
+		if sent == 1 {
+			_, _ = zapret.SendUDPWithFakeBurst(flow.pc, dstAddr, payload)
+			return true
+		}
 	}
+	_, _ = flow.pc.WriteTo(payload, dstAddr)
 	return true
 }
 

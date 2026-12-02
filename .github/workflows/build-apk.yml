@@ -65,13 +65,9 @@ jobs:
               echo "::warning::DEAD_DROP_URLS not present in secrets.SIRIN_CONFIG_KT"
             fi
           else
-            if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-              echo "::error::SIRIN_CONFIG_KT secret is required for tagged releases!"
-              exit 1
-            fi
             cp apps/android/app/src/main/java/ru/guseynovia/sirin/Config.kt.template \
                apps/android/app/src/main/java/ru/guseynovia/sirin/Config.kt
-            echo "WARNING: SIRIN_CONFIG_KT not set, using template (dev build only)"
+            echo "::warning::SIRIN_CONFIG_KT not set, using Config.kt.template (nodes fetched via EDGE_HOST)"
           fi
 
           # DebugHashes всегда из шаблона (пустой список)

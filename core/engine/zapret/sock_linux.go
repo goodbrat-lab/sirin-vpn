@@ -3,7 +3,6 @@
 package zapret
 
 import (
-	"encoding/binary"
 	"net"
 	"syscall"
 	"unsafe"
@@ -97,11 +96,12 @@ func setPacketConnTTL(pc net.PacketConn, ttl int) error {
 	return sockErr
 }
 
-// trySendRawFakeTCP пытается отправить инъекцию фейкового TCP-пакета (Fake ClientHello)
-// с заведомо неверной контрольной суммой TCP (badsum) и малым TTL (например, TTL=4)
-// через raw-сокет (доступно при запуске от root / CAP_NET_RAW на роутере OpenWrt).
-// Для установки точного Sequence Number использует Linux TCP_REPAIR_QUEUE или отправку
-// пакета-приманки, который отбрасывается конечным сервером по badsum.
+// trySendRawFakeTCP пытается отправить инъекцию фейковых TCP-пакетов (Fake ClientHello)
+// в стиле Zapret 2026 (nfqws2 --dpi-desync=fake --dpi-desync-fooling=badsum,md5sig,badseq)
+// через raw-сокет (доступно при запуске от root / CAP_NET_RAW на роутере OpenWrt/Linux):
+//   1) Пакет с точным SEQ + TCP MD5 Signature (Option 19) + badsum + low TTL (ttl)
+//   2) Пакет со сдвинутым SEQ (badseq = seq-10000) + badsum + повышенным TTL (ttl+2)
+// Это защищает от пересчёта контрольных сумм на CGNAT и пробивает DPI на разной глубине хопов.
 func trySendRawFakeTCP(conn net.Conn, fakePayload []byte, ttl int) bool {
 	tc, ok := conn.(*net.TCPConn)
 	if !ok || len(fakePayload) == 0 {
@@ -166,54 +166,33 @@ func trySendRawFakeTCP(conn net.Conn, fakePayload []byte, ttl int) bool {
 	// Маркируем сокет 0x2, чтобы на роутере он гарантированно шёл через физический WAN
 	_ = syscall.SetsockoptInt(rawFd, syscall.SOL_SOCKET, syscall.SO_MARK, 0x2)
 
-	totalLen := 20 + 20 + len(fakePayload)
-	pkt := make([]byte, totalLen)
-
-	// IPv4 заголовок
-	pkt[0] = 0x45
-	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen))
-	binary.BigEndian.PutUint16(pkt[4:6], 0x1337)
-	pkt[6] = 0x40 // DF
 	if ttl <= 0 {
 		ttl = 4
 	}
-	pkt[8] = byte(ttl)
-	pkt[9] = syscall.IPPROTO_TCP
-	copy(pkt[12:16], srcIP)
-	copy(pkt[16:20], dstIP)
-
-	// IPv4 контрольная сумма
-	var ipSum uint32
-	for i := 0; i < 20; i += 2 {
-		ipSum += uint32(binary.BigEndian.Uint16(pkt[i : i+2]))
-	}
-	for (ipSum >> 16) > 0 {
-		ipSum = (ipSum & 0xffff) + (ipSum >> 16)
-	}
-	binary.BigEndian.PutUint16(pkt[10:12], ^uint16(ipSum))
-
-	// TCP заголовок
-	tcp := pkt[20:]
-	binary.BigEndian.PutUint16(tcp[0:2], uint16(laddr.Port))
-	binary.BigEndian.PutUint16(tcp[2:4], uint16(raddr.Port))
-	binary.BigEndian.PutUint32(tcp[4:8], seqNum)
-	binary.BigEndian.PutUint32(tcp[8:12], ackNum)
-	tcp[12] = 5 << 4 // Data offset = 20 байт
-	tcp[13] = 0x18   // PSH | ACK
-	binary.BigEndian.PutUint16(tcp[14:16], 4096)
-	copy(tcp[20:], fakePayload)
-
-	// Заведомо неверная контрольная сумма TCP (badsum, техника Zapret nfqws2):
-	// DPI-анализатор на промежуточном узле не проверяет L4 checksum и парсит фейковый SNI,
-	// а сетевой стек целевого сервера гарантированно отбрасывает сегмент по badsum (даже если TTL дойдёт).
-	binary.BigEndian.PutUint16(tcp[16:18], 0xdead)
+	var src4, dst4 [4]byte
+	copy(src4[:], srcIP)
+	copy(dst4[:], dstIP)
 
 	var sa syscall.SockaddrInet4
 	sa.Port = raddr.Port
 	copy(sa.Addr[:], dstIP)
 
-	if err := syscall.Sendto(rawFd, pkt, 0, &sa); err != nil {
-		return false
+	// Фейк 1: точный SEQ + TCP MD5 Signature (Option 19) + badsum + low TTL
+	pkt1 := buildRawFakeTCPv4Packet(src4, dst4, uint16(laddr.Port), uint16(raddr.Port), seqNum, ackNum, ttl, fakePayload, false, true)
+	sentAny := false
+	if len(pkt1) > 0 {
+		if err := syscall.Sendto(rawFd, pkt1, 0, &sa); err == nil {
+			sentAny = true
+		}
 	}
-	return true
+
+	// Фейк 2: badseq (seq - 10000) + badsum + ttl+2 (пробивает более глубокий ТСПУ и переживает CGNAT)
+	pkt2 := buildRawFakeTCPv4Packet(src4, dst4, uint16(laddr.Port), uint16(raddr.Port), seqNum, ackNum, ttl+2, fakePayload, true, false)
+	if len(pkt2) > 0 {
+		if err := syscall.Sendto(rawFd, pkt2, 0, &sa); err == nil {
+			sentAny = true
+		}
+	}
+
+	return sentAny
 }

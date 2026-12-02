@@ -655,9 +655,14 @@ func (s *session) logf(format string, args ...interface{}) {
 // AUTH, а не рукопожатие: путь к register() и assignClientIP() на шлюзе
 // открывается только после завершённого AUTH.
 func (s *session) climb(gateway string, ladder *Ladder, password, deviceID string, prot Protector) (string, error) {
+	s.mu.Lock()
 	if s.ctx == nil {
 		s.ctx, s.cancel = context.WithCancel(context.Background())
+		if s.stopped {
+			s.cancel()
+		}
 	}
+	s.mu.Unlock()
 	s.gateway = gateway
 	s.password = password
 	s.deviceID = deviceID
@@ -2822,6 +2827,7 @@ func (s *session) stop(reason string) {
 		return
 	}
 	s.stopped = true
+	cancel := s.cancel
 	s.mu.Unlock()
 	defer s.releaseDion()
 
@@ -2840,8 +2846,8 @@ func (s *session) stop(reason string) {
 	if upCancel != nil {
 		upCancel()
 	}
-	if s.cancel != nil {
-		s.cancel()
+	if cancel != nil {
+		cancel()
 	}
 	if s.tz != nil {
 		s.tz.closeAll()

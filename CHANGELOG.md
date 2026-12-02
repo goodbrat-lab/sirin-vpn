@@ -1,5 +1,16 @@
 # Changelog
 
+## [v2.3.1 / router-v2.3.1 / desktop-v2.3.1 / android-v2.3.1] - 2026-12-02
+
+### Added & Fixed
+- **Zapret 2026 (`core/engine/zapret`, `core/engine/tun_zapret.go`)**:
+  - Многоступенчатая ядерная инъекция фейковых TCP-пакетов с `TCP MD5 Signature` (RFC 2385, Option 19) + `badseq` (`seq - 10000`) + `badsum` (`TTL=4` / `TTL=6`).
+  - Ненулевые QUIC v1 Initial пакеты-приманки (`buildFakeQUICInitialPacket`), `SendUDPWithFakeBurstRepeats` (`repeats=6` для голосовых портов Discord/WebRTC `19294–19344`, `50000–50100`) и восстановление нативного TTL ОС (`defaultNativeTTL()`).
+  - Детекция HTTP 302/307 редиректов на страницы блокировки ТСПУ и расширение каскада `CandidateStrategies` до 3 стратегий.
+- **Race Fix & CI/Release**:
+  - Устранена гонка данных `session.cancel` между `climb()` и `stop()` (`core/engine/session.go`), выявленная `go test -race ./desktop`.
+  - Исправлены workflow сборки релизов: `build-apk.yml` (fallback на `Config.kt.template` при отсутствии `SIRIN_CONFIG_KT`) и `build-desktop.yml` (подпись `checksums.txt` через `shell: bash` + `printf '%s'`).
+
 ## [v2.3.0 / router-v2.3.0 / desktop-v2.3.0 / android-v2.3.0] - 2026-12-01
 
 ### Security & Stability (Cross-Platform Audit Fix)
