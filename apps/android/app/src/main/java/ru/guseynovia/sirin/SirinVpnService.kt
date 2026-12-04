@@ -1194,12 +1194,20 @@ class SirinVpnService : VpnService() {
                     } catch (eResolve: Throwable) {
                         if (eResolve.message?.contains("узнать адрес шлюза") != true) throw eResolve
                         edgeVia = ""
+                        val fallbackGateway = listOfNotNull(
+                            EdgeCache.get(this),
+                            Params.nodes().firstOrNull {
+                                it.host.isNotEmpty() && !it.host.startsWith("198.51.100.")
+                            }?.host,
+                            Config.GATEWAY.takeIf { it.isNotEmpty() && !it.startsWith("198.51.100.") },
+                            Config.EDGE_HOST,
+                        ).first()
                         TunnelLog.add(
                             "имя ${Config.EDGE_HOST} не резолвится (${eResolve.message}) " +
-                                "— иду на резервный адрес"
+                                "— иду на резервный адрес ($fallbackGateway)"
                         )
                         Engine.connect(
-                            Config.GATEWAY, "", ladder, Access.password(), deviceId,
+                            fallbackGateway, "", ladder, Access.password(), deviceId,
                             protector, guard, CaptchaGate.solver(this), logger, listener
                         )
                     }
@@ -2540,6 +2548,10 @@ class SirinVpnService : VpnService() {
                     ladder.addTLS(code, n.host, n.port, n.sni)
                 }
                 "vless" -> {
+                    if (n.pbk.isBlank() || n.host.startsWith("198.51.100.")) {
+                        TunnelLog.add("узел $code: пропущен vless без pbk/адреса")
+                        continue
+                    }
                     val vlessUUID = "5f26ebc3-6eb0-45fb-a490-c8c92b86b644"
                     streams.add(code)
                     val snisCsv = if (n.snis.isNotEmpty()) n.snis.joinToString(",") else n.sni
@@ -2550,6 +2562,10 @@ class SirinVpnService : VpnService() {
                     }
                 }
                 "xhttp" -> {
+                    if (n.pbk.isBlank() || n.host.startsWith("198.51.100.")) {
+                        TunnelLog.add("узел $code: пропущен xhttp без pbk/адреса")
+                        continue
+                    }
                     val vlessUUID = "5f26ebc3-6eb0-45fb-a490-c8c92b86b644"
                     streams.add(code)
                     val snisCsv = if (n.snis.isNotEmpty()) n.snis.joinToString(",") else n.sni
@@ -2592,22 +2608,23 @@ class SirinVpnService : VpnService() {
             )
         }
 
-        // Релей отключается только прямым словом службы: ответ без
-        // поля relay не должен отнимать запасной путь.
-        if (mode != Config.TransportMode.DIRECT_ONLY && only == null && Params.relayEnabled()) {
+        // Релей (VK/DION) всегда активен при наличии пользовательских ссылок или разрешении службы.
+        val hashes = HashStore.usable()
+        val dion = HashStore.dionRooms()
+        val hasUserRelay = hashes.isNotEmpty() || dion.isNotEmpty()
+        if (mode != Config.TransportMode.DIRECT_ONLY && only == null && (Params.relayEnabled() || hasUserRelay)) {
+            val backupTurn = Config.TURN_ADDR_BACKUP.takeUnless { it.startsWith("198.51.100.") }.orEmpty()
             ladder.addRelay(
                 Paths.RELAY,
-                Config.TURN_ADDR_BACKUP, Config.TURN_REALM,
+                backupTurn, Config.TURN_REALM,
                 Config.RELAY_GATEWAY_PORT, Config.RELAY_USE_DTLS,
             )
             // Хеши VK. Есть — комплекты добываются цепочкой на лету, по
             // одному на пачку слотов, и статические креды не нужны.
             // Хеши берутся из ПУЛА, а не из настроек: пулом управляет
             // человек с экрана, и мёртвые с закапчёванными пул не отдаёт.
-            val hashes = HashStore.usable()
             for (h in hashes) ladder.addRelayHash(h)
             // Комнаты DION: запасной источник кредов, только если VK не дал.
-            val dion = HashStore.dionRooms()
             // Основное звено: Dion, только если выбран и есть живая комната.
             try { Engine.setRelayPrimaryDion(HashStore.effectivePrimaryDion()) } catch (t: Throwable) { }
             for (r in dion) ladder.addRelayDion(r)

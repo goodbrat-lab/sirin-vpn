@@ -93,8 +93,8 @@ func TestHandleParams(t *testing.T) {
 	if len(p.Entries) == 0 {
 		t.Fatal("expected at least one entry")
 	}
-	if p.Relay.Enabled {
-		t.Fatal("relay.enabled must be false")
+	if !p.Relay.Enabled {
+		t.Fatal("relay.enabled must be true for whitelist fallback")
 	}
 	if p.Entries[0].Host != "198.51.100.1" || p.Entries[0].Port != 56005 {
 		t.Fatalf("wrong entry: %+v", p.Entries[0])

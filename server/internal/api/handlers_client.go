@@ -144,7 +144,7 @@ func (s *Server) HandleParams(w http.ResponseWriter, r *http.Request) {
 		TTL:        300, // 5 минут (вместо 21600 / 6 часов, чтобы изменения релея применялись быстро)
 		Now:        time.Now().Unix(),
 		Relay: ParamsRelay{
-			Enabled: false, // ОБЯЗАТЕЛЬНО false — иначе клиент пойдёт в VK-релей
+			Enabled: true, // Релей (VK/DION) остаётся конечным аварийным fallback-звеном при блокировке всех прямых/VLESS ступеней
 			Target:  "",
 		},
 		Ladder: ParamsLadder{

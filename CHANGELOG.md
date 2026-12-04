@@ -1,5 +1,13 @@
 # Changelog
 
+## [v2.3.2 / android-v2.3.2] - 2026-12-04
+
+### Fixed
+- **Мобильное приложение Android и обход белых списков (`apps/android`, `server`)**:
+  - `server/internal/api`: `/v1/params` теперь возвращает `relay.enabled = true`, чтобы мобильные клиенты сохраняли резервную ступень обхода белых списков (`R_WHITELIST`: VK Calls / DION) при отказе прямых/VLESS ступеней.
+  - `SirinVpnService.kt`: при наличии пользовательских ссылок VK/DION ступень `R_WHITELIST` добавляется в лестницу независимо от `Params.relayEnabled()`; при отказе резолва `EDGE_HOST` используется реальный адрес из `EdgeCache` / `Params.nodes()` (исключая плейсхолдер `198.51.100.*`); фильтруются VLESS/XHTTP записи без `pbk`.
+  - `Params.kt`: `DEFAULT_NODES` переведён на `Config.EDGE_HOST:56005` при сборке из шаблона без зашитого IP.
+
 ## [v2.3.1 / router-v2.3.1 / desktop-v2.3.1 / android-v2.3.1] - 2026-12-02
 
 ### Added & Fixed

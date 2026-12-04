@@ -366,25 +366,16 @@ object Params {
      */
     val DEFAULT_NODES = listOf(
         Node(
-            id = "sirin-main-vless",
-            host = Config.GATEWAY,
-            port = 443,
+            id = "sirin-main-udp",
+            host = if (Config.GATEWAY.isNotEmpty() && !Config.GATEWAY.startsWith("198.51.100.")) {
+                Config.GATEWAY
+            } else {
+                Config.EDGE_HOST
+            },
+            port = 56005,
             dtls = false,
-            transport = "vless",
-            sni = "sun8-21.userapi.com",
-            snis = listOf("sun8-21.userapi.com", "www.kinopoisk.ru", "wildberries.ru", "www.ikea.com"),
-        ),
-        Node(
-            id = "sirin-main-xhttp",
-            host = Config.GATEWAY,
-            port = 8443,
-            dtls = false,
-            transport = "xhttp",
-            sni = "sun8-21.userapi.com",
-            snis = listOf("sun8-21.userapi.com", "www.kinopoisk.ru", "wildberries.ru", "www.ikea.com"),
-            path = "/api/v2/stream",
-            mode = "auto",
-            cdnHost = Config.EDGE_HOST
+            transport = "udp",
+            sni = "",
         )
     )
 
