@@ -15,7 +15,7 @@ import (
 	"sirin/engine/desktop"
 )
 
-var Version = "2.3.5"
+var Version = "2.3.6"
 
 func main() {
 	configPath := flag.String("config", "/etc/sirin/client.toml", "путь к конфигурационному файлу TOML")

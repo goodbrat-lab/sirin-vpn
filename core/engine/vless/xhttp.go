@@ -1,14 +1,12 @@
 package vless
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -113,9 +111,7 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 	}
 
 	t := &http2.Transport{
-		AllowHTTP:       false,
-		ReadIdleTimeout: 15 * time.Second,
-		PingTimeout:     5 * time.Second,
+		AllowHTTP: false,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
 		},
@@ -183,212 +179,67 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 		respBody: resp.Body,
 		hdrDone:  hdrDone,
 	}
-	xc.ensureInit()
 	return xc, nil
 }
 
 // XHTTPConn реализует интерфейс net.Conn поверх HTTP/2 потока XHTTP.
-// Дедлайны чтения/записи реализованы поверх потока, не затрагивая нижний uConn,
-// чтобы таймауты proveRung/netToTun не разрушали http2.ClientConn.readLoop().
 type XHTTPConn struct {
-	uConn         net.Conn
-	h2Conn        *http2.ClientConn
-	pr            *io.PipeReader
-	pw            *io.PipeWriter
-	respBody      io.ReadCloser
-	hdrDone       <-chan error
-	hdrWaited     bool
-	wmu           sync.Mutex
-	rmu           sync.Mutex
-	rxBuf         bytes.Buffer
-	rxErr         error
-	responseRead  bool
-	initOnce      sync.Once
-	readCh        chan struct{}
-	readDlChanged chan struct{}
-	readDeadline  time.Time
-	writeDeadline time.Time
-	dlMu          sync.Mutex
-	closeMu       sync.Mutex
-	closeCh       chan struct{}
-	closed        bool
-}
-
-func (c *XHTTPConn) ensureInit() {
-	c.initOnce.Do(func() {
-		c.readCh = make(chan struct{}, 1)
-		c.readDlChanged = make(chan struct{}, 1)
-		c.closeCh = make(chan struct{})
-		if c.respBody != nil {
-			go c.readLoop()
-		}
-	})
-}
-
-func (c *XHTTPConn) notifyRead() {
-	select {
-	case c.readCh <- struct{}{}:
-	default:
-	}
-}
-
-func (c *XHTTPConn) readLoop() {
-	var respHeader [2]byte
-	if _, err := io.ReadFull(c.respBody, respHeader[:]); err != nil {
-		c.rmu.Lock()
-		c.rxErr = fmt.Errorf("read vless response header: %w", err)
-		c.rmu.Unlock()
-		c.notifyRead()
-		return
-	}
-	addonLen := int(respHeader[1])
-	if addonLen > 0 {
-		addonBuf := make([]byte, addonLen)
-		if _, err := io.ReadFull(c.respBody, addonBuf); err != nil {
-			c.rmu.Lock()
-			c.rxErr = fmt.Errorf("read vless response addon: %w", err)
-			c.rmu.Unlock()
-			c.notifyRead()
-			return
-		}
-	}
-	c.rmu.Lock()
-	c.responseRead = true
-	c.rmu.Unlock()
-
-	tmp := make([]byte, 32*1024)
-	for {
-		n, err := c.respBody.Read(tmp)
-		if n > 0 {
-			c.rmu.Lock()
-			c.rxBuf.Write(tmp[:n])
-			c.rmu.Unlock()
-			c.notifyRead()
-		}
-		if err != nil {
-			c.rmu.Lock()
-			c.rxErr = err
-			c.rmu.Unlock()
-			c.notifyRead()
-			return
-		}
-	}
+	uConn        net.Conn
+	h2Conn       *http2.ClientConn
+	pr           *io.PipeReader
+	pw           *io.PipeWriter
+	respBody     io.ReadCloser
+	hdrDone      <-chan error
+	hdrWaited    bool
+	wmu          sync.Mutex
+	rmu          sync.Mutex
+	closeMu      sync.Mutex
+	responseRead bool
+	closed       bool
 }
 
 func (c *XHTTPConn) Read(b []byte) (int, error) {
-	c.ensureInit()
-	for {
-		c.rmu.Lock()
-		if c.rxBuf.Len() > 0 {
-			n, err := c.rxBuf.Read(b)
+	c.rmu.Lock()
+	if !c.responseRead {
+		var respHeader [2]byte
+		if _, err := io.ReadFull(c.respBody, respHeader[:]); err != nil {
 			c.rmu.Unlock()
-			return n, err
+			return 0, fmt.Errorf("read vless response header: %w", err)
 		}
-		if c.rxErr != nil {
-			err := c.rxErr
-			c.rmu.Unlock()
-			return 0, err
+		addonLen := int(respHeader[1])
+		if addonLen > 0 {
+			addonBuf := make([]byte, addonLen)
+			if _, err := io.ReadFull(c.respBody, addonBuf); err != nil {
+				c.rmu.Unlock()
+				return 0, fmt.Errorf("read vless response addon: %w", err)
+			}
 		}
-		c.rmu.Unlock()
-
-		c.dlMu.Lock()
-		dl := c.readDeadline
-		c.dlMu.Unlock()
-
-		var timer *time.Timer
-		var timerC <-chan time.Time
-		if !dl.IsZero() {
-			rem := time.Until(dl)
-			if rem <= 0 {
-				return 0, os.ErrDeadlineExceeded
-			}
-			timer = time.NewTimer(rem)
-			timerC = timer.C
-		}
-
-		select {
-		case <-c.readCh:
-			if timer != nil {
-				timer.Stop()
-			}
-		case <-c.readDlChanged:
-			if timer != nil {
-				timer.Stop()
-			}
-		case <-c.closeCh:
-			if timer != nil {
-				timer.Stop()
-			}
-			return 0, net.ErrClosed
-		case <-timerC:
-			return 0, os.ErrDeadlineExceeded
-		}
+		c.responseRead = true
 	}
+	c.rmu.Unlock()
+
+	return c.respBody.Read(b)
 }
 
 func (c *XHTTPConn) Write(b []byte) (int, error) {
-	c.ensureInit()
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	if !c.hdrWaited && c.hdrDone != nil {
-		select {
-		case err := <-c.hdrDone:
-			if err != nil {
-				return 0, fmt.Errorf("write vless request header: %w", err)
-			}
-			c.hdrWaited = true
-		case <-c.closeCh:
-			return 0, net.ErrClosed
+		if err := <-c.hdrDone; err != nil {
+			return 0, fmt.Errorf("write vless request header: %w", err)
 		}
+		c.hdrWaited = true
 	}
-
-	c.dlMu.Lock()
-	dl := c.writeDeadline
-	c.dlMu.Unlock()
-
-	if dl.IsZero() {
-		return c.pw.Write(b)
-	}
-	rem := time.Until(dl)
-	if rem <= 0 {
-		return 0, os.ErrDeadlineExceeded
-	}
-
-	// Запись с дедлайном: при истечении срока закрываем pipe/соединение, чтобы
-	// заблокированный io.PipeWriter не завис навечно на мёртвом HTTP/2 потоке.
-	type wres struct {
-		n   int
-		err error
-	}
-	ch := make(chan wres, 1)
-	go func() {
-		n, err := c.pw.Write(b)
-		ch <- wres{n, err}
-	}()
-	timer := time.NewTimer(rem)
-	defer timer.Stop()
-	select {
-	case r := <-ch:
-		return r.n, r.err
-	case <-c.closeCh:
-		return 0, net.ErrClosed
-	case <-timer.C:
-		_ = c.Close()
-		return 0, os.ErrDeadlineExceeded
-	}
+	return c.pw.Write(b)
 }
 
 func (c *XHTTPConn) Close() error {
-	c.ensureInit()
 	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
 	if c.closed {
-		c.closeMu.Unlock()
 		return nil
 	}
 	c.closed = true
-	close(c.closeCh)
-	c.closeMu.Unlock()
-
 	if c.pr != nil {
 		_ = c.pr.Close()
 	}
@@ -416,33 +267,13 @@ func (c *XHTTPConn) RemoteAddr() net.Addr {
 }
 
 func (c *XHTTPConn) SetDeadline(t time.Time) error {
-	c.ensureInit()
-	c.dlMu.Lock()
-	c.readDeadline = t
-	c.writeDeadline = t
-	c.dlMu.Unlock()
-	select {
-	case c.readDlChanged <- struct{}{}:
-	default:
-	}
-	return nil
+	return c.uConn.SetDeadline(t)
 }
 
 func (c *XHTTPConn) SetReadDeadline(t time.Time) error {
-	c.ensureInit()
-	c.dlMu.Lock()
-	c.readDeadline = t
-	c.dlMu.Unlock()
-	select {
-	case c.readDlChanged <- struct{}{}:
-	default:
-	}
-	return nil
+	return c.uConn.SetReadDeadline(t)
 }
 
 func (c *XHTTPConn) SetWriteDeadline(t time.Time) error {
-	c.dlMu.Lock()
-	c.writeDeadline = t
-	c.dlMu.Unlock()
-	return nil
+	return c.uConn.SetWriteDeadline(t)
 }
