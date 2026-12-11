@@ -837,3 +837,29 @@ func TestDynamicSplitDomainsAndOpSecAntiLeakOptions(t *testing.T) {
 		t.Fatalf("в режиме only @split_domain_cidrs должен направляться в VPN (0x1)")
 	}
 }
+
+func TestBuildNftablesScript_CVE2026139281RawIPv6FragDrop(t *testing.T) {
+	rules := generateNftablesRules(
+		"sirin0", "br-lan", "bypass",
+		[]string{"192.168.1.0/24"}, []string{"77.88.0.0/16"},
+		"", nil, nil,
+	)
+	ipTableEnd := strings.Index(rules, "table inet sirin_opsec")
+	if ipTableEnd == -1 {
+		t.Fatalf("ожидалась dual-stack таблица table inet sirin_opsec")
+	}
+	ipTablePart := rules[:ipTableEnd]
+	inetTablePart := rules[ipTableEnd:]
+	if strings.Contains(ipTablePart, "ipv6") || strings.Contains(ipTablePart, "ip6") {
+		t.Fatalf("в IPv4-таблице table ip sirin не должно быть IPv6-правил (вызовет ошибку nft)")
+	}
+	if !strings.Contains(inetTablePart, "chain raw_ipv6_guard") {
+		t.Fatalf("ожидалась цепочка raw_ipv6_guard внутри table inet sirin_opsec")
+	}
+	if !strings.Contains(inetTablePart, "type filter hook prerouting priority -300; policy accept;") {
+		t.Fatalf("raw_ipv6_guard должна выполняться на priority -300 (raw, до nf_conntrack)")
+	}
+	if !strings.Contains(inetTablePart, "ip6 nexthdr 44 drop") {
+		t.Fatalf("raw_ipv6_guard должна отбрасывать IPv6 Fragment Header (nexthdr 44)")
+	}
+}

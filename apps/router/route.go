@@ -1031,8 +1031,15 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 	b.WriteString("    }\n")
 
 	b.WriteString("}\n")
+	b.WriteString("table inet sirin_opsec {\n")
+	// Защита от CVE-2026-139281 (усечение смещения IPv6 Extension Headers в nf_conntrack):
+	// сбрасываем фрагментированный IPv6 (Next Header 44 = Fragment Header) на priority -300 (raw),
+	// строго внутри dual-stack таблицы table inet (никогда в table ip sirin!).
+	b.WriteString("    chain raw_ipv6_guard {\n")
+	b.WriteString("        type filter hook prerouting priority -300; policy accept;\n")
+	b.WriteString("        ip6 nexthdr 44 drop\n")
+	b.WriteString("    }\n")
 	if opsecOpts.BlockDoT || opsecOpts.InterceptDNS {
-		b.WriteString("table inet sirin_opsec {\n")
 		b.WriteString("    chain forward {\n")
 		b.WriteString("        type filter hook forward priority 0; policy accept;\n")
 		if opsecOpts.BlockDoT {
@@ -1044,8 +1051,8 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 			b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 udp dport 53 reject\n", lanIface))
 		}
 		b.WriteString("    }\n")
-		b.WriteString("}\n")
 	}
+	b.WriteString("}\n")
 	return b.String()
 }
 

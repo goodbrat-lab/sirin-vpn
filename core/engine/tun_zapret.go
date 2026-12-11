@@ -724,17 +724,32 @@ func (tz *tunZapret) handleOutbound(pkt []byte) bool {
 			return false
 		}
 
-		// Если целевой IP уже в VPN-фоллбэке — отправляем через VPS
+		// Если целевой IP уже в VPN-фоллбэке — отправляем через VPS (fail-closed, без утечки в прямой WAN)
 		if zapret.GlobalEngine.IsIPFallbackActive(net.IP(dstIP[:])) {
+			tz.purgeUDPFlowsByTargetIP(dstIP)
+			if tz.s != nil && !tz.s.hasActiveUpstream() {
+				go func() {
+					_ = tz.s.ensureUpstream()
+				}()
+				return true
+			}
 			return false
 		}
 
 		payload := l4[8:]
 		// Защита от утечки реального IP через WebRTC STUN при активном VPN-туннеле:
 		// если VPS уже пробуждён (или находится в процессе пробуждения),
-		// отправляем STUN-пакеты через L3 VPN-туннель, чтобы ICE-кандидат srflx совпадал с IP VPS.
-		// При спящем VPS прямой обход (Discord / звонки) работает через WAN без изменений.
+		// закрываем старый WAN-сокет этого потока (fail-closed) и отправляем STUN через L3 VPN.
 		if tz.s != nil && (tz.s.hasActiveUpstream() || tz.s.escalating.Load()) && isSTUNBindingRequest(payload, dstPort) {
+			tz.purgeUDPFlow(udpFlowKey{
+				clientIP:   srcIP,
+				clientPort: srcPort,
+				targetIP:   dstIP,
+				targetPort: dstPort,
+			})
+			if !tz.s.hasActiveUpstream() {
+				return true
+			}
 			return false
 		}
 
@@ -749,10 +764,68 @@ func (tz *tunZapret) handleOutbound(pkt []byte) bool {
 	return false
 }
 
+const (
+	maxUDPFlows       = 256
+	udpIdleShort      = 20 * time.Second
+	udpIdleVoiceMedia = 60 * time.Second
+)
+
 // isDiscordOrVoiceUDPPort определяет диапазоны UDP-портов голосовых каналов Discord / WebRTC,
 // для которых в Zapret 2026 требуется усиленная серия фейк-пакетов (--dpi-desync=fake --dpi-desync-repeats=6).
 func isDiscordOrVoiceUDPPort(dstPort uint16) bool {
 	return (dstPort >= 19294 && dstPort <= 19344) || (dstPort >= 50000 && dstPort <= 50100)
+}
+
+func (tz *tunZapret) purgeUDPFlow(key udpFlowKey) {
+	tz.udpMu.Lock()
+	flow, ok := tz.udpFlows[key]
+	if ok {
+		delete(tz.udpFlows, key)
+	}
+	tz.udpMu.Unlock()
+	if ok && flow != nil && flow.pc != nil {
+		_ = flow.pc.Close()
+	}
+}
+
+func (tz *tunZapret) purgeUDPFlowsByTargetIP(targetIP [4]byte) {
+	var toClose []*tunUDPFlow
+	tz.udpMu.Lock()
+	for k, f := range tz.udpFlows {
+		if k.targetIP == targetIP {
+			delete(tz.udpFlows, k)
+			toClose = append(toClose, f)
+		}
+	}
+	tz.udpMu.Unlock()
+	for _, f := range toClose {
+		if f != nil && f.pc != nil {
+			_ = f.pc.Close()
+		}
+	}
+}
+
+// evictOldestUDPFlowLocked вытесняет самый давно неактивный UDP-поток при достижении maxUDPFlows.
+// Вызывается под tz.udpMu.Lock(); возвращает вытесненный поток для закрытия вне блокировки.
+func (tz *tunZapret) evictOldestUDPFlowLocked() *tunUDPFlow {
+	if len(tz.udpFlows) < maxUDPFlows {
+		return nil
+	}
+	var oldestKey udpFlowKey
+	var oldestFlow *tunUDPFlow
+	var oldestTS int64 = 1<<63 - 1
+	for k, f := range tz.udpFlows {
+		ts := f.lastActive.Load()
+		if ts < oldestTS {
+			oldestTS = ts
+			oldestKey = k
+			oldestFlow = f
+		}
+	}
+	if oldestFlow != nil {
+		delete(tz.udpFlows, oldestKey)
+	}
+	return oldestFlow
 }
 
 func (tz *tunZapret) handleOutboundUDP(srcIP [4]byte, srcPort uint16, dstIP [4]byte, dstPort uint16, payload []byte) bool {
@@ -763,6 +836,7 @@ func (tz *tunZapret) handleOutboundUDP(srcIP [4]byte, srcPort uint16, dstIP [4]b
 		targetPort: dstPort,
 	}
 
+	var evicted *tunUDPFlow
 	tz.udpMu.Lock()
 	flow, ok := tz.udpFlows[key]
 	if !ok {
@@ -771,6 +845,7 @@ func (tz *tunZapret) handleOutboundUDP(srcIP [4]byte, srcPort uint16, dstIP [4]b
 			tz.udpMu.Unlock()
 			return false
 		}
+		evicted = tz.evictOldestUDPFlowLocked()
 		flow = &tunUDPFlow{
 			key:       key,
 			pc:        pc,
@@ -779,6 +854,9 @@ func (tz *tunZapret) handleOutboundUDP(srcIP [4]byte, srcPort uint16, dstIP [4]b
 		flow.lastActive.Store(time.Now().UnixNano())
 		tz.udpFlows[key] = flow
 		tz.udpMu.Unlock()
+		if evicted != nil && evicted.pc != nil {
+			_ = evicted.pc.Close()
+		}
 		go tz.readLoopUDP(flow)
 	} else {
 		tz.udpMu.Unlock()
@@ -828,9 +906,14 @@ func (tz *tunZapret) readLoopUDP(flow *tunUDPFlow) {
 		tz.udpMu.Unlock()
 	}()
 
+	idleTimeout := udpIdleShort
+	if isDiscordOrVoiceUDPPort(flow.key.targetPort) {
+		idleTimeout = udpIdleVoiceMedia
+	}
+
 	buf := make([]byte, 2048)
 	for {
-		_ = flow.pc.SetReadDeadline(time.Now().Add(45 * time.Second))
+		_ = flow.pc.SetReadDeadline(time.Now().Add(idleTimeout))
 		n, _, err := flow.pc.ReadFrom(buf)
 		if err != nil {
 			return

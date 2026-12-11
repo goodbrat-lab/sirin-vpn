@@ -1,6 +1,7 @@
 package vless
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
@@ -8,6 +9,8 @@ import (
 	"crypto/sha512"
 	"crypto/x509"
 	"errors"
+	"net"
+	"strings"
 	"testing"
 )
 
@@ -59,5 +62,40 @@ func TestVerifyRealityCert(t *testing.T) {
 	// Empty certs
 	if err := VerifyRealityCert(nil, authKey); !errors.Is(err, ErrRealityUnauthentic) {
 		t.Fatalf("expected ErrRealityUnauthentic for empty certs, got: %v", err)
+	}
+}
+
+func TestChainedClient_FailClosed(t *testing.T) {
+	if _, err := NewChainedClient(nil, [16]byte{}, &RealityConfig{}); err == nil {
+		t.Fatalf("expected error when upstream client is nil")
+	}
+
+	// Проверяем fail-closed: если DialContext цепочки возвращает ошибку,
+	// Dial НЕ должен откатываться на прямой net.Dialer даже при валидном локальном адресе.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	tcpAddr := ln.Addr().(*net.TCPAddr)
+
+	chainErr := errors.New("hop A unreachable")
+	chainCalled := false
+	cfg := &RealityConfig{
+		ServerHost: "127.0.0.1",
+		ServerPort: tcpAddr.Port,
+		SNI:        "example.com",
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			chainCalled = true
+			return nil, chainErr
+		},
+	}
+
+	_, err = Dial(context.Background(), cfg)
+	if !chainCalled {
+		t.Fatalf("expected custom chain DialContext to be invoked")
+	}
+	if err == nil || !strings.Contains(err.Error(), "chain fail-closed") || !errors.Is(err, chainErr) {
+		t.Fatalf("expected chain fail-closed error wrapping chainErr, got: %v", err)
 	}
 }

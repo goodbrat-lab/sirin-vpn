@@ -99,6 +99,18 @@ var BuiltinDNSFilterLists = map[string][]string{
 		"tinyurl.is",
 		"rb.gy",
 	},
+	// Категория GeoGuard Anti-AI: блокировка сетевых гео-зондов ОС (Windows Location/NCSI,
+	// Mozilla Location Service) и системной телеметрии, раскрывающих регион пользователя мимо VPN.
+	"geoguard": {
+		"inference.location.live.net",
+		"geo-prod.do.dsp.mp.microsoft.com",
+		"location.services.mozilla.com",
+		"watson.telemetry.microsoft.com",
+		"vortex.data.microsoft.com",
+		"settings-win.data.microsoft.com",
+		"telemetry.microsoft.com",
+		"self.events.data.microsoft.com",
+	},
 }
 
 // Validate проверяет и нормализует секцию [dns_filter].
@@ -117,7 +129,7 @@ func (f *DNSFilterConfig) Validate() error {
 			continue
 		}
 		if _, ok := BuiltinDNSFilterLists[c]; !ok {
-			return fmt.Errorf("dns_filter.categories: неизвестная категория %q (допустимо: ads, trackers, phishing)", c)
+			return fmt.Errorf("dns_filter.categories: неизвестная категория %q (допустимо: ads, trackers, phishing, geoguard)", c)
 		}
 		if !seenCat[c] {
 			seenCat[c] = true

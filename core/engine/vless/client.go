@@ -20,6 +20,29 @@ func NewClient(uuid [16]byte, cfg *RealityConfig) *Client {
 	}
 }
 
+// NewChainedClient создаёт VLESS-клиент, туннелируемый поверх предыдущего звена цепочки (upstream -> this -> target).
+// Гарантирует строгий режим fail-closed (принцип Unbihex 0.2.16): при отказе upstream соединение
+// прерывается с ошибкой и никогда не откатывается на прямой WAN.
+func NewChainedClient(upstream *Client, uuid [16]byte, cfg *RealityConfig) (*Client, error) {
+	if upstream == nil {
+		return nil, fmt.Errorf("chain fail-closed: upstream client is nil")
+	}
+	if cfg == nil {
+		return nil, fmt.Errorf("chain fail-closed: reality config is nil")
+	}
+	cloned := *cfg
+	cloned.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network != "tcp" && network != "tcp4" && network != "tcp6" {
+			return nil, fmt.Errorf("chain fail-closed: unsupported network %q", network)
+		}
+		return upstream.DialTCP(ctx, addr)
+	}
+	return &Client{
+		uuid: uuid,
+		cfg:  &cloned,
+	}, nil
+}
+
 // DialTCP устанавливает защищённое соединение через VLESS Reality с поддержкой flow="xtls-rprx-vision".
 func (c *Client) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 	conn, err := Dial(ctx, c.cfg)

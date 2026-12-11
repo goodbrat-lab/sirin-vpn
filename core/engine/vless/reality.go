@@ -31,6 +31,9 @@ type RealityConfig struct {
 	SNIList     []string // NEW: список SNI для перебора
 	Fingerprint string   // "chrome"
 	Control     func(network, address string, c syscall.RawConn) error
+	// DialContext задаёт нижележащий транспорт для цепочки серверов (detour / dialerProxy).
+	// Работает строго в режиме fail-closed: при ошибке соединение прерывается без отката на прямой net.Dialer.
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	Logf        func(format string, args ...any)
 }
 
@@ -64,10 +67,26 @@ func Dial(ctx context.Context, cfg *RealityConfig) (net.Conn, error) {
 		logf = func(string, ...any) {}
 	}
 
+	const perSNITimeout = 2500 * time.Millisecond
+
 	var lastErr error
 	for _, sni := range snis {
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
+		}
 		logf("[engine] vless: trying SNI %s", sni)
-		conn, err := dialOne(ctx, cfg, sni)
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if len(snis) > 1 {
+			attemptCtx, cancel = context.WithTimeout(ctx, perSNITimeout)
+		}
+		conn, err := dialOne(attemptCtx, cfg, sni)
+		if cancel != nil {
+			cancel()
+		}
 		if err == nil {
 			logf("[engine] vless: handshake OK")
 			return conn, nil
@@ -79,14 +98,26 @@ func Dial(ctx context.Context, cfg *RealityConfig) (net.Conn, error) {
 }
 
 func dialOne(ctx context.Context, cfg *RealityConfig, sni string) (net.Conn, error) {
-	d := &net.Dialer{
-		Timeout: 5 * time.Second,
-		Control: cfg.Control,
-	}
 	addr := net.JoinHostPort(cfg.ServerHost, fmt.Sprintf("%d", cfg.ServerPort))
-	rawConn, err := d.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, fmt.Errorf("tcp dial: %w", err)
+	var (
+		rawConn net.Conn
+		err     error
+	)
+	if cfg.DialContext != nil {
+		// Режим цепочки серверов (Unbihex fail-closed): никакого тихого отката на прямой TCP при падении звена.
+		rawConn, err = cfg.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, fmt.Errorf("chain fail-closed dial: %w", err)
+		}
+	} else {
+		d := &net.Dialer{
+			Timeout: 5 * time.Second,
+			Control: cfg.Control,
+		}
+		rawConn, err = d.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, fmt.Errorf("tcp dial: %w", err)
+		}
 	}
 
 	tlsConfig := &utls.Config{

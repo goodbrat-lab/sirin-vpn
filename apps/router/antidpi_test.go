@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -333,5 +334,106 @@ func TestBuildDnsmasqAntiDPIContent(t *testing.T) {
 	}
 	if strings.Contains(c, "force_vpn_cidrs") {
 		t.Fatalf("AntiDPI не должен направлять трафик сразу в force_vpn_cidrs")
+	}
+}
+
+type resetRemoteConn struct {
+	net.Conn
+}
+
+func (r *resetRemoteConn) Read([]byte) (int, error) {
+	return 0, syscall.ECONNRESET
+}
+
+func TestPipeConnWithStallDetect_EarlyTCPReset(t *testing.T) {
+	c1, clientApp := net.Pipe()
+	c2, remoteSrv := net.Pipe()
+	defer clientApp.Close()
+	defer remoteSrv.Close()
+
+	pool := sync.Pool{
+		New: func() interface{} {
+			b := make([]byte, 4096)
+			return &b
+		},
+	}
+
+	var failed atomic.Bool
+	var failedBytes atomic.Int64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Большой stallTimeout (5s), чтобы убедиться, что срабатывает именно ECONNRESET, а не таймер.
+		pipeConnWithStallDetect(c1, &resetRemoteConn{Conn: c2}, &pool, 1024, 5*time.Second, func(totalRx int64) {
+			failed.Store(true)
+			failedBytes.Store(totalRx)
+		})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("pipeConnWithStallDetect должен был немедленно завершить соединение при раннем ECONNRESET")
+	}
+
+	if !failed.Load() || failedBytes.Load() != 1024 {
+		t.Fatalf("ожидался вызов onStall с 1024 байтами при раннем ECONNRESET, получено failed=%v bytes=%d", failed.Load(), failedBytes.Load())
+	}
+}
+
+func TestPipeConnWithStallDetect_LateTCPResetIgnored(t *testing.T) {
+	c1, clientApp := net.Pipe()
+	c2, remoteSrv := net.Pipe()
+	defer clientApp.Close()
+	defer remoteSrv.Close()
+
+	pool := sync.Pool{
+		New: func() interface{} {
+			b := make([]byte, 4096)
+			return &b
+		},
+	}
+
+	var failed atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pipeConnWithStallDetect(c1, &resetRemoteConn{Conn: c2}, &pool, 128*1024, 5*time.Second, func(totalRx int64) {
+			failed.Store(true)
+		})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("pipeConnWithStallDetect должен был завершиться при ECONNRESET")
+	}
+
+	if failed.Load() {
+		t.Fatalf("поздний ECONNRESET (> 64 КБ) не должен вызывать fallback на VPN")
+	}
+}
+
+func TestPromoteDomainGroupToVPN_RePromotesAfterTTL(t *testing.T) {
+	server := NewAntiDPIServer(DefaultAntiDPIConfig())
+	t0 := time.Now()
+	server.promoteDomainGroupToVPN("googlevideo.com", t0)
+
+	expVal, ok := server.promotedDomains.Load("googlevideo.com")
+	if !ok {
+		t.Fatalf("ожидалась запись googlevideo.com в promotedDomains")
+	}
+	exp1, ok := expVal.(time.Time)
+	if !ok || !exp1.Equal(t0.Add(WildcardBlockedTTL)) {
+		t.Fatalf("ожидалось время истечения %v, получено %v", t0.Add(WildcardBlockedTTL), expVal)
+	}
+
+	// После истечения WildcardBlockedTTL повторный вызов должен обновить срок
+	t1 := t0.Add(WildcardBlockedTTL + time.Minute)
+	server.promoteDomainGroupToVPN("googlevideo.com", t1)
+	expVal2, _ := server.promotedDomains.Load("googlevideo.com")
+	exp2 := expVal2.(time.Time)
+	if !exp2.Equal(t1.Add(WildcardBlockedTTL)) {
+		t.Fatalf("после истечения TTL ожидалось обновление до %v, получено %v", t1.Add(WildcardBlockedTTL), exp2)
 	}
 }

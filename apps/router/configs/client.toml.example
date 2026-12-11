@@ -193,9 +193,18 @@ sid = "8283f99ec6a0f52e"
 # include_downloads = false  # true — загрузки игр тоже через прокси
 # # domains = ["example-psn-partner.com"]   # дополнительные домены
 
-# Встроенный лёгкий DNS-фильтр рекламы, трекеров и фишинга (генерирует /tmp/dnsmasq.d/sirin-blocklist.conf)
+# Встроенный лёгкий DNS-фильтр рекламы, трекеров, фишинга и гео-телеметрии GeoGuard (генерирует /tmp/dnsmasq.d/sirin-blocklist.conf)
 # [dns_filter]
 # enabled = true
-# categories = ["ads", "trackers", "phishing"]
+# categories = ["ads", "trackers", "phishing", "geoguard"]
 # custom_block = []
 # allowlist = []
+
+# Безопасное автоматическое OTA-обновление OpenWrt (OpenPGP + SHA-256 + pre-flight + 90s A/B автооткат)
+[auto_update]
+enabled = true
+channel = "stable"
+check_interval_hours = 12
+window_start = "03:00"
+window_end = "05:00"
+jitter_minutes = 30

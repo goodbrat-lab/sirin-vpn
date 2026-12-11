@@ -91,6 +91,9 @@ type Config struct {
 
 	// DNS Filter (опциональная блокировка рекламы, трекеров и фишинга через dnsmasq)
 	DNSFilter *DNSFilterConfig `toml:"dns_filter,omitempty"`
+
+	// AutoUpdate (безопасное OTA-обновление OpenWrt-роутера с OpenPGP+SHA256 и A/B автооткатом)
+	AutoUpdate *AutoUpdateConfig `toml:"auto_update,omitempty"`
 }
 
 // WhitelistFallbackConfig задаёт параметры аварийного резервного канала через

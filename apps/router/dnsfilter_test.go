@@ -71,3 +71,24 @@ allowlist = ["an.yandex.ru"]
 		}
 	}
 }
+
+func TestDNSFilter_GeoGuardCategory(t *testing.T) {
+	enabled := true
+	f := &DNSFilterConfig{
+		Enabled:    &enabled,
+		Categories: []string{"geoguard"},
+	}
+	if err := f.Validate(); err != nil {
+		t.Fatalf("Validate geoguard error: %v", err)
+	}
+	content := BuildDnsmasqBlocklistContent(f)
+	for _, mustBlock := range []string{
+		"address=/inference.location.live.net/0.0.0.0\n",
+		"address=/geo-prod.do.dsp.mp.microsoft.com/0.0.0.0\n",
+		"address=/location.services.mozilla.com/0.0.0.0\n",
+	} {
+		if !strings.Contains(content, mustBlock) {
+			t.Fatalf("expected %q in geoguard dnsmasq blocklist", mustBlock)
+		}
+	}
+}

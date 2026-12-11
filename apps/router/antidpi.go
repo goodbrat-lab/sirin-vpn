@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"sirin/engine/zapret"
@@ -270,7 +271,7 @@ type AntiDPIServer struct {
 	vpnFallbackCache sync.Map // ключ: sni или IP или "*.basedomain" (string) -> значение: time.Time (время истечения кэша)
 	wildcardFails    sync.Map // ключ: baseDomain (string) -> значение: *failCounter
 	promotedIPs      sync.Map // ключ: IP (string) -> значение: time.Time
-	promotedDomains  sync.Map // ключ: domain (string) -> значение: bool
+	promotedDomains  sync.Map // ключ: domain (string) -> значение: time.Time (истечение WildcardBlockedTTL)
 	dnsmasqMu        sync.Mutex
 }
 
@@ -431,9 +432,17 @@ func (s *AntiDPIServer) promoteIPToVPN(ipStr string) {
 func (s *AntiDPIServer) promoteDomainGroupToVPN(baseDomain string, now time.Time) {
 	group := relatedServiceDomains(baseDomain)
 	newlyPromoted := false
+	exp := now.Add(WildcardBlockedTTL)
 	for _, d := range group {
-		s.vpnFallbackCache.Store("*."+d, now.Add(WildcardBlockedTTL))
-		if _, loaded := s.promotedDomains.LoadOrStore(d, true); !loaded {
+		s.vpnFallbackCache.Store("*."+d, exp)
+		expired := true
+		if expVal, ok := s.promotedDomains.Load(d); ok {
+			if expTime, ok := expVal.(time.Time); ok && now.Before(expTime) {
+				expired = false
+			}
+		}
+		if expired {
+			s.promotedDomains.Store(d, exp)
 			newlyPromoted = true
 		}
 	}
@@ -624,7 +633,7 @@ func (s *AntiDPIServer) handleConn(ctx context.Context, clientConn net.Conn) {
 				zapret.GlobalEngine.RecordFailure(sni, targetAddr.IP.String(), baseDomain)
 				s.promoteIPToVPN(targetAddr.IP.String())
 				if sni != "" {
-					log.Printf("[antidpi] Заморозка потока на %d Б (16KB DPI stall) для %q (%s) -> перевод на VPN",
+					log.Printf("[antidpi] Обрыв/заморозка потока на %d Б (DPI RST/16KB stall) для %q (%s) -> перевод на VPN",
 						totalRx, sni, targetAddr)
 				}
 				if tc, ok := clientConn.(*net.TCPConn); ok {
@@ -668,9 +677,21 @@ func pipeConn(c1, c2 net.Conn, pool *sync.Pool) {
 	pipeConnWithStallDetect(c1, c2, pool, 0, 0, nil)
 }
 
-// pipeConnWithStallDetect соединяет clientConn и remoteConn, дополнительно отслеживая
-// «тихую заморозку ТСПУ на 16 КБ» (клиент отправил запрос и ждёт ответа, totalRx в [1..64 КБ],
-// а входящий поток от сервера замер на 0 Б/с дольше stallTimeout).
+func isConnResetErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection reset by peer") || strings.Contains(msg, "forcibly closed by the remote host")
+}
+
+// pipeConnWithStallDetect соединяет clientConn и remoteConn, дополнительно отслеживая:
+//  1. «тихую заморозку ТСПУ на 16 КБ» (клиент отправил запрос и ждёт ответа, totalRx в [1..64 КБ],
+//     а входящий поток от сервера замер на 0 Б/с дольше stallTimeout);
+//  2. ранний TCP RST (ECONNRESET) от ТСПУ после TLS handshake (totalRx <= 64 КБ).
 func pipeConnWithStallDetect(clientConn, remoteConn net.Conn, pool *sync.Pool, initialServerBytes int, stallTimeout time.Duration, onStall func(totalRx int64)) {
 	errCh := make(chan error, 2)
 	done := make(chan struct{})
@@ -679,6 +700,14 @@ func pipeConnWithStallDetect(clientConn, remoteConn net.Conn, pool *sync.Pool, i
 	var lastServerRxNano atomic.Int64
 	var lastClientTxNano atomic.Int64
 	var waitingForServer atomic.Bool
+	var onFailOnce sync.Once
+	triggerFail := func(rx int64) {
+		if onStall != nil {
+			onFailOnce.Do(func() {
+				onStall(rx)
+			})
+		}
+	}
 	nowNano := time.Now().UnixNano()
 	if initialServerBytes > 0 {
 		totalServerRx.Store(int64(initialServerBytes))
@@ -709,7 +738,7 @@ func pipeConnWithStallDetect(clientConn, remoteConn net.Conn, pool *sync.Pool, i
 					sRx := lastServerRxNano.Load()
 					now := time.Now().UnixNano()
 					if time.Duration(now-sRx) >= stallTimeout && time.Duration(now-cTx) <= stallTimeout+3*time.Second {
-						onStall(rxTotal)
+						triggerFail(rxTotal)
 						_ = remoteConn.Close()
 						_ = clientConn.Close()
 						return
@@ -736,6 +765,9 @@ func pipeConnWithStallDetect(clientConn, remoteConn net.Conn, pool *sync.Pool, i
 				}
 			}
 			if rerr != nil {
+				if rxTotal := totalServerRx.Load(); rxTotal <= 64*1024 && isConnResetErr(rerr) {
+					triggerFail(rxTotal)
+				}
 				errCh <- rerr
 				return
 			}

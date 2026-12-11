@@ -352,3 +352,44 @@ func TestIsDiscordOrVoiceUDPPort(t *testing.T) {
 		t.Fatalf("non-voice ports must not match Discord/WebRTC voice range")
 	}
 }
+
+func TestUDPFlowEvictionAndFailClosed(t *testing.T) {
+	tz := newTunZapret(&session{})
+
+	// 1. Проверяем LRU-вытеснение самого старого UDP-потока при достижении maxUDPFlows
+	oldestKey := udpFlowKey{clientPort: 1000, targetPort: 50000}
+	oldestFlow := &tunUDPFlow{key: oldestKey}
+	oldestFlow.lastActive.Store(100)
+	tz.udpFlows[oldestKey] = oldestFlow
+
+	for i := 1; i < maxUDPFlows; i++ {
+		k := udpFlowKey{clientPort: uint16(1000 + i), targetPort: 50000}
+		f := &tunUDPFlow{key: k}
+		f.lastActive.Store(int64(1000 + i))
+		tz.udpFlows[k] = f
+	}
+
+	tz.udpMu.Lock()
+	evicted := tz.evictOldestUDPFlowLocked()
+	tz.udpMu.Unlock()
+	if evicted == nil || evicted.key != oldestKey {
+		t.Fatalf("expected oldest UDP flow %+v to be evicted, got %+v", oldestKey, evicted)
+	}
+	if len(tz.udpFlows) != maxUDPFlows-1 {
+		t.Fatalf("expected %d UDP flows remaining, got %d", maxUDPFlows-1, len(tz.udpFlows))
+	}
+
+	// 2. Проверяем purgeUDPFlowsByTargetIP (очистка WAN UDP-сокетов при переводе IP в VPN fallback)
+	targetIP := [4]byte{198, 51, 100, 42}
+	k1 := udpFlowKey{clientPort: 40001, targetIP: targetIP, targetPort: 19302}
+	k2 := udpFlowKey{clientPort: 40002, targetIP: targetIP, targetPort: 3478}
+	tz.udpFlows[k1] = &tunUDPFlow{key: k1}
+	tz.udpFlows[k2] = &tunUDPFlow{key: k2}
+	tz.purgeUDPFlowsByTargetIP(targetIP)
+	if _, exists := tz.udpFlows[k1]; exists {
+		t.Fatalf("expected flow k1 for targetIP to be purged")
+	}
+	if _, exists := tz.udpFlows[k2]; exists {
+		t.Fatalf("expected flow k2 for targetIP to be purged")
+	}
+}

@@ -20,6 +20,7 @@ var Version = "2.3.2"
 func main() {
 	configPath := flag.String("config", "/etc/sirin/client.toml", "путь к конфигурационному файлу TOML")
 	showVersion := flag.Bool("version", false, "показать версию и выйти")
+	checkConfig := flag.Bool("check-config", false, "проверить корректность конфигурационного файла и выйти")
 
 	// Проверяем вызов RPC в формате: sirin-client rpc <method> [input]
 	if len(os.Args) > 1 && os.Args[1] == "rpc" {
@@ -42,6 +43,15 @@ func main() {
 
 	if *showVersion {
 		fmt.Printf("sirin-client v%s (OpenWrt/Linux router client)\n", Version)
+		return
+	}
+
+	if *checkConfig {
+		if _, err := LoadConfig(*configPath); err != nil {
+			fmt.Fprintf(os.Stderr, "config check failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("OK")
 		return
 	}
 
@@ -422,6 +432,8 @@ func main() {
 				if curSplitDomainDNS != nil {
 					go curSplitDomainDNS.Warm(ctx)
 				}
+				// Подтверждаем успешное OTA-обновление (снимаем 90s watchdog отката)
+				ConfirmPendingUpdate()
 			case "log":
 				// Логи выводятся в реальном времени через desktopCfg.LogFunc
 			case "stopping":
@@ -438,6 +450,8 @@ func main() {
 			}
 		}
 	}()
+
+	go RunAutoUpdateLoop(ctx, cfg, *configPath)
 
 	select {
 	case sig := <-sigCh:

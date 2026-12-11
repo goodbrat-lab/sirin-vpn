@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -114,6 +115,15 @@ func RPCSchema() map[string]any {
 		"leak_check":         map[string]any{},
 		"test_connection":    map[string]any{},
 		"check_update":       map[string]any{},
+		"apply_update":       map[string]any{},
+		"get_update_config":  map[string]any{},
+		"set_update_config": map[string]any{
+			"enabled":              "bool",
+			"check_interval_hours": "int",
+			"window_start":         "str",
+			"window_end":           "str",
+			"jitter_minutes":       "int",
+		},
 		"upgrade": map[string]any{
 			"url": "str",
 		},
@@ -276,6 +286,90 @@ func ExecuteRPC(method string, rawInput string, configPath string) (string, int)
 		res := rpcTestConnection(configPath)
 		data, _ := json.Marshal(res)
 		return string(data), 0
+
+	case "check_update":
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		info, err := CheckRouterUpdate(ctx)
+		if err != nil {
+			return errJSON(err), 1
+		}
+		data, _ := json.Marshal(info)
+		return string(data), 0
+
+	case "apply_update":
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		info, err := CheckRouterUpdate(ctx)
+		if err != nil {
+			return errJSON(err), 1
+		}
+		if !info.Available {
+			return `{"ok":true,"updated":false,"message":"already up to date"}`, 0
+		}
+		if err := ApplyRouterOTAUpdate(ctx, configPath, info); err != nil {
+			return errJSON(err), 1
+		}
+		res, _ := json.Marshal(map[string]any{
+			"ok":      true,
+			"updated": true,
+			"from":    Version,
+			"to":      info.LatestVersion,
+		})
+		return string(res), 0
+
+	case "get_update_config":
+		cfg, err := loadOrCreateConfig(configPath)
+		if err != nil {
+			return errJSON(err), 1
+		}
+		u := cfg.GetAutoUpdateConfig()
+		res, _ := json.Marshal(map[string]any{
+			"enabled":              u.Enabled != nil && *u.Enabled,
+			"channel":              u.Channel,
+			"check_interval_hours": u.CheckIntervalHours,
+			"window_start":         u.WindowStart,
+			"window_end":           u.WindowEnd,
+			"jitter_minutes":       u.JitterMinutes,
+		})
+		return string(res), 0
+
+	case "set_update_config":
+		var in struct {
+			Enabled            *bool   `json:"enabled"`
+			CheckIntervalHours *int    `json:"check_interval_hours"`
+			WindowStart        *string `json:"window_start"`
+			WindowEnd          *string `json:"window_end"`
+			JitterMinutes      *int    `json:"jitter_minutes"`
+		}
+		if err := json.Unmarshal([]byte(rawInput), &in); err != nil {
+			return errJSON(err), 1
+		}
+		cfg, err := loadOrCreateConfig(configPath)
+		if err != nil {
+			return errJSON(err), 1
+		}
+		cur := cfg.GetAutoUpdateConfig()
+		if in.Enabled != nil {
+			cur.Enabled = in.Enabled
+		}
+		if in.CheckIntervalHours != nil && *in.CheckIntervalHours > 0 {
+			cur.CheckIntervalHours = *in.CheckIntervalHours
+		}
+		if in.WindowStart != nil && strings.TrimSpace(*in.WindowStart) != "" {
+			cur.WindowStart = strings.TrimSpace(*in.WindowStart)
+		}
+		if in.WindowEnd != nil && strings.TrimSpace(*in.WindowEnd) != "" {
+			cur.WindowEnd = strings.TrimSpace(*in.WindowEnd)
+		}
+		if in.JitterMinutes != nil && *in.JitterMinutes >= 0 && *in.JitterMinutes <= 180 {
+			cur.JitterMinutes = *in.JitterMinutes
+		}
+		cfg.AutoUpdate = &cur
+		if err := SaveConfig(configPath, cfg); err != nil {
+			return errJSON(err), 1
+		}
+		return `{"ok":true,"success":true}`, 0
 
 	default:
 		return fmt.Sprintf(`{"error":"Unknown method: %s"}`, method), 1
