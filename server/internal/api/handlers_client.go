@@ -183,10 +183,10 @@ func (s *Server) HandleParams(w http.ResponseWriter, r *http.Request) {
 
 		// Проверяем, деградирован ли назначенный маршрут, либо запрошена авто-балансировка (relay_id < 0) или эскалация скорости (escalate=1)
 		isEscalate := r.URL.Query().Get("escalate") == "1"
-		if effectiveRelayID < 0 || s.IsRelayDegraded(effectiveRelayID) || isEscalate {
+		if effectiveRelayID < 0 || s.IsRelayDegraded(effectiveRelayID) || (isEscalate && effectiveRelayID == 0) {
 			pref := effectiveRelayID
-			if isEscalate {
-				pref = -1 // при эскалации скорости оцениваем релеи нейтрально, без бонуса текущему
+			if isEscalate && effectiveRelayID <= 0 {
+				pref = -1 // при эскалации скорости с прямого NL оцениваем релеи нейтрально
 			}
 			bestID, reason := s.SelectBestRelay(pref)
 			if bestID != effectiveRelayID {

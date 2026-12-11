@@ -26,6 +26,7 @@ import engine.StateListener
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -243,9 +244,30 @@ class SirinVpnService : VpnService() {
          * Менять только в двух местах разом.
          */
         private const val REASON_STOP_COMMAND = "по команде приложения"
+
+        @Volatile
+        private var activeService: SirinVpnService? = null
+
+        /**
+         * Возвращает Protector активной VPN-службы, чтобы проверка ссылок VK/DION
+         * из HashScreen/LinkWatch шла в обход собственного TUN и Kill Switch.
+         */
+        fun currentProtector(): Protector? {
+            val svc = activeService ?: return null
+            return object : Protector {
+                override fun protect(fd: Int): Boolean = try {
+                    svc.protect(fd)
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        }
     }
 
     private val main = Handler(Looper.getMainLooper())
+    private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "sirin-lifecycle").apply { isDaemon = true }
+    }
 
     /**
      * Защёлка от повторного гашения службы.
@@ -601,6 +623,7 @@ class SirinVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        activeService = this
         CrashLog.install(this)
         TunnelLog.attach(this)
         TunnelState.attach(this)
@@ -673,22 +696,30 @@ class SirinVpnService : VpnService() {
                 START_NOT_STICKY
             }
             ACTION_RECONNECT -> {
-                // Гасим движок, но НЕ службу: сразу поднимаемся заново.
-                // Поколение вперёд, иначе слушатель гибнущей сессии
-                // увидит своё поколение текущим и погасит нас.
-                generation.incrementAndGet()
-                try {
-                    Engine.stop()
-                } catch (e: Throwable) {
-                    TunnelLog.add("ошибка при остановке: ${e.message}")
-                }
-                if (KillSwitch.enabled.value && hasUsableNetwork()) {
-                    establishBlackhole("переподключение", announce = false)
-                }
+                // Сериализуем остановку и переподключение в едином фоновом потоке:
+                // нет ANR на главном потоке и нет гонки с параллельным ACTION_DISCONNECT.
+                val reconnectGen = generation.incrementAndGet()
                 TunnelState.setConnected(false)
                 sessionNetwork = null
                 SplitTunnel.forgetApplied()
-                startTunnel(isReconnect = true)
+                lifecycleExecutor.execute {
+                    try {
+                        Engine.stop()
+                    } catch (e: Throwable) {
+                        TunnelLog.add("ошибка при остановке: ${e.message}")
+                    }
+                    if (shuttingDown.get() || generation.get() != reconnectGen) {
+                        return@execute
+                    }
+                    if (KillSwitch.enabled.value && hasUsableNetwork()) {
+                        establishBlackhole("переподключение", announce = false)
+                    }
+                    main.post {
+                        if (!shuttingDown.get() && generation.get() == reconnectGen) {
+                            startTunnel(isReconnect = true)
+                        }
+                    }
+                }
                 START_STICKY
             }
             else -> {
@@ -2213,12 +2244,16 @@ class SirinVpnService : VpnService() {
      * и служба осталась бы висеть.
      */
     private fun stopTunnel() {
-        try {
-            Engine.stop()
-        } catch (e: Throwable) {
-            TunnelLog.add("ошибка при остановке: ${e.message}")
+        generation.incrementAndGet()
+        TunnelState.setConnected(false)
+        lifecycleExecutor.execute {
+            try {
+                Engine.stop()
+            } catch (e: Throwable) {
+                TunnelLog.add("ошибка при остановке: ${e.message}")
+            }
+            shutdownService()
         }
-        shutdownService()
     }
 
     /**
@@ -2298,6 +2333,9 @@ class SirinVpnService : VpnService() {
         // при следующем подключении» показывалось бы на погашенном.
         SplitTunnel.forgetApplied()
         TunnelState.setConnected(false)
+        if (activeService === this) {
+            activeService = null
+        }
         main.post {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -2457,7 +2495,7 @@ class SirinVpnService : VpnService() {
             mode == Config.TransportMode.RELAY_ONLY -> emptyList()
             nodes.isNotEmpty() -> {
                 val primary = nodes.map {
-                    Node(it.id, it.host, it.port, it.dtls, it.transport, it.sni, it.snis, it.pbk, it.sid, it.path, it.mode, it.cdnHost)
+                    Node(it.id, it.host, it.port, it.dtls, it.transport, it.sni, it.snis, it.pbk, it.sid, it.path, it.mode, it.cdnHost, it.uuid)
                 }
                 val existingEndpoints = primary.map { Triple(it.transport, it.host, it.port) }.toHashSet()
                 val usedIds = primary.map { it.id }.toHashSet()
@@ -2469,12 +2507,12 @@ class SirinVpnService : VpnService() {
                     .filter { (serviceHasUdp || it.transport != "udp") && Triple(it.transport, it.host, it.port) !in existingEndpoints }
                     .map {
                         val fbId = if (it.id in usedIds) "fallback-${it.id}" else it.id
-                        Node(fbId, it.host, it.port, it.dtls, it.transport, it.sni, it.snis, it.pbk, it.sid, it.path, it.mode, it.cdnHost)
+                        Node(fbId, it.host, it.port, it.dtls, it.transport, it.sni, it.snis, it.pbk, it.sid, it.path, it.mode, it.cdnHost, it.uuid)
                     }
                 primary + fallbacks
             }
             else -> Params.DEFAULT_NODES.map {
-                Node(it.id, it.host, it.port, it.dtls, it.transport, it.sni, it.snis, it.pbk, it.sid, it.path, it.mode, it.cdnHost)
+                Node(it.id, it.host, it.port, it.dtls, it.transport, it.sni, it.snis, it.pbk, it.sid, it.path, it.mode, it.cdnHost, it.uuid)
             }
         }
 
@@ -2552,7 +2590,7 @@ class SirinVpnService : VpnService() {
                         TunnelLog.add("узел $code: пропущен vless без pbk/адреса")
                         continue
                     }
-                    val vlessUUID = "5f26ebc3-6eb0-45fb-a490-c8c92b86b644"
+                    val vlessUUID = n.uuid.ifBlank { "5f26ebc3-6eb0-45fb-a490-c8c92b86b644" }
                     streams.add(code)
                     val snisCsv = if (n.snis.isNotEmpty()) n.snis.joinToString(",") else n.sni
                     try {
@@ -2566,7 +2604,7 @@ class SirinVpnService : VpnService() {
                         TunnelLog.add("узел $code: пропущен xhttp без pbk/адреса")
                         continue
                     }
-                    val vlessUUID = "5f26ebc3-6eb0-45fb-a490-c8c92b86b644"
+                    val vlessUUID = n.uuid.ifBlank { "5f26ebc3-6eb0-45fb-a490-c8c92b86b644" }
                     streams.add(code)
                     val snisCsv = if (n.snis.isNotEmpty()) n.snis.joinToString(",") else n.sni
                     val xhttpPath = if (n.path.isNotEmpty()) n.path else "/s1r1nxhttp2026k"
@@ -2733,6 +2771,7 @@ class SirinVpnService : VpnService() {
         val path: String = "",
         val mode: String = "",
         val cdnHost: String = "",
+        val uuid: String = "",
     )
 
     /**

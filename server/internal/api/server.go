@@ -273,12 +273,14 @@ func (s *Server) SelectBestRelay(preferredID int) (int, string) {
 	for _, id := range candidates {
 		var nodeKey string
 		var maxClients int
+		var portVLESS int
 		var isPreferred bool = (id == preferredID)
 
 		switch id {
 		case 0:
 			nodeKey = "nl"
 			maxClients = 1000
+			portVLESS = 443
 		case 1:
 			nodeKey = "moscow"
 		case 2:
@@ -290,6 +292,7 @@ func (s *Server) SelectBestRelay(preferredID int) (int, string) {
 		if id > 0 && s.relays != nil {
 			if r, found := s.relays.GetByID(id); found {
 				maxClients = r.MaxClients
+				portVLESS = r.PortVLESS
 				nameLower := strings.ToLower(r.Name)
 				if strings.Contains(nameLower, "москва") || strings.Contains(nameLower, "moscow") {
 					nodeKey = "moscow"
@@ -329,6 +332,12 @@ func (s *Server) SelectBestRelay(preferredID int) (int, string) {
 			if activeOnRelay >= maxClients {
 				score += 500.0 // штраф за переполнение
 			}
+		}
+
+		// Нестандартный порт VLESS (не 443, например 9443 на зарубежном релее) часто
+		// блокируется/душится мобильным ТСПУ операторов РФ — даём приоритет портам 443.
+		if portVLESS > 0 && portVLESS != 443 {
+			score += 25.0
 		}
 
 		// Штраф за деградацию канала

@@ -479,6 +479,15 @@ ufw allow 56005/udp comment "Sirin Noise Protocol" >/dev/null || true
 ufw --force enable >/dev/null || true
 log_ok "Фаервол настроен (открыты порты $SSH_PORT/tcp, 443/tcp, 8443/tcp, 56005/udp)."
 
+# 13.2 Защита от CVE-2026-139281 (обход IPv6 nf_conntrack через фрагментированные Extension Headers)
+if command -v ip6tables >/dev/null 2>&1; then
+  ip6tables -t raw -C PREROUTING -m frag --fragmore -j DROP 2>/dev/null || \
+    ip6tables -t raw -I PREROUTING 1 -m frag --fragmore -j DROP 2>/dev/null || true
+  ip6tables -t raw -C PREROUTING -m frag --fragfirst -j DROP 2>/dev/null || \
+    ip6tables -t raw -I PREROUTING 1 -m frag --fragfirst -j DROP 2>/dev/null || true
+  log_ok "Применена stateless-защита IPv6 raw/PREROUTING от фрагментации (CVE-2026-139281)."
+fi
+
 # 13.5 Split Input/Output IP (SNAT POSTROUTING for 10.77.77.0/24)
 cat > /opt/sirin/scripts/set-exit-ip.sh << 'EOF'
 #!/usr/bin/env bash

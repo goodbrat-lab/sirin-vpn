@@ -397,8 +397,9 @@ func relatedServiceDomains(baseDomain string) []string {
 	return []string{baseDomain}
 }
 
-// promoteIPToVPN переводит IP-адрес из @antidpi_cidrs в @force_vpn_cidrs в ядре (nftables),
-// чтобы последующие TCP и QUIC (UDP 443) пакеты шли напрямую через sirin0 в ядре Linux без оверхеда userspace-прокси :56100.
+// promoteIPToVPN фиксирует IP в in-memory кэше VPN-фоллбэка AntiDPIServer.
+// Мы намеренно НЕ меняем nftables @force_vpn_cidrs/@antidpi_cidrs динамически посреди работы,
+// чтобы не разрывать параллельные уже установленные TCP-сессии к этому же CDN IP сменой NAT/маршрута.
 func (s *AntiDPIServer) promoteIPToVPN(ipStr string) {
 	if s.getListener() == nil || s.stopped.Load() {
 		return
@@ -414,21 +415,12 @@ func (s *AntiDPIServer) promoteIPToVPN(ipStr string) {
 	ipStr = ip.To4().String()
 
 	now := time.Now()
-	if expVal, ok := s.promotedIPs.Load(ipStr); ok {
-		if expTime, ok := expVal.(time.Time); ok && now.Before(expTime) {
-			return
-		}
-	}
+	s.vpnFallbackCache.Store(ipStr, now.Add(WildcardBlockedTTL))
 	s.promotedIPs.Store(ipStr, now.Add(WildcardBlockedTTL))
-
-	go func(targetIP string) {
-		_ = exec.Command("nft", "add", "element", "ip", "sirin", "force_vpn_cidrs", "{", targetIP, "timeout", "20m", "}").Run()
-		_ = exec.Command("nft", "delete", "element", "ip", "sirin", "antidpi_cidrs", "{", targetIP, "}").Run()
-	}(ipStr)
 }
 
 // promoteDomainGroupToVPN переводит группу доменов заблокированного ТСПУ сервиса (например, YouTube/GoogleVideo)
-// в wildcard-кэш и очищает @antidpi_cidrs для мгновенного включения QUIC и ядерного fast-path.
+// в wildcard-кэш прокси (все новые соединения мгновенно идут через VPN, не разрывая текущие потоки).
 func (s *AntiDPIServer) promoteDomainGroupToVPN(baseDomain string, now time.Time) {
 	group := relatedServiceDomains(baseDomain)
 	newlyPromoted := false
@@ -449,11 +441,7 @@ func (s *AntiDPIServer) promoteDomainGroupToVPN(baseDomain string, now time.Time
 	if !newlyPromoted || s.getListener() == nil || s.stopped.Load() {
 		return
 	}
-
-	go func() {
-		_ = exec.Command("nft", "flush", "set", "ip", "sirin", "antidpi_cidrs").Run()
-		log.Printf("[antidpi] Домены %v переведены в ядерный fast-path VPN (@force_vpn_cidrs, QUIC разблокирован)", group)
-	}()
+	log.Printf("[antidpi] Домены %v переведены в wildcard VPN-кэш на %v (без разрыва активных соединений)", group, WildcardBlockedTTL)
 }
 
 // NewAntiDPIServer создаёт сервер Anti-DPI.

@@ -259,6 +259,7 @@ object HashStore {
             low.contains("vk.com/") ||
             low.contains("vk.ru/") ||
             low.contains("vk.me/") ||
+            low.contains("vkvideo.ru/") ||
             low.contains("calls.vk.")
     }
 
@@ -336,10 +337,17 @@ object HashStore {
             val joinAt = low.indexOf("/join/")
             val callAt = low.indexOf("/call/")
             val qJoin = Regex("(?i)[?&](?:join|hash)=([^&#]+)").find(s)?.groupValues?.get(1)
+            val tailSeg = s.substringAfter("://", s)
+                .substringBefore('?')
+                .substringBefore('#')
+                .split('/')
+                .drop(1)
+                .lastOrNull { it.isNotBlank() }
             s = when {
                 joinAt >= 0 -> s.substring(joinAt + 6)
                 callAt >= 0 -> s.substring(callAt + 6)
                 qJoin != null -> qJoin
+                (low.contains("calls.vk.") || low.contains("vkvideo.ru/")) && tailSeg != null -> tailSeg
                 else -> return null
             }
         } else if (low.contains("://") || low.contains('/') || low.contains('.')) {

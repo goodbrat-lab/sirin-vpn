@@ -77,7 +77,7 @@ object LinkWatch {
                 return
             }
             val status = try {
-                Engine.checkHash(e.hash, deviceId, null, null, logger)
+                Engine.checkHash(e.hash, deviceId, SirinVpnService.currentProtector(), null, logger)
             } catch (t: Throwable) {
                 "ошибка: ${t.message}"
             }

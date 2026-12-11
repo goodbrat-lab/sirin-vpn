@@ -218,6 +218,9 @@ func Setup(cfg Config) error {
 		// Блокируем утечку IPv6 через Wintun (чёрная дыра внутри туннеля для IPv6-only маршрутов)
 		_, _ = runHiddenCmd("netsh", "interface", "ipv6", "add", "route", "prefix=::/1", "interface="+fmt.Sprint(cfg.IfIndex), "metric=1", "store=active")
 		_, _ = runHiddenCmd("netsh", "interface", "ipv6", "add", "route", "prefix=8000::/1", "interface="+fmt.Sprint(cfg.IfIndex), "metric=1", "store=active")
+		// Защита от DNS-утечки SMHNR (GeoGuard): выставляем минимальную метрику интерфейса Wintun,
+		// чтобы DNS-клиент Windows отдавал приоритет резолверам туннеля, а не физическому WAN.
+		_, _ = runHiddenCmd("netsh", "interface", "ipv4", "set", "interface", "interface="+fmt.Sprint(cfg.IfIndex), "metric=3", "store=active")
 	}
 
 	toAdd := BuildDesiredRoutes(cfg, physGw, physIf, domainIPs)

@@ -395,9 +395,10 @@ type session struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	log      Logger
-	stopped  bool
-	echoConf bool
+	log       Logger
+	stopped   bool
+	echoConf  bool
+	multiConf bool
 
 	// probe — замер скорости туннеля (speedprobe.go). Ставится в
 	// startPumps до запуска насосов и дальше не меняется; nil, если
@@ -552,6 +553,8 @@ type session struct {
 	lastUpstream  atomic.Int64
 	upCancel      context.CancelFunc
 	ladderCh      chan struct{}
+	wakeMu        sync.Mutex
+	wakeQueue     [][]byte
 
 	// wg — три насоса перекачки. Пока хоть один жив, сессия не считается
 	// остановленной: закрытый сокет ещё не значит завершённую горутину.
@@ -1882,6 +1885,9 @@ func (s *session) auth(
 	if len(parts) >= 5 && strings.Contains(parts[4], "echo") {
 		s.echoConf = true
 	}
+	if len(parts) >= 5 && strings.Contains(parts[4], "multi") {
+		s.multiConf = true
+	}
 	if nkSend != nil && nkRecv != nil && len(parts) >= 5 && strings.Contains(parts[4], "fs") {
 		if rk, ok := link.(interface{ Rekey([]byte, []byte) error }); ok {
 			txKey, rxKey := deriveFSObfsKeys(nkSend.key[:], nkRecv.key[:])
@@ -2009,17 +2015,17 @@ func (s *session) startPumps() error {
 		go func() { defer s.wg.Done(); s.netToTun(r) }()
 	}
 
-	// Дополнительные слоты поднимаются в фоне, уже после того как
-	// туннель встал: человек начинает пользоваться связью сразу, а
-	// слоты присоединяются по мере готовности. Раздача вверх подхватит
-	// их сама, как только состав изменится.
+	// Дополнительные слоты поднимаются в фоне ТОЛЬКО если шлюз явно подтвердил
+	// поддержку multi в OK|...|caps. Без поддержки multi на сервере каждый доп. слот
+	// получает другой TunIP, из-за чего anti-spoofing фильтр шлюза дропает 75–94% пакетов.
 	if s.dialer != nil && s.wantSlots > 1 {
-		go s.openExtraSlots()
+		if s.multiConf {
+			go s.openExtraSlots()
+		} else {
+			s.logf("многослот: шлюз не подтвердил capability multi — работаю в 1 слот без потерь")
+		}
 	}
-	// Автоподбор — только на релее и только если его не выключили
-	// вручную. Признак релея — наличие dialer: он ставится ровно на
-	// релейной ступени.
-	if s.dialer != nil && s.slotsAuto {
+	if s.dialer != nil && s.slotsAuto && s.multiConf {
 		go s.runAutoSlots()
 	}
 	return nil
@@ -2082,21 +2088,28 @@ func (s *session) ensureUpstream() error {
 	s.mu.Unlock()
 
 	s.upAt = time.Now()
+	s.echoArmed.Store(false)
+	s.echoCount.Store(0)
 	s.lastUpstream.Store(time.Now().UnixNano())
 	s.upstreamReady.Store(true)
 
 	upCtx, upCancel := context.WithCancel(s.ctx)
 	s.upCancel = upCancel
 
+	startTx := s.vpnTxBytes.Load()
 	go func() { defer s.wg.Done(); s.keepaliveWithCtx(upCtx) }()
 	for _, r := range list {
 		r := r
 		go func() { defer s.wg.Done(); s.netToTun(r) }()
 	}
 	go s.lazyIdleWatch(upCtx)
-	go s.l3ThroughputWatch(upCtx)
+	go s.lazyMuteWatch(upCtx, startTx)
+	// Примечание: l3ThroughputWatch намеренно НЕ запускается — он ложно срабатывал на
+	// обычном трафике 1–600 КБ/с (текст, музыка, звонки, мессенджеры) и принудительно
+	// рвал рабочий туннель каждые 4+ секунды.
 
 	s.logf("[zapret2] VPN-туннель до VPS поднят (ступень %s, адрес %s)", wName, assigned)
+	s.drainWakeQueue()
 	return nil
 }
 
@@ -2277,6 +2290,61 @@ func (s *session) lazyIdleWatch(ctx context.Context) {
 	}
 }
 
+// lazyMuteWatch — быстрый сторож немого upstream-туннеля в гибридном режиме (lazyMode).
+// Если за muteLimit (8с) после пробуждения трафик уходил, а эхо keepalive так и не вернулось,
+// паркует мёртвый upstream немедленно, не дожидаясь 90-секундного rxSilenceLimitDirect.
+func (s *session) lazyMuteWatch(ctx context.Context, startTx uint64) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(muteLimit):
+	}
+	if !s.echoConf || !s.upstreamReady.Load() {
+		return
+	}
+	if s.vpnTxBytes.Load() > startTx && s.echoCount.Load() == 0 {
+		s.logf("[zapret2] немой upstream-туннель (эха keepalive 0 за %s) — перезапуск канала", muteLimit)
+		s.parkUpstream("немой upstream-туннель (нет эхо keepalive)")
+	}
+}
+
+const maxWakeQueuePackets = 64
+
+func (s *session) enqueueWakePacket(pkt []byte) {
+	if len(pkt) == 0 {
+		return
+	}
+	cp := make([]byte, len(pkt))
+	copy(cp, pkt)
+	s.wakeMu.Lock()
+	if len(s.wakeQueue) >= maxWakeQueuePackets {
+		// Вытесняем самый старый пакет, сохраняя свежие SYN/ACK
+		copy(s.wakeQueue, s.wakeQueue[1:])
+		s.wakeQueue[len(s.wakeQueue)-1] = cp
+	} else {
+		s.wakeQueue = append(s.wakeQueue, cp)
+	}
+	s.wakeMu.Unlock()
+}
+
+func (s *session) drainWakeQueue() {
+	s.wakeMu.Lock()
+	if len(s.wakeQueue) == 0 {
+		s.wakeMu.Unlock()
+		return
+	}
+	queued := s.wakeQueue
+	s.wakeQueue = nil
+	s.wakeMu.Unlock()
+
+	for _, pkt := range queued {
+		if !s.hasActiveUpstream() {
+			break
+		}
+		_ = s.writeRawToUpstream(pkt)
+	}
+}
+
 func (s *session) writeRawToUpstream(pkt []byte) error {
 	if s.escalating.Load() {
 		return errors.New("переключение маршрута в процессе")
@@ -2363,19 +2431,34 @@ func (s *session) tunToNet() {
 		}
 
 		// В гибридном режиме не блокируем цикл чтения TUN на время подъёма лестницы (до 25 с):
-		// если туннель ещё спит, будим его асинхронно (ровно одной горутиной, без лавины на бурсте пакетов).
+		// буферизуем первые пакеты (TCP SYN и др.) и будим туннель асинхронно одной горутиной.
 		if s.lazyMode && !s.hasActiveUpstream() {
-			if !s.escalating.Load() && s.wakingUp.CompareAndSwap(false, true) {
-				go func() {
-					defer s.wakingUp.Store(false)
-					_ = s.ensureUpstream()
-				}()
+			if !s.escalating.Load() {
+				s.enqueueWakePacket(buf[:n])
+				if s.wakingUp.CompareAndSwap(false, true) {
+					go func() {
+						defer s.wakingUp.Store(false)
+						_ = s.ensureUpstream()
+					}()
+				}
 			}
 			continue
 		}
 
 		if err := s.writeRawToUpstream(buf[:n]); err != nil {
 			if s.lazyMode {
+				// Если запись в активный сокет упала (broken pipe / reset), не ждём 90 сек
+				// таймаута чтения — сразу паркуем мёртвый upstream и буферизуем пакет для нового.
+				if !s.escalating.Load() && s.hasActiveUpstream() {
+					s.enqueueWakePacket(buf[:n])
+					go func() {
+						s.parkUpstream("ошибка записи в канал VPS")
+						if s.wakingUp.CompareAndSwap(false, true) {
+							defer s.wakingUp.Store(false)
+							_ = s.ensureUpstream()
+						}
+					}()
+				}
 				continue
 			}
 			s.logf("запись в туннель прекращена: %v", err)

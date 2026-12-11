@@ -336,16 +336,14 @@ private suspend fun checkAll(ctx: Context, say: (String) -> Unit) {
         say("проверяю ${i + 1} из ${all.size}, осталось ${all.size - i - 1}")
         val status = withContext(Dispatchers.IO) {
             try {
-                // Protector = null: проверяют при погашенном туннеле,
-                // исключать сокет не из чего.
-                //
-                // Решатель капчи здесь проще, чем при подключении:
-                // приложение на виду, экран откроется сразу.
+                // Передаём Protector активной VPN-службы, чтобы проверка работала
+                // мимо собственного TUN и заглушки Kill Switch.
+                val prot = SirinVpnService.currentProtector()
                 if (HashStore.isDion(hash)) {
                     // Комната DION: полный проход до выдачи TURN и сразу выход.
-                    Engine.checkDionRoom(hash.removePrefix(HashStore.DION_PREFIX), null, logger)
+                    Engine.checkDionRoom(hash.removePrefix(HashStore.DION_PREFIX), prot, logger)
                 } else {
-                    Engine.checkHash(hash, deviceId, null, CaptchaGate.solver(ctx), logger)
+                    Engine.checkHash(hash, deviceId, prot, CaptchaGate.solver(ctx), logger)
                 }
             } catch (e: Throwable) {
                 "ошибка: ${e.message}"

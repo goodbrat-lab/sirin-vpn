@@ -30,13 +30,16 @@ import (
 
 // App — сервис управления VPN для Wails v3
 type App struct {
-	mu     sync.Mutex
-	state  string // "disconnected", "connecting", "connected", "error"
-	handle *desktop.Handle
-	tun    *tun.Interface
-	prot   *protector.WindowsProtector
-	cancel context.CancelFunc
-	logs   []string
+	mu            sync.Mutex
+	state         string // "disconnected", "connecting", "connected", "error"
+	handle        *desktop.Handle
+	tun           *tun.Interface
+	prot          *protector.WindowsProtector
+	cancel        context.CancelFunc
+	logs          []string
+	wantConnected bool
+	reconnecting  bool
+	lastKey       string
 }
 
 func NewApp() *App {
@@ -114,6 +117,7 @@ func (a *App) Connect(key string) error {
 		return fmt.Errorf("уже подключается или подключено")
 	}
 	a.state = "connecting"
+	a.wantConnected = true
 	a.cancel = cancel
 	a.mu.Unlock()
 	a.emitState("connecting", "")
@@ -142,6 +146,9 @@ func (a *App) Connect(key string) error {
 	if key == "" {
 		return failConnect("Ключ доступа не указан", fmt.Errorf("ключ доступа не указан"))
 	}
+	a.mu.Lock()
+	a.lastKey = key
+	a.mu.Unlock()
 
 	a.emitLog("Запрос параметров подключения...", "info")
 
@@ -402,6 +409,8 @@ func (a *App) Disconnect() error {
 	a.cancel = nil
 	a.tun = nil
 	a.prot = nil
+	a.wantConnected = false
+	a.reconnecting = false
 	a.state = "disconnected"
 	a.mu.Unlock() // ← ЯВНЫЙ Unlock, без defer
 
@@ -606,7 +615,12 @@ func (a *App) handleEvents(events <-chan desktop.Event) {
 			a.emitLog("Остановка туннеля: "+ev.Reason, "info")
 		case "stopped":
 			a.mu.Lock()
-			isExpected := (a.state == "disconnected")
+			isExpected := (a.state == "disconnected") || !a.wantConnected
+			wantReconn := a.wantConnected && !a.reconnecting && a.lastKey != ""
+			key := a.lastKey
+			if wantReconn {
+				a.reconnecting = true
+			}
 			a.state = "disconnected"
 			tun := a.tun
 			cancel := a.cancel
@@ -623,10 +637,56 @@ func (a *App) handleEvents(events <-chan desktop.Event) {
 				}
 				_ = route.Cleanup()
 				_ = route.CleanupDNS("Sirin")
-				a.emitState("disconnected", ev.Reason)
+				if wantReconn {
+					a.emitLog("Нештатный обрыв туннеля ("+ev.Reason+") — запускаю авто-переподключение...", "info")
+					go a.reconnectLoop(key)
+				} else {
+					a.emitState("disconnected", ev.Reason)
+				}
 			}
 			a.emitLog("Туннель остановлен: "+ev.Reason, "info")
 		}
+	}
+}
+
+func (a *App) reconnectLoop(key string) {
+	defer func() {
+		a.mu.Lock()
+		a.reconnecting = false
+		a.mu.Unlock()
+	}()
+
+	delays := []time.Duration{
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		15 * time.Second,
+		15 * time.Second,
+		30 * time.Second,
+	}
+	for i, d := range delays {
+		time.Sleep(d)
+		a.mu.Lock()
+		stillWant := a.wantConnected
+		st := a.state
+		a.mu.Unlock()
+		if !stillWant || st == "connected" || st == "connecting" {
+			return
+		}
+		a.emitLog(fmt.Sprintf("Авто-переподключение (попытка %d/%d)...", i+1, len(delays)), "info")
+		if err := a.Connect(key); err == nil {
+			a.emitLog("Авто-переподключение успешно выполнено", "info")
+			return
+		} else {
+			a.emitLog(fmt.Sprintf("Попытка переподключения %d не удалась: %v", i+1, err), "error")
+		}
+	}
+	a.mu.Lock()
+	stillWant := a.wantConnected
+	a.wantConnected = false
+	a.mu.Unlock()
+	if stillWant {
+		a.emitState("error", "Не удалось автоматически восстановить соединение")
 	}
 }
 

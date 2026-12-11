@@ -358,6 +358,7 @@ object Params {
         val path: String = "",
         val mode: String = "",
         val cdnHost: String = "",
+        val uuid: String = "",
     )
 
     /**
@@ -415,6 +416,7 @@ object Params {
                         path = o.optString("path"),
                         mode = o.optString("mode"),
                         cdnHost = o.optString("cdn_host"),
+                        uuid = o.optString("uuid"),
                     )
                 )
             }
