@@ -289,7 +289,7 @@ return view.extend({
 				E('table', { class: 'table', style: 'margin: 10px 0;' }, [
 					E('tr', { class: 'tr' }, [
 						E('td', { class: 'td', style: 'width: 35%; font-weight: bold;' }, 'Текущая версия:'),
-						E('td', { class: 'td' }, info.current_version || '2.3.4')
+						E('td', { class: 'td' }, info.current_version || '2.3.5')
 					]),
 					E('tr', { class: 'tr' }, [
 						E('td', { class: 'td', style: 'font-weight: bold;' }, 'Новая версия:'),
@@ -442,7 +442,7 @@ return view.extend({
 		}, status.transport ? formatTransportHuman(status.transport) : '—');
 
 		var uptimeNode = E('span', { id: 'sirin-uptime' }, formatUptime(status.uptime_sec));
-		var versionNode = E('span', { id: 'sirin-version', style: 'font-weight: bold;' }, status.version || '2.3.4');
+		var versionNode = E('span', { id: 'sirin-version', style: 'font-weight: bold;' }, status.version || '2.3.5');
 		var actionInFlight = false;
 
 		var btnStart = E('button', {
@@ -512,7 +512,7 @@ return view.extend({
 			statusBadge.className = isRunning ? 'label success' : 'label warning';
 			statusBadge.textContent = isRunning ? ('Защита активна (PID: ' + (currentStatus.pid || '—') + ')') : 'Защита остановлена';
 
-			versionNode.textContent = currentStatus.version || '2.3.4';
+			versionNode.textContent = currentStatus.version || '2.3.5';
 			transportNode.textContent = isRunning ? formatTransportHuman(currentStatus.transport) : '—';
 			uptimeNode.textContent = isRunning ? formatUptime(currentStatus.uptime_sec) : '—';
 
@@ -1267,7 +1267,7 @@ return view.extend({
 					var lines = (res && res.lines) ? res.lines.join('\n') : '';
 					var report = [
 						'=== Отчёт диагностики Sirin VPN Router ===',
-						'Версия: ' + (currentStatus.version || '2.3.4'),
+						'Версия: ' + (currentStatus.version || '2.3.5'),
 						'Статус: ' + (currentStatus.running ? 'Работает (PID ' + currentStatus.pid + ')' : 'Остановлен'),
 						'Транспорт: ' + (currentStatus.transport || '—'),
 						'Профиль: ' + detectActivePreset(),
