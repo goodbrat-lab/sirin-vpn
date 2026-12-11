@@ -97,7 +97,7 @@ jobs:
         run: |
           chmod +x apps/android/gradlew
           cd apps/android
-          ./gradlew assembleDirectRelease --no-daemon
+          ./gradlew assembleDirectRelease --no-daemon --stacktrace
 
       # 6. Переименовываем APK и генерируем контрольные суммы SHA-256 с GPG-подписью
       - name: Rename APK and Generate Signed Checksums
