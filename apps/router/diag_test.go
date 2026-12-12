@@ -53,4 +53,27 @@ func TestSummarizeNftablesOutput(t *testing.T) {
 	if !strings.Contains(out, "142.250.74.14") {
 		t.Fatalf("antidpi_cidrs elements should be preserved:\n%s", out)
 	}
+
+	multi := `table ip sirin {
+	set split_cidrs {
+		type ipv4_addr
+		flags interval
+		elements = { 1.1.1.0/24, 2.2.2.0/24,
+			     3.3.3.0/24, 4.4.4.0/24,
+			     5.5.5.0/24 }
+	}
+	chain prerouting {
+		meta mark set 0x1
+	}
+}`
+	outMulti := summarizeNftablesOutput(multi)
+	if strings.Contains(outMulti, "3.3.3.0/24") || strings.Contains(outMulti, "5.5.5.0/24") {
+		t.Fatalf("multiline split_cidrs elements were not collapsed:\n%s", outMulti)
+	}
+	if !strings.Contains(outMulti, "<5 entries omitted>") {
+		t.Fatalf("expected 5 entries omitted, got:\n%s", outMulti)
+	}
+	if !strings.Contains(outMulti, "chain prerouting") {
+		t.Fatalf("chains after split_cidrs should be preserved:\n%s", outMulti)
+	}
 }

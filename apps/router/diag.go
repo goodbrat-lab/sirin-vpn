@@ -36,6 +36,8 @@ func summarizeNftablesOutput(raw string) string {
 	lines := strings.Split(raw, "\n")
 	var out []string
 	inSplitSet := false
+	inSplitElements := false
+	splitElemCount := 0
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "set split_cidrs") {
@@ -44,9 +46,24 @@ func summarizeNftablesOutput(raw string) string {
 			continue
 		}
 		if inSplitSet {
+			if inSplitElements {
+				splitElemCount += strings.Count(trimmed, ",")
+				if strings.Contains(trimmed, "}") {
+					splitElemCount++
+					out = append(out, fmt.Sprintf("        elements = { <%d entries omitted> }", splitElemCount))
+					inSplitElements = false
+					splitElemCount = 0
+				}
+				continue
+			}
 			if strings.HasPrefix(trimmed, "elements = {") {
-				count := strings.Count(trimmed, ",") + 1
-				out = append(out, fmt.Sprintf("        elements = { <%d entries omitted> }", count))
+				if strings.Contains(trimmed, "}") {
+					count := strings.Count(trimmed, ",") + 1
+					out = append(out, fmt.Sprintf("        elements = { <%d entries omitted> }", count))
+				} else {
+					inSplitElements = true
+					splitElemCount = strings.Count(trimmed, ",")
+				}
 				continue
 			}
 			if trimmed == "}" {
@@ -205,11 +222,12 @@ func rpcDiagBundle(configPath string, rawInput string) map[string]any {
 	)
 
 	// 4. nftables
-	b.WriteString("\n--- [4. NFTABLES] ---\n")
+	b.WriteString("\n--- [4. NFTABLES & FW4] ---\n")
 	nftMain := runCmdBrief(3*time.Second, "nft", "list", "table", "ip", "sirin")
 	b.WriteString(summarizeNftablesOutput(nftMain) + "\n")
 	b.WriteString("\n" + runCmdBrief(2*time.Second, "nft", "list", "table", "inet", "sirin_opsec") + "\n")
 	b.WriteString("\n" + runCmdBrief(2*time.Second, "nft", "list", "table", "inet", "sirin_killswitch") + "\n")
+	b.WriteString("\nfw4 accept_to_wan:\n" + runCmdBrief(2*time.Second, "nft", "list", "chain", "inet", "fw4", "accept_to_wan") + "\n")
 
 	// 5. dnsmasq drop-ins
 	b.WriteString("\n--- [5. DNSMASQ DROP-INS] ---\n")
