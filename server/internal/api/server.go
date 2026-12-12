@@ -18,6 +18,7 @@ type Server struct {
 	cfg           *Config
 	storage       *Storage
 	relays        *relays.Storage
+	support       *SupportHub
 	http          *http.Server
 	startTime     time.Time
 	monitorMu     sync.RWMutex
@@ -39,6 +40,7 @@ func New(cfg *Config, storage *Storage) *Server {
 		cfg:           cfg,
 		storage:       storage,
 		relays:        rs,
+		support:       NewSupportHub(),
 		startTime:     time.Now(),
 		nodeStatus:    make(map[string]NodeReport),
 		consecutiveOk: make(map[string]int),
@@ -57,11 +59,17 @@ func (s *Server) Start() error {
 	// Публичные клиентские
 	mux.HandleFunc("/v1/key", s.HandleKey)
 	mux.HandleFunc("/v1/params", s.HandleParams)
+	mux.HandleFunc("/v1/support/poll", s.HandleSupportPoll)
+	mux.HandleFunc("/v1/support/diag", s.HandleSupportDiag)
+	mux.HandleFunc("/v1/support/io", s.HandleSupportRouterIO)
 	mux.HandleFunc("/health", s.HandleHealth)
 	mux.HandleFunc("/metrics", s.requireAdmin(s.HandleMetrics))
 
 	// Админские (Bearer)
 	mux.HandleFunc("/v1/admin/health", s.requireAdmin(s.HandleAdminHealth))
+	mux.HandleFunc("/v1/admin/support/routers", s.requireAdmin(s.HandleAdminSupportRouters))
+	mux.HandleFunc("/v1/admin/support/connect", s.requireAdmin(s.HandleAdminSupportConnect))
+	mux.HandleFunc("/v1/admin/support/io", s.requireAdmin(s.HandleAdminSupportIO))
 	mux.HandleFunc("/v1/admin/clients", s.requireAdmin(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost:

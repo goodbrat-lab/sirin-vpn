@@ -1039,19 +1039,22 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 	b.WriteString("        type filter hook prerouting priority -300; policy accept;\n")
 	b.WriteString("        ip6 nexthdr 44 drop\n")
 	b.WriteString("    }\n")
-	if opsecOpts.BlockDoT || opsecOpts.InterceptDNS {
-		b.WriteString("    chain forward {\n")
-		b.WriteString("        type filter hook forward priority 0; policy accept;\n")
-		if opsecOpts.BlockDoT {
-			b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 tcp dport 853 reject\n", lanIface))
-			b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 udp dport 853 reject\n", lanIface))
-		}
-		if opsecOpts.InterceptDNS {
-			b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 tcp dport 53 reject\n", lanIface))
-			b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 udp dport 53 reject\n", lanIface))
-		}
-		b.WriteString("    }\n")
+	b.WriteString("    chain forward {\n")
+	b.WriteString("        type filter hook forward priority 0; policy accept;\n")
+	if opsecOpts.BlockDoT {
+		b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 tcp dport 853 reject\n", lanIface))
+		b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 udp dport 853 reject\n", lanIface))
 	}
+	if opsecOpts.InterceptDNS {
+		b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 tcp dport 53 reject\n", lanIface))
+		b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 udp dport 53 reject\n", lanIface))
+	}
+	// VPN-туннель sirin0 работает только по IPv4: мгновенно отклоняем внешний IPv6 из LAN,
+	// чтобы YouTube, Instagram и Google/Antigravity не утекали в WAN по IPv6 (под ТСПУ),
+	// а за <1 мс переключались на IPv4 внутри туннеля.
+	b.WriteString(fmt.Sprintf("        iifname \"%s\" ip6 daddr != { fe80::/10, fc00::/7, ff00::/8 } meta l4proto tcp reject with tcp reset\n", lanIface))
+	b.WriteString(fmt.Sprintf("        iifname \"%s\" ip6 daddr != { fe80::/10, fc00::/7, ff00::/8 } reject\n", lanIface))
+	b.WriteString("    }\n")
 	b.WriteString("}\n")
 	return b.String()
 }

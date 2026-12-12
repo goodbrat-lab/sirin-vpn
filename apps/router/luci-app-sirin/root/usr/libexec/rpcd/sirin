@@ -17,7 +17,7 @@ if [ -n "$BIN" ] && [ -x "$BIN" ]; then
         call)
             cmd="$2"
             case "$cmd" in
-                status|reconcile|get_config|set_config|get_split_config|set_split_config|get_antidpi_config|set_antidpi_config|get_force_vpn_config|set_force_vpn_config|get_whitelist_config|set_whitelist_config|get_psn_proxy_config|set_psn_proxy_config|get_service_proxy_config|set_service_proxy_config|set_all_config|get_ru_direct_info)
+                status|reconcile|get_config|set_config|get_split_config|set_split_config|get_antidpi_config|set_antidpi_config|get_force_vpn_config|set_force_vpn_config|get_whitelist_config|set_whitelist_config|get_psn_proxy_config|set_psn_proxy_config|get_service_proxy_config|set_service_proxy_config|set_all_config|get_ru_direct_info|get_diag_bundle)
                     input="$3"
                     if [ -z "$input" ]; then
                         input="$(cat 2>/dev/null)"
@@ -2158,6 +2158,9 @@ case "$1" in
   "enable": {},
   "disable": {},
   "get_logs": {
+    "lines": "int"
+  },
+  "get_diag_bundle": {
     "lines": "int"
   },
   "test_connection": {},

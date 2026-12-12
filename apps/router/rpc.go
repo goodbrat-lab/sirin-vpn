@@ -114,6 +114,9 @@ func RPCSchema() map[string]any {
 		"reconcile":          map[string]any{},
 		"leak_check":         map[string]any{},
 		"test_connection":    map[string]any{},
+		"get_diag_bundle": map[string]any{
+			"lines": "int",
+		},
 		"check_update":       map[string]any{},
 		"apply_update":       map[string]any{},
 		"get_update_config":  map[string]any{},
@@ -284,6 +287,11 @@ func ExecuteRPC(method string, rawInput string, configPath string) (string, int)
 
 	case "test_connection":
 		res := rpcTestConnection(configPath)
+		data, _ := json.Marshal(res)
+		return string(data), 0
+
+	case "get_diag_bundle":
+		res := rpcDiagBundle(configPath, rawInput)
 		data, _ := json.Marshal(res)
 		return string(data), 0
 

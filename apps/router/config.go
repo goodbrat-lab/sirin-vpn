@@ -49,7 +49,8 @@ type Config struct {
 	WanGateway   string `toml:"wan_gateway"`   // шлюз WAN провайдера (если не указан, определяется автоматически)
 
 	// API (опционально — если не указан ladder, берём из /v1/params)
-	APIURL string `toml:"api_url"` // https://crp.guseynovia.ru
+	APIURL       string `toml:"api_url"`                 // https://crp.guseynovia.ru
+	RemoteAssist *bool  `toml:"remote_assist,omitempty"` // Always-Ready удалённая диагностика/SSH/LuCI (по умолчанию true)
 
 	// Dead Drop (резервный канал обновления параметров через Яндекс Диск или S3 при блокировке центрального API)
 	DeadDropURLs      []string `toml:"dead_drop_urls,omitempty"`

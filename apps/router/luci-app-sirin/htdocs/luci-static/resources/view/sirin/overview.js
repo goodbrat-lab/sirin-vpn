@@ -150,6 +150,13 @@ var callGetLogs = rpc.declare({
 	expect: { lines: [] }
 });
 
+var callGetDiagBundle = rpc.declare({
+	object: 'sirin',
+	method: 'get_diag_bundle',
+	params: ['lines'],
+	expect: {}
+});
+
 var callTestConnection = rpc.declare({
 	object: 'sirin',
 	method: 'test_connection',
@@ -1263,33 +1270,58 @@ return view.extend({
 			class: 'btn cbi-button',
 			style: 'margin-right: 8px;',
 			click: function() {
-				return callGetLogs(40).then(function(res) {
-					var lines = (res && res.lines) ? res.lines.join('\n') : '';
-					var report = [
-						'=== Отчёт диагностики Sirin VPN Router ===',
-						'Версия: ' + (currentStatus.version || '2.3.6'),
-						'Статус: ' + (currentStatus.running ? 'Работает (PID ' + currentStatus.pid + ')' : 'Остановлен'),
-						'Транспорт: ' + (currentStatus.transport || '—'),
-						'Профиль: ' + detectActivePreset(),
-						'--- Последние записи журнала ---',
-						lines
-					].join('\n');
-
+				btnCopySupportReport.disabled = true;
+				return callGetDiagBundle(300).then(function(res) {
+					btnCopySupportReport.disabled = false;
+					var report = (res && res.report) ? res.report : 'Не удалось собрать отчёт диагностики';
 					if (navigator.clipboard && navigator.clipboard.writeText) {
 						navigator.clipboard.writeText(report).then(function() {
-							ui.addNotification(null, E('p', {}, '✓ Отчёт для техподдержки скопирован в буфер обмена (ваш секретный ключ скрыт)'), 'info');
+							ui.addNotification(null, E('p', {}, '✓ Полный отчёт диагностики (' + report.length + ' байт) скопирован в буфер обмена (секретные ключи скрыты)'), 'info');
 						});
 					} else {
-						ui.showModal('Отчёт для техподдержки (скопируйте текст)', [
-							E('textarea', { style: 'width:100%; height:260px; font-family:monospace; font-size:12px;' }, report),
+						ui.showModal('Полный отчёт диагностики (скопируйте текст)', [
+							E('textarea', { style: 'width:100%; height:320px; font-family:monospace; font-size:12px;' }, report),
 							E('div', { class: 'right', style: 'margin-top:10px;' }, [
 								E('button', { class: 'btn cbi-button', click: ui.hideModal }, 'Закрыть')
 							])
 						]);
 					}
+				}).catch(function(e) {
+					btnCopySupportReport.disabled = false;
+					ui.addNotification(null, E('p', {}, 'Ошибка сбора диагностики: ' + ((e && e.message) || 'RPC error')), 'error');
 				});
 			}
-		}, '📋 Скопировать отчёт для поддержки');
+		}, '📋 Скопировать подробный отчёт');
+
+		var btnDownloadDiagBundle = E('button', {
+			class: 'btn cbi-button cbi-button-action',
+			style: 'margin-right: 8px;',
+			click: function() {
+				btnDownloadDiagBundle.disabled = true;
+				return callGetDiagBundle(300).then(function(res) {
+					btnDownloadDiagBundle.disabled = false;
+					var report = (res && res.report) ? res.report : '';
+					var filename = (res && res.filename) ? res.filename : 'sirin-diag.txt';
+					if (!report) {
+						ui.addNotification(null, E('p', {}, 'Пустой отчёт диагностики'), 'warning');
+						return;
+					}
+					var blob = new Blob([report], { type: 'text/plain;charset=utf-8' });
+					var url = URL.createObjectURL(blob);
+					var a = document.createElement('a');
+					a.href = url;
+					a.download = filename;
+					document.body.appendChild(a);
+					a.click();
+					document.body.removeChild(a);
+					setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+					ui.addNotification(null, E('p', {}, '✓ Диагностика сохранена в файл ' + filename + ' (секретные ключи скрыты)'), 'info');
+				}).catch(function(e) {
+					btnDownloadDiagBundle.disabled = false;
+					ui.addNotification(null, E('p', {}, 'Ошибка выгрузки диагностики: ' + ((e && e.message) || 'RPC error')), 'error');
+				});
+			}
+		}, '📥 Скачать диагностику (.txt)');
 
 		var btnRefreshLogs = E('button', {
 			class: 'btn cbi-button cbi-button-neutral',
@@ -1832,6 +1864,7 @@ return view.extend({
 				E('p', { class: 'cbi-section-descr' }, 'Нажмите кнопку ниже, чтобы роутер автоматически проверил работу российских сайтов, прямого ускорения YouTube/Instagram (Zapret 2) и зарубежного VPN.'),
 				E('div', {}, [
 					btnTestConn,
+					btnDownloadDiagBundle,
 					btnCopySupportReport
 				]),
 				diagTrafficLights

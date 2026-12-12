@@ -523,7 +523,18 @@ func (s *AntiDPIServer) Stop() {
 	if ln != nil {
 		_ = ln.Close()
 	}
-	s.wg.Wait()
+	// Ждём завершения активных соединений не дольше 1.5 сек, чтобы SIGTERM на роутере
+	// не зависал на старых keep-alive сокетах и procd не убивал процесс по SIGKILL до cleanupRouting.
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1500 * time.Millisecond):
+		log.Println("[antidpi] Таймаут ожидания активных соединений при остановке (1.5s) — завершаем принудительно")
+	}
 	log.Println("[antidpi] Transparent Anti-DPI Proxy остановлен")
 }
 

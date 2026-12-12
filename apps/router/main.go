@@ -452,6 +452,7 @@ func main() {
 	}()
 
 	go RunAutoUpdateLoop(ctx, cfg, *configPath)
+	go RunRemoteAssistLoop(ctx, cfg, *configPath, &tunnelReady)
 
 	select {
 	case sig := <-sigCh:

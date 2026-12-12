@@ -105,6 +105,12 @@ func clientIP(r *http.Request) string {
 
 func rateLimitMiddleware(limiter *ipRateLimiter, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Активные потоки Remote Assist защищены одноразовым session_id + ключом/Bearer
+		// и требуют высокой частоты обмена чанками для интерактивного SSH/LuCI.
+		if r.URL.Path == "/v1/support/io" || r.URL.Path == "/v1/admin/support/io" {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if !limiter.allow(clientIP(r)) {
 			w.Header().Set("Retry-After", "1")
 			writeJSON(w, http.StatusTooManyRequests, ErrorResponse{
