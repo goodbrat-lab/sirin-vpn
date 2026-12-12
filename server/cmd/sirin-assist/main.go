@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -12,10 +14,13 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 type routerInfo struct {
@@ -37,6 +42,7 @@ func main() {
 	token := flag.String("token", os.Getenv("SIRIN_ADMIN_TOKEN"), "Admin Bearer token (или env SIRIN_ADMIN_TOKEN)")
 	listen := flag.String("listen", "", "Локальный адрес проброса (по умолчанию 127.0.0.1:2222 для ssh, 127.0.0.1:8088 для luci)")
 	outFile := flag.String("out", "", "Файл для сохранения диагностики (для команды diag)")
+	sshKeyPath := flag.String("ssh-key", defaultSSHKeyPath(), "Путь к приватному Ed25519 ключу (~/.ssh/id_ed25519) для криптоподписи команд")
 	flag.Parse()
 
 	args := flag.Args()
@@ -66,13 +72,18 @@ func main() {
 			fmt.Fprintln(os.Stderr, "Использование: sirin-assist diag <имя|uuid|mac>")
 			os.Exit(1)
 		}
+		privKey, err := loadEd25519PrivateKey(*sshKeyPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Ошибка загрузки Ed25519 ключа %s: %v\n", *sshKeyPath, err)
+			os.Exit(1)
+		}
 		r, err := resolveRouter(base, *token, args[1])
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Ошибка: %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Printf("Запрашиваю диагностику у роутера: %s | %s | MAC=%s | WAN=%s ...\n", r.Name, r.Model, r.MAC, r.WANIP)
-		filename, report, err := requestDiag(base, *token, r.UUID)
+		filename, report, err := requestDiag(base, *token, r.UUID, privKey)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Ошибка получения диагностики: %v\n", err)
 			os.Exit(1)
@@ -89,6 +100,11 @@ func main() {
 	case "ssh", "luci":
 		if len(args) < 2 {
 			fmt.Fprintf(os.Stderr, "Использование: sirin-assist %s <имя|uuid|mac>\n", cmd)
+			os.Exit(1)
+		}
+		privKey, err := loadEd25519PrivateKey(*sshKeyPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Ошибка загрузки Ed25519 ключа %s: %v\n", *sshKeyPath, err)
 			os.Exit(1)
 		}
 		target := "127.0.0.1:22"
@@ -109,7 +125,7 @@ func main() {
 		}
 		fmt.Printf("Цель: %s | Модель: %s | Host: %s | MAC: %s | WAN: %s | Ver: %s\n",
 			r.Name, r.Model, r.Hostname, r.MAC, r.WANIP, r.Version)
-		if err := runLocalForwarder(base, *token, r.UUID, target, listenAddr, cmd); err != nil {
+		if err := runLocalForwarder(base, *token, r.UUID, target, listenAddr, cmd, privKey); err != nil {
 			fmt.Fprintf(os.Stderr, "Ошибка проброса: %v\n", err)
 			os.Exit(1)
 		}
@@ -219,10 +235,50 @@ func resolveRouter(base, token, query string) (routerInfo, error) {
 	return matches[0], nil
 }
 
-func requestDiag(base, token, uuid string) (string, string, error) {
-	payload, _ := json.Marshal(map[string]string{
+func defaultSSHKeyPath() string {
+	if p := strings.TrimSpace(os.Getenv("SIRIN_ASSIST_KEY")); p != "" {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "id_ed25519"
+	}
+	return filepath.Join(home, ".ssh", "id_ed25519")
+}
+
+func loadEd25519PrivateKey(path string) (ed25519.PrivateKey, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := ssh.ParseRawPrivateKey(raw)
+	if err != nil {
+		return nil, err
+	}
+	switch k := parsed.(type) {
+	case *ed25519.PrivateKey:
+		return *k, nil
+	case ed25519.PrivateKey:
+		return k, nil
+	default:
+		return nil, fmt.Errorf("ключ %s не является Ed25519 (получен %T)", path, parsed)
+	}
+}
+
+func signAssistCommand(priv ed25519.PrivateKey, uuid, action, target string) (int64, string) {
+	ts := time.Now().Unix()
+	msg := fmt.Sprintf("sirin-assist-v1|%s|%s|%s|%d", uuid, action, target, ts)
+	sig := ed25519.Sign(priv, []byte(msg))
+	return ts, base64.StdEncoding.EncodeToString(sig)
+}
+
+func requestDiag(base, token, uuid string, priv ed25519.PrivateKey) (string, string, error) {
+	ts, sig := signAssistCommand(priv, uuid, "diag", "")
+	payload, _ := json.Marshal(map[string]any{
 		"uuid":   uuid,
 		"action": "diag",
+		"ts":     ts,
+		"sig":    sig,
 	})
 	req, _ := http.NewRequest(http.MethodPost, base+"/v1/admin/support/connect", bytes.NewReader(payload))
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -249,11 +305,14 @@ func requestDiag(base, token, uuid string) (string, string, error) {
 	return out.Filename, out.Report, nil
 }
 
-func openTunnelSession(base, token, uuid, target string) (string, error) {
-	payload, _ := json.Marshal(map[string]string{
+func openTunnelSession(base, token, uuid, target string, priv ed25519.PrivateKey) (string, error) {
+	ts, sig := signAssistCommand(priv, uuid, "tunnel", target)
+	payload, _ := json.Marshal(map[string]any{
 		"uuid":   uuid,
 		"action": "tunnel",
 		"target": target,
+		"ts":     ts,
+		"sig":    sig,
 	})
 	req, _ := http.NewRequest(http.MethodPost, base+"/v1/admin/support/connect", bytes.NewReader(payload))
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -276,7 +335,7 @@ func openTunnelSession(base, token, uuid, target string) (string, error) {
 	return out.SessionID, nil
 }
 
-func runLocalForwarder(base, token, uuid, target, listenAddr, mode string) error {
+func runLocalForwarder(base, token, uuid, target, listenAddr, mode string, priv ed25519.PrivateKey) error {
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return err
@@ -311,13 +370,13 @@ func runLocalForwarder(base, token, uuid, target, listenAddr, mode string) error
 			}
 			continue
 		}
-		go handleLocalConn(ctx, client, base, token, uuid, target, conn)
+		go handleLocalConn(ctx, client, base, token, uuid, target, conn, priv)
 	}
 }
 
-func handleLocalConn(ctx context.Context, client *http.Client, base, token, uuid, target string, conn net.Conn) {
+func handleLocalConn(ctx context.Context, client *http.Client, base, token, uuid, target string, conn net.Conn, priv ed25519.PrivateKey) {
 	defer conn.Close()
-	sessID, err := openTunnelSession(base, token, uuid, target)
+	sessID, err := openTunnelSession(base, token, uuid, target, priv)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[assist] Ошибка создания сессии: %v\n", err)
 		return

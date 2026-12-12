@@ -488,7 +488,7 @@ func rpcStatus(configPath string) map[string]any {
 		}
 	}
 
-	return map[string]any{
+	res := map[string]any{
 		"ok":         true,
 		"running":    running,
 		"enabled":    enabled,
@@ -497,6 +497,16 @@ func rpcStatus(configPath string) map[string]any {
 		"transport":  transport,
 		"uptime_sec": uptimeSec,
 	}
+	if assistSt := readRemoteAssistStatus(); assistSt != nil && running {
+		res["remote_assist"] = assistSt
+	} else {
+		res["remote_assist"] = map[string]any{
+			"enabled":   true,
+			"connected": false,
+			"auth":      "Ed25519",
+		}
+	}
+	return res
 }
 
 func rpcGetConfig(configPath string) (map[string]any, error) {

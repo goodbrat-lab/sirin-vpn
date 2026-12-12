@@ -46,6 +46,8 @@ type SupportTask struct {
 	SessionID string `json:"session_id"`
 	Action    string `json:"action"` // "none", "diag", "tunnel"
 	Target    string `json:"target,omitempty"`
+	Timestamp int64  `json:"ts,omitempty"`
+	Signature string `json:"sig,omitempty"`
 }
 
 type supportSession struct {
@@ -53,6 +55,8 @@ type supportSession struct {
 	routerUUID string
 	action     string // "diag" или "tunnel"
 	target     string // "127.0.0.1:22" или "127.0.0.1:80"
+	ts         int64
+	sig        string
 	createdAt  time.Time
 	expiresAt  time.Time
 
@@ -70,7 +74,7 @@ type supportSession struct {
 	closedCh  chan struct{}
 }
 
-func newSupportSession(routerUUID, action, target string) *supportSession {
+func newSupportSession(routerUUID, action, target string, ts int64, sig string) *supportSession {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	now := time.Now()
@@ -79,6 +83,8 @@ func newSupportSession(routerUUID, action, target string) *supportSession {
 		routerUUID:    routerUUID,
 		action:        action,
 		target:        target,
+		ts:            ts,
+		sig:           sig,
 		createdAt:     now,
 		expiresAt:     now.Add(supportSessionMaxTTL),
 		adminToRouter: make(chan []byte, supportQueueChanSize),
@@ -162,6 +168,8 @@ func (h *SupportHub) TakePendingOrWait(uuid string, wait time.Duration) SupportT
 			SessionID: sess.id,
 			Action:    sess.action,
 			Target:    sess.target,
+			Timestamp: sess.ts,
+			Signature: sess.sig,
 		}
 	}
 	ch := make(chan struct{}, 1)
@@ -185,6 +193,8 @@ func (h *SupportHub) TakePendingOrWait(uuid string, wait time.Duration) SupportT
 				SessionID: sess.id,
 				Action:    sess.action,
 				Target:    sess.target,
+				Timestamp: sess.ts,
+				Signature: sess.sig,
 			}
 		}
 		return SupportTask{Action: "none"}
@@ -198,11 +208,11 @@ func (h *SupportHub) TakePendingOrWait(uuid string, wait time.Duration) SupportT
 	}
 }
 
-func (h *SupportHub) CreateSession(routerUUID, action, target string) *supportSession {
+func (h *SupportHub) CreateSession(routerUUID, action, target string, ts int64, sig string) *supportSession {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.cleanupLocked(time.Now())
-	sess := newSupportSession(routerUUID, action, target)
+	sess := newSupportSession(routerUUID, action, target, ts, sig)
 	h.sessions[sess.id] = sess
 	h.pending[routerUUID] = sess
 	if ch, ok := h.waiters[routerUUID]; ok {
@@ -406,9 +416,11 @@ func (s *Server) HandleAdminSupportConnect(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		UUID   string `json:"uuid"`
-		Action string `json:"action"`
-		Target string `json:"target"`
+		UUID      string `json:"uuid"`
+		Action    string `json:"action"`
+		Target    string `json:"target"`
+		Timestamp int64  `json:"ts"`
+		Signature string `json:"sig"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Contract: "v1", Status: "error", Error: "invalid json"})
@@ -433,7 +445,7 @@ func (s *Server) HandleAdminSupportConnect(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	sess := s.support.CreateSession(req.UUID, req.Action, req.Target)
+	sess := s.support.CreateSession(req.UUID, req.Action, req.Target, req.Timestamp, strings.TrimSpace(req.Signature))
 	log.Printf("[SirinSupport] Создана сессия %s (action=%s, target=%s, admin_ip=%s)",
 		sess.id[:8], req.Action, req.Target, clientRemoteIP(r))
 

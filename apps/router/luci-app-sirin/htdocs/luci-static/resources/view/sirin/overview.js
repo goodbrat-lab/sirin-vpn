@@ -449,7 +449,8 @@ return view.extend({
 		}, status.transport ? formatTransportHuman(status.transport) : '—');
 
 		var uptimeNode = E('span', { id: 'sirin-uptime' }, formatUptime(status.uptime_sec));
-		var versionNode = E('span', { id: 'sirin-version', style: 'font-weight: bold;' }, status.version || '2.3.6');
+		var versionNode = E('span', { id: 'sirin-version', style: 'font-weight: bold;' }, status.version || '2.3.7');
+		var assistBadge = E('span', { id: 'sirin-assist-badge', class: 'label', style: 'font-size: 12px; cursor: default;' }, 'Удалённая поддержка: …');
 		var actionInFlight = false;
 
 		var btnStart = E('button', {
@@ -519,9 +520,36 @@ return view.extend({
 			statusBadge.className = isRunning ? 'label success' : 'label warning';
 			statusBadge.textContent = isRunning ? ('Защита активна (PID: ' + (currentStatus.pid || '—') + ')') : 'Защита остановлена';
 
-			versionNode.textContent = currentStatus.version || '2.3.6';
+			versionNode.textContent = currentStatus.version || '2.3.7';
 			transportNode.textContent = isRunning ? formatTransportHuman(currentStatus.transport) : '—';
 			uptimeNode.textContent = isRunning ? formatUptime(currentStatus.uptime_sec) : '—';
+
+			var ra = currentStatus.remote_assist || {};
+			if (!isRunning) {
+				assistBadge.className = 'label';
+				assistBadge.style.backgroundColor = '#6c757d';
+				assistBadge.style.color = '#fff';
+				assistBadge.textContent = 'Удалённая поддержка: остановлена';
+				assistBadge.title = 'Служба Sirin VPN остановлена';
+			} else if (ra.enabled === false) {
+				assistBadge.className = 'label';
+				assistBadge.style.backgroundColor = '#6c757d';
+				assistBadge.style.color = '#fff';
+				assistBadge.textContent = 'Удалённая поддержка: выкл';
+				assistBadge.title = 'Отключено в конфигурации (remote_assist = false)';
+			} else if (ra.connected) {
+				assistBadge.className = 'label success';
+				assistBadge.style.backgroundColor = '';
+				assistBadge.style.color = '';
+				assistBadge.textContent = '🔐 Удалённая поддержка: онлайн (' + (ra.auth || 'Ed25519') + ')';
+				assistBadge.title = 'Роутер на связи с сервером поддержки. Защита команд: ' + (ra.auth || 'Ed25519') + (ra.model ? (' | ' + ra.model) : '') + (ra.last_ok ? (' | ' + ra.last_ok) : '');
+			} else {
+				assistBadge.className = 'label warning';
+				assistBadge.style.backgroundColor = '';
+				assistBadge.style.color = '';
+				assistBadge.textContent = 'Удалённая поддержка: ожидание связи';
+				assistBadge.title = ra.last_error ? ('Последняя ошибка: ' + ra.last_error) : 'Ожидание ответа сервера поддержки';
+			}
 
 			if (!actionInFlight) {
 				btnStart.disabled = isRunning;
@@ -1936,6 +1964,7 @@ return view.extend({
 				E('div', { style: 'display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;' }, [
 					E('div', { style: 'display: flex; align-items: center; flex-wrap: wrap; gap: 14px;' }, [
 						statusBadge,
+						assistBadge,
 						E('span', { style: 'font-size: 13px;' }, ['Режим: ', transportNode]),
 						E('span', { style: 'font-size: 13px; color: #6c757d;' }, ['Работает: ', uptimeNode]),
 						E('span', { style: 'font-size: 13px;' }, ['Версия: ', versionNode, btnCheckUpdate, updateStatusSpan])
