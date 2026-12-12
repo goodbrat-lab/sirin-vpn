@@ -97,6 +97,39 @@ func main() {
 		}
 		fmt.Printf("Готово! Отчёт сохранён в %s (%d байт)\n", filename, len(report))
 
+	case "upgrade":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "Использование: sirin-assist upgrade <имя|uuid|mac> [версия]")
+			os.Exit(1)
+		}
+		privKey, err := loadEd25519PrivateKey(*sshKeyPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Ошибка загрузки Ed25519 ключа %s: %v\n", *sshKeyPath, err)
+			os.Exit(1)
+		}
+		targetVer := ""
+		if len(args) >= 3 {
+			targetVer = strings.TrimPrefix(strings.TrimSpace(args[2]), "router-v")
+			targetVer = strings.TrimPrefix(targetVer, "v")
+		}
+		r, err := resolveRouter(base, *token, args[1])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Ошибка: %v\n", err)
+			os.Exit(1)
+		}
+		verLabel := targetVer
+		if verLabel == "" {
+			verLabel = "latest"
+		}
+		fmt.Printf("Запускаю атомарное обновление (%s) на роутере: %s | %s | MAC=%s | тек.версия=%s ...\n",
+			verLabel, r.Name, r.Model, r.MAC, r.Version)
+		report, err := requestUpgrade(base, *token, r.UUID, targetVer, privKey)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Ошибка удалённого обновления: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(report)
+
 	case "ssh", "luci":
 		if len(args) < 2 {
 			fmt.Fprintf(os.Stderr, "Использование: sirin-assist %s <имя|uuid|mac>\n", cmd)
@@ -148,6 +181,7 @@ func printUsage() {
 	fmt.Println("Команды:")
 	fmt.Println("  sirin-assist list                         — список всех роутеров (имя, модель, MAC, WAN IP, VPN)")
 	fmt.Println("  sirin-assist diag <имя|uuid|mac>          — скачать полный диагностический отчёт с роутера")
+	fmt.Println("  sirin-assist upgrade <имя|uuid|mac> [ver] — безопасно атомарно обновить роутер (SHA-256 + pre-flight)")
 	fmt.Println("  sirin-assist ssh  <имя|uuid|mac>          — пробросить SSH роутера на 127.0.0.1:2222")
 	fmt.Println("  sirin-assist luci <имя|uuid|mac>          — пробросить LuCI роутера на http://127.0.0.1:8088")
 }
@@ -270,6 +304,36 @@ func signAssistCommand(priv ed25519.PrivateKey, uuid, action, target string) (in
 	msg := fmt.Sprintf("sirin-assist-v1|%s|%s|%s|%d", uuid, action, target, ts)
 	sig := ed25519.Sign(priv, []byte(msg))
 	return ts, base64.StdEncoding.EncodeToString(sig)
+}
+
+func requestUpgrade(base, token, uuid, targetVer string, priv ed25519.PrivateKey) (string, error) {
+	ts, sig := signAssistCommand(priv, uuid, "upgrade", targetVer)
+	payload, _ := json.Marshal(map[string]any{
+		"uuid":   uuid,
+		"action": "upgrade",
+		"target": targetVer,
+		"ts":     ts,
+		"sig":    sig,
+	})
+	req, _ := http.NewRequest(http.MethodPost, base+"/v1/admin/support/connect", bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 95 * time.Second}).Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var out struct {
+		Report string `json:"report"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", err
+	}
+	return out.Report, nil
 }
 
 func requestDiag(base, token, uuid string, priv ed25519.PrivateKey) (string, string, error) {

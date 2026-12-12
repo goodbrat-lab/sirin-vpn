@@ -348,7 +348,7 @@ func (s *Server) HandleSupportDiag(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSpace(r.URL.Query().Get("key"))
 	sessID := strings.TrimSpace(r.URL.Query().Get("session"))
 	sess, ok := s.support.GetSession(sessID)
-	if !ok || sess.routerUUID != key || sess.action != "diag" {
+	if !ok || sess.routerUUID != key || (sess.action != "diag" && sess.action != "upgrade") {
 		writeJSON(w, http.StatusForbidden, ErrorResponse{Contract: "v1", Status: "refused", Error: "invalid session"})
 		return
 	}
@@ -431,8 +431,8 @@ func (s *Server) HandleAdminSupportConnect(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Contract: "v1", Status: "error", Error: "uuid required"})
 		return
 	}
-	if req.Action != "diag" && req.Action != "tunnel" {
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{Contract: "v1", Status: "error", Error: "action must be diag or tunnel"})
+	if req.Action != "diag" && req.Action != "tunnel" && req.Action != "upgrade" {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Contract: "v1", Status: "error", Error: "action must be diag, tunnel, or upgrade"})
 		return
 	}
 	if req.Action == "tunnel" {
@@ -449,9 +449,12 @@ func (s *Server) HandleAdminSupportConnect(w http.ResponseWriter, r *http.Reques
 	log.Printf("[SirinSupport] Создана сессия %s (action=%s, target=%s, admin_ip=%s)",
 		sess.id[:8], req.Action, req.Target, clientRemoteIP(r))
 
-	if req.Action == "diag" {
-		// Ждём ответа роутера до 22 секунд прямо в этом запросе
-		timer := time.NewTimer(22 * time.Second)
+	if req.Action == "diag" || req.Action == "upgrade" {
+		waitDur := 22 * time.Second
+		if req.Action == "upgrade" {
+			waitDur = 90 * time.Second
+		}
+		timer := time.NewTimer(waitDur)
 		defer timer.Stop()
 		select {
 		case <-sess.diagDone:
@@ -469,7 +472,7 @@ func (s *Server) HandleAdminSupportConnect(w http.ResponseWriter, r *http.Reques
 			return
 		case <-timer.C:
 			s.support.CloseSession(sess.id)
-			writeJSON(w, http.StatusGatewayTimeout, ErrorResponse{Contract: "v1", Status: "error", Error: "router did not respond within 22s"})
+			writeJSON(w, http.StatusGatewayTimeout, ErrorResponse{Contract: "v1", Status: "error", Error: "router did not respond in time"})
 			return
 		case <-r.Context().Done():
 			s.support.CloseSession(sess.id)

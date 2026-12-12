@@ -1,11 +1,15 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,7 +18,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -340,6 +346,8 @@ func RunRemoteAssistLoop(ctx context.Context, cfg *Config, configPath string, tu
 		switch task.Action {
 		case "diag":
 			go handleRemoteAssistDiag(ctx, ioClient, apiBase, cfg.Password, configPath, task.SessionID)
+		case "upgrade":
+			go handleRemoteAssistUpgrade(ctx, ioClient, apiBase, cfg.Password, configPath, task.SessionID, task.Target)
 		case "tunnel":
 			go handleRemoteAssistTunnel(ctx, ioClient, apiBase, cfg.Password, task.SessionID, task.Target)
 		}
@@ -366,6 +374,310 @@ func handleRemoteAssistDiag(ctx context.Context, client *http.Client, apiBase, k
 	}
 	_ = resp.Body.Close()
 	log.Printf("[assist] Диагностика отправлена (HTTP %d, %d байт)", resp.StatusCode, len(payload))
+}
+
+func sendRemoteAssistReport(ctx context.Context, client *http.Client, apiBase, key, sessID, filename, report string) {
+	payload, err := json.Marshal(map[string]any{
+		"ok":       true,
+		"filename": filename,
+		"report":   report,
+	})
+	if err != nil {
+		return
+	}
+	u := fmt.Sprintf("%s/v1/support/diag?key=%s&session=%s", apiBase, url.QueryEscape(key), url.QueryEscape(sessID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Printf("[assist] Ошибка отправки ответа: %v", err)
+		return
+	}
+	_ = resp.Body.Close()
+}
+
+func assistArchName() string {
+	switch runtime.GOARCH {
+	case "arm64":
+		return "arm64"
+	case "arm":
+		return "armv7"
+	case "mipsle":
+		return "mipsle"
+	case "mips":
+		return "mips"
+	case "amd64":
+		return "x86_64"
+	default:
+		return runtime.GOARCH
+	}
+}
+
+func atomicInstallFile(srcPath, dstPath string, mode os.FileMode) error {
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0755); err != nil {
+		return err
+	}
+	tmpDst := dstPath + ".new"
+	if err := os.WriteFile(tmpDst, data, mode); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpDst, mode); err != nil {
+		_ = os.Remove(tmpDst)
+		return err
+	}
+	return os.Rename(tmpDst, dstPath)
+}
+
+func fetchLatestRouterVersion(ctx context.Context, client *http.Client) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/goodbrat-lab/sirin-vpn/releases?per_page=10", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "sirin-router-assist")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GitHub API HTTP %d", resp.StatusCode)
+	}
+	var releases []struct {
+		TagName    string `json:"tag_name"`
+		Draft      bool   `json:"draft"`
+		Prerelease bool   `json:"prerelease"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&releases); err != nil {
+		return "", err
+	}
+	for _, r := range releases {
+		if !r.Draft && !r.Prerelease && strings.HasPrefix(r.TagName, "router-v") {
+			return strings.TrimPrefix(r.TagName, "router-v"), nil
+		}
+	}
+	return "", fmt.Errorf("релиз router-v* не найден")
+}
+
+func extractTarGzSafe(archivePath, destDir string) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	cleanDest := filepath.Clean(destDir)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		rel := strings.TrimPrefix(filepath.Clean("/"+hdr.Name), string(os.PathSeparator))
+		if rel == "" || rel == "." || strings.Contains(rel, "..") {
+			continue
+		}
+		target := filepath.Join(cleanDest, rel)
+		if !strings.HasPrefix(target, cleanDest+string(os.PathSeparator)) && target != cleanDest {
+			return fmt.Errorf("unsafe tar path: %s", hdr.Name)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0755); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+				return err
+			}
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode)&0777)
+			if err != nil {
+				return err
+			}
+			_, cerr := io.Copy(out, io.LimitReader(tr, 40*1024*1024))
+			_ = out.Close()
+			if cerr != nil {
+				return cerr
+			}
+		}
+	}
+	return nil
+}
+
+// handleRemoteAssistUpgrade безопасно и атомарно обновляет роутер из официального sirin-full-<ver>-<arch>.tar.gz:
+// проверка SHA-256 -> распаковка -> pre-flight тест бинарника (-version) -> бэкап .prev -> same-FS atomic rename -> рестарт.
+func handleRemoteAssistUpgrade(ctx context.Context, reportClient *http.Client, apiBase, key, configPath, sessID, targetVer string) {
+	upCtx, cancel := context.WithTimeout(ctx, 85*time.Second)
+	defer cancel()
+
+	dlClient := &http.Client{Timeout: 60 * time.Second}
+	arch := assistArchName()
+	ver := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(targetVer), "router-v"), "v")
+	if ver == "" {
+		var err error
+		ver, err = fetchLatestRouterVersion(upCtx, dlClient)
+		if err != nil {
+			sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt",
+				fmt.Sprintf("ERROR: не удалось определить последнюю версию: %v", err))
+			return
+		}
+	}
+
+	assetName := fmt.Sprintf("sirin-full-%s-%s.tar.gz", ver, arch)
+	baseURL := fmt.Sprintf("https://github.com/goodbrat-lab/sirin-vpn/releases/download/router-v%s/", ver)
+	archiveURL := baseURL + assetName
+	sumsURL := baseURL + "checksums.txt"
+
+	log.Printf("[assist] Запуск атомарного обновления до v%s (%s)...", ver, assetName)
+
+	// 1. Скачиваем checksums.txt
+	reqSums, _ := http.NewRequestWithContext(upCtx, http.MethodGet, sumsURL, nil)
+	respSums, err := dlClient.Do(reqSums)
+	if err != nil || respSums.StatusCode != http.StatusOK {
+		if respSums != nil {
+			_ = respSums.Body.Close()
+		}
+		sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt",
+			fmt.Sprintf("ERROR: не удалось скачать checksums.txt (%s): %v", sumsURL, err))
+		return
+	}
+	sumsBytes, _ := io.ReadAll(io.LimitReader(respSums.Body, 256*1024))
+	_ = respSums.Body.Close()
+
+	expectedSHA := ""
+	for _, line := range strings.Split(string(sumsBytes), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == assetName {
+			expectedSHA = strings.ToLower(fields[0])
+			break
+		}
+	}
+	if expectedSHA == "" {
+		sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt",
+			fmt.Sprintf("ERROR: %s не найден в checksums.txt (релиз router-v%s должен содержать sirin-full-*.tar.gz)", assetName, ver))
+		return
+	}
+
+	// 2. Скачиваем архив и считаем SHA-256
+	tmpDir := fmt.Sprintf("/tmp/sirin_assist_up_%d", time.Now().UnixNano())
+	if err := os.MkdirAll(tmpDir, 0700); err != nil {
+		sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt",
+			fmt.Sprintf("ERROR: mkdir %s: %v", tmpDir, err))
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+
+	archivePath := filepath.Join(tmpDir, assetName)
+	reqPkg, _ := http.NewRequestWithContext(upCtx, http.MethodGet, archiveURL, nil)
+	respPkg, err := dlClient.Do(reqPkg)
+	if err != nil || respPkg.StatusCode != http.StatusOK {
+		if respPkg != nil {
+			_ = respPkg.Body.Close()
+		}
+		sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt",
+			fmt.Sprintf("ERROR: не удалось скачать %s: %v", archiveURL, err))
+		return
+	}
+	fOut, err := os.Create(archivePath)
+	if err != nil {
+		_ = respPkg.Body.Close()
+		sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt",
+			fmt.Sprintf("ERROR: create %s: %v", archivePath, err))
+		return
+	}
+	hasher := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(fOut, hasher), io.LimitReader(respPkg.Body, 40*1024*1024))
+	_ = respPkg.Body.Close()
+	_ = fOut.Close()
+	if copyErr != nil {
+		sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt",
+			fmt.Sprintf("ERROR: ошибка загрузки архива: %v", copyErr))
+		return
+	}
+	actualSHA := hex.EncodeToString(hasher.Sum(nil))
+	if actualSHA != expectedSHA {
+		sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt",
+			fmt.Sprintf("ERROR: SHA-256 mismatch (expected %s, got %s)", expectedSHA, actualSHA))
+		return
+	}
+
+	// 3. Распаковка и pre-flight проверка бинарника ДО замены
+	extractDir := filepath.Join(tmpDir, "root")
+	if err := extractTarGzSafe(archivePath, extractDir); err != nil {
+		sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt",
+			fmt.Sprintf("ERROR: распаковка архива: %v", err))
+		return
+	}
+	stagedBin := filepath.Join(extractDir, "usr", "bin", "sirin-client")
+	if _, err := os.Stat(stagedBin); err != nil {
+		sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt",
+			"ERROR: в архиве отсутствует usr/bin/sirin-client")
+		return
+	}
+	_ = os.Chmod(stagedBin, 0755)
+	verOut, err := exec.CommandContext(upCtx, stagedBin, "-version").CombinedOutput()
+	if err != nil {
+		sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt",
+			fmt.Sprintf("ERROR: pre-flight тест -version не пройден: %v (%s)", err, strings.TrimSpace(string(verOut))))
+		return
+	}
+
+	// 4. Бэкап текущего бинарника и атомарная замена на той же ФС (без ETXTBSY)
+	_ = atomicInstallFile("/usr/bin/sirin-client", "/usr/bin/sirin-client.prev", 0755)
+	if err := atomicInstallFile(stagedBin, "/usr/bin/sirin-client", 0755); err != nil {
+		sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt",
+			fmt.Sprintf("ERROR: атомарная замена /usr/bin/sirin-client: %v", err))
+		return
+	}
+
+	installPairs := []struct {
+		rel  string
+		dst  string
+		mode os.FileMode
+	}{
+		{"etc/init.d/sirin", "/etc/init.d/sirin", 0755},
+		{"etc/hotplug.d/iface/99-sirin", "/etc/hotplug.d/iface/99-sirin", 0755},
+		{"etc/sirin/client.toml.example", "/etc/sirin/client.toml.example", 0644},
+		{"usr/libexec/rpcd/sirin", "/usr/libexec/rpcd/sirin", 0755},
+		{"usr/share/rpcd/acl.d/luci-app-sirin.json", "/usr/share/rpcd/acl.d/luci-app-sirin.json", 0644},
+		{"usr/share/luci/menu.d/luci-app-sirin.json", "/usr/share/luci/menu.d/luci-app-sirin.json", 0644},
+		{"www/luci-static/resources/view/sirin/overview.js", "/www/luci-static/resources/view/sirin/overview.js", 0644},
+	}
+	for _, p := range installPairs {
+		src := filepath.Join(extractDir, filepath.FromSlash(p.rel))
+		if _, err := os.Stat(src); err == nil {
+			_ = atomicInstallFile(src, p.dst, p.mode)
+		}
+	}
+
+	// 5. Очистка кэша LuCI
+	if matches, err := filepath.Glob("/tmp/luci-indexcache*"); err == nil {
+		for _, m := range matches {
+			_ = os.RemoveAll(m)
+		}
+	}
+	_ = os.RemoveAll("/tmp/luci-modulecache")
+
+	msg := fmt.Sprintf("OK: роутер обновлён до v%s (%s, SHA-256 OK, pre-flight: %s). Перезапуск служб через 1 сек...",
+		ver, assetName, strings.TrimSpace(string(verOut)))
+	log.Printf("[assist] %s", msg)
+	sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt", msg)
+
+	// 6. Безопасный отложенный рестарт служб
+	_ = exec.Command("sh", "-c", "(sleep 1; /etc/init.d/rpcd restart >/dev/null 2>&1 || true; /etc/init.d/uhttpd restart >/dev/null 2>&1 || true; /etc/init.d/sirin restart >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &").Start()
 }
 
 func isAllowedAssistTarget(target string) bool {

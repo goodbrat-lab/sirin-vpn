@@ -1797,6 +1797,11 @@ download_file() {
 method_check_update() {
     pkg_mgr=$(detect_pkg_mgr)
     arch=$(detect_arch)
+    cur_ver=""
+    if [ -x /usr/bin/sirin-client ]; then
+        cur_ver=$(/usr/bin/sirin-client -version 2>/dev/null | sed -n 's/.*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n1)
+    fi
+    [ -z "$cur_ver" ] && cur_ver="$VERSION"
     
     api_url="https://api.github.com/repos/goodbrat-lab/sirin-vpn/releases?per_page=8"
     json_data=$(fetch_url "$api_url")
@@ -1839,16 +1844,20 @@ method_check_update() {
                 sub(/"$/, "", s)
 
                 is_match = 0
-                if (cur_pkg == "apk") {
-                    if (s ~ /\.apk$/ && s ~ ("sirin-full.*" cur_arch)) is_match = 1
-                } else {
-                    if (s ~ /\.ipk$/ && s ~ ("sirin-full.*" cur_arch)) is_match = 1
+                # Предпочитаем универсальный sirin-full-<ver>-<arch>.tar.gz (работает на OpenWrt 21..25.12+, opkg и apk v3)
+                if (s ~ /\.tar\.gz$/ && s ~ ("sirin-full-.*" cur_arch "\\.tar\\.gz$")) {
+                    is_match = 2
+                } else if (cur_pkg != "apk" && s ~ /\.ipk$/ && s ~ ("sirin-full.*" cur_arch)) {
+                    is_match = 1
                 }
 
-                if (is_match && asset_url == "" && (in_router_rel == 1 || (tag != "" && index(s, "/" tag "/") > 0))) {
-                    asset_url = s
-                    n = split(s, parts, "/")
-                    asset_name = parts[n]
+                if (is_match > 0 && (in_router_rel == 1 || (tag != "" && index(s, "/" tag "/") > 0))) {
+                    if (asset_url == "" || is_match > best_match) {
+                        best_match = is_match
+                        asset_url = s
+                        n = split(s, parts, "/")
+                        asset_name = parts[n]
+                    }
                 }
             }
         }
@@ -1878,11 +1887,7 @@ method_check_update() {
             fb_ver=$(echo "$raw_inst" | awk -F':-' '/^VERSION=\$\{VERSION:-/ {gsub(/\}/, "", $2); print $2; exit}')
             if [ -n "$fb_ver" ]; then
                 rel_tag="router-v${fb_ver}"
-                if [ "$pkg_mgr" = "apk" ]; then
-                    asset_name="sirin-full-${fb_ver}-r1-${arch}.apk"
-                else
-                    asset_name="sirin-full_${fb_ver}-1_${arch}.ipk"
-                fi
+                asset_name="sirin-full-${fb_ver}-${arch}.tar.gz"
                 asset_url="https://github.com/goodbrat-lab/sirin-vpn/releases/download/${rel_tag}/${asset_name}"
                 notes="Обновление Sirin Router ${rel_tag}"
             fi
@@ -1891,19 +1896,19 @@ method_check_update() {
 
     if [ -z "$rel_tag" ]; then
         printf '{"ok":false,"error":"Не удалось подключиться к GitHub (проверьте интернет или DNS)","current_version":"%s","pkg_mgr":"%s","arch":"%s"}\n' \
-            "$VERSION" "$pkg_mgr" "$arch"
+            "$cur_ver" "$pkg_mgr" "$arch"
         return
     fi
 
     latest_ver=$(echo "$rel_tag" | sed 's/^[a-zA-Z-]*//')
 
     update_avail=false
-    if is_version_newer "$VERSION" "$latest_ver"; then
+    if is_version_newer "$cur_ver" "$latest_ver"; then
         update_avail=true
     fi
 
     printf '{"ok":true,"update_available":%s,"current_version":"%s","latest_version":"%s","tag":"%s","pkg_mgr":"%s","arch":"%s","asset_name":"%s","asset_url":"%s","release_notes":"%s"}\n' \
-        "$update_avail" "$VERSION" "$latest_ver" "$rel_tag" "$pkg_mgr" "$arch" "$asset_name" "$asset_url" "$notes"
+        "$update_avail" "$cur_ver" "$latest_ver" "$rel_tag" "$pkg_mgr" "$arch" "$asset_name" "$asset_url" "$notes"
 }
 
 UPGRADE_STATUS_FILE="/tmp/sirin_upgrade.json"
@@ -1964,48 +1969,57 @@ run_upgrade_bg() {
 
     set_upgrade_status '{"state":"running","step":"Установка пакета..."}'
     install_out=""
-    ret=0
-    if [ "$pkg_mgr" = "apk" ]; then
-        install_out=$(apk add --allow-untrusted "$tmp_pkg" 2>&1)
-        ret=$?
-    else
-        install_out=$(opkg install --force-reinstall --force-architecture "$tmp_pkg" 2>&1)
-        ret=$?
-    fi
-
-    # Fallback для OpenWrt 25.x (apk v3 ADB) и нестандартных сборок: прямая распаковка архива
-    if [ $ret -ne 0 ]; then
-        extract_dir="/tmp/sirin_pkg_extract.$$"
-        rm -rf "$extract_dir"
-        mkdir -p "$extract_dir"
-        if tar -xzf "$tmp_pkg" -C "$extract_dir" 2>/dev/null; then
-            if [ -f "$extract_dir/data.tar.gz" ]; then
-                tar -xzf "$extract_dir/data.tar.gz" -C "$extract_dir" 2>/dev/null || true
-            fi
-            if [ -f "$extract_dir/usr/bin/sirin-client" ]; then
-                chmod +x "$extract_dir/usr/bin/sirin-client"
-                mv -f "$extract_dir/usr/bin/sirin-client" /usr/bin/sirin-client
-                [ -f "$extract_dir/etc/init.d/sirin" ] && chmod +x "$extract_dir/etc/init.d/sirin" && cp -f "$extract_dir/etc/init.d/sirin" /etc/init.d/sirin
-                [ -f "$extract_dir/etc/sirin/client.toml.example" ] && mkdir -p /etc/sirin && cp -f "$extract_dir/etc/sirin/client.toml.example" /etc/sirin/client.toml.example
-                [ -d "$extract_dir/usr/share" ] && cp -rf "$extract_dir/usr/share/"* /usr/share/ 2>/dev/null || true
-                [ -d "$extract_dir/www" ] && cp -rf "$extract_dir/www/"* /www/ 2>/dev/null || true
-                if [ -f "$extract_dir/usr/libexec/rpcd/sirin" ]; then
-                    chmod +x "$extract_dir/usr/libexec/rpcd/sirin"
-                    mv -f "$extract_dir/usr/libexec/rpcd/sirin" /usr/libexec/rpcd/sirin
+    ret=1
+    case "$asset_file" in
+        *.tar.gz)
+            # Универсальная атомарная установка из sirin-full-<ver>-<arch>.tar.gz (без проблем apk v2/v3 и ETXTBSY)
+            extract_dir="/tmp/sirin_pkg_extract.$$"
+            rm -rf "$extract_dir"
+            mkdir -p "$extract_dir"
+            if tar -xzf "$tmp_pkg" -C "$extract_dir" 2>/dev/null && [ -f "$extract_dir/usr/bin/sirin-client" ]; then
+                chmod 755 "$extract_dir/usr/bin/sirin-client"
+                if "$extract_dir/usr/bin/sirin-client" -version >/dev/null 2>&1; then
+                    [ -f /usr/bin/sirin-client ] && cp -f /usr/bin/sirin-client /usr/bin/sirin-client.prev 2>/dev/null || true
+                    if cp -f "$extract_dir/usr/bin/sirin-client" /usr/bin/sirin-client.new && chmod 755 /usr/bin/sirin-client.new && mv -f /usr/bin/sirin-client.new /usr/bin/sirin-client; then
+                        [ -f "$extract_dir/etc/init.d/sirin" ] && cp -f "$extract_dir/etc/init.d/sirin" /etc/init.d/sirin.new && chmod 755 /etc/init.d/sirin.new && mv -f /etc/init.d/sirin.new /etc/init.d/sirin
+                        [ -f "$extract_dir/etc/hotplug.d/iface/99-sirin" ] && mkdir -p /etc/hotplug.d/iface && cp -f "$extract_dir/etc/hotplug.d/iface/99-sirin" /etc/hotplug.d/iface/99-sirin && chmod 755 /etc/hotplug.d/iface/99-sirin
+                        [ -f "$extract_dir/etc/sirin/client.toml.example" ] && mkdir -p /etc/sirin && cp -f "$extract_dir/etc/sirin/client.toml.example" /etc/sirin/client.toml.example
+                        [ -d "$extract_dir/usr/share" ] && cp -rf "$extract_dir/usr/share/"* /usr/share/ 2>/dev/null || true
+                        [ -d "$extract_dir/www" ] && cp -rf "$extract_dir/www/"* /www/ 2>/dev/null || true
+                        if [ -f "$extract_dir/usr/libexec/rpcd/sirin" ]; then
+                            cp -f "$extract_dir/usr/libexec/rpcd/sirin" /usr/libexec/rpcd/sirin.new && chmod 755 /usr/libexec/rpcd/sirin.new && mv -f /usr/libexec/rpcd/sirin.new /usr/libexec/rpcd/sirin
+                        fi
+                        rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
+                        /etc/init.d/sirin enable 2>/dev/null || true
+                        ret=0
+                    else
+                        install_out="Не удалось атомарно обновить /usr/bin/sirin-client"
+                    fi
+                else
+                    install_out="Pre-flight проверка нового бинарника sirin-client -version не пройдена"
                 fi
-                rm -f /tmp/luci-indexcache /tmp/luci-modulecache/* 2>/dev/null || true
-                /etc/init.d/sirin enable 2>/dev/null || true
-                ret=0
+            else
+                install_out="Не удалось распаковать архив обновления sirin-full.tar.gz"
             fi
-        fi
-        rm -rf "$extract_dir"
-    fi
+            rm -rf "$extract_dir"
+            ;;
+        *)
+            if [ "$pkg_mgr" = "apk" ]; then
+                install_out=$(apk add --allow-untrusted "$tmp_pkg" 2>&1)
+                ret=$?
+            else
+                install_out=$(opkg install --force-reinstall --force-architecture "$tmp_pkg" 2>&1)
+                ret=$?
+            fi
+            rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
+            ;;
+    esac
 
     rm -f "$tmp_pkg"
 
     if [ $ret -eq 0 ]; then
         set_upgrade_status '{"state":"done","message":"Обновление успешно установлено, служба перезапущена"}'
-        ( sleep 1; /etc/init.d/rpcd reload >/dev/null 2>&1 || true; /etc/init.d/sirin restart >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 &
+        ( sleep 1; /etc/init.d/rpcd restart >/dev/null 2>&1 || true; /etc/init.d/uhttpd restart >/dev/null 2>&1 || true; /etc/init.d/sirin restart >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 &
     else
         clean_out=$(echo "$install_out" | tr '\r\n"\\`' '     ' | head -c 300)
         set_upgrade_status "$(printf '{"state":"error","error":"Ошибка установки: %s"}' "$clean_out")"

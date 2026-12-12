@@ -50,6 +50,36 @@ for bin in "$OUT"/sirin-client-*; do
         -C "$ROOT_DIR/configs" "client.toml.example" \
         -C "$ROOT_DIR" "configs/client.toml.example" \
         -C "$ROOT_DIR" "luci-app-sirin"
+
+    # Универсальный rootfs-архив для безопасного атомарного обновления (OpenWrt 21..25.12+, opkg и apk v3)
+    stage="$OUT/.stage-$arch"
+    rm -rf "$stage"
+    mkdir -p "$stage/usr/bin" \
+             "$stage/etc/init.d" \
+             "$stage/etc/hotplug.d/iface" \
+             "$stage/etc/sirin" \
+             "$stage/usr/libexec/rpcd" \
+             "$stage/usr/share/rpcd/acl.d" \
+             "$stage/usr/share/luci/menu.d" \
+             "$stage/www/luci-static/resources/view/sirin"
+    cp "$bin" "$stage/usr/bin/sirin-client"
+    chmod 755 "$stage/usr/bin/sirin-client"
+    tr -d '\r' < "$ROOT_DIR/init.d/sirin" > "$stage/etc/init.d/sirin"
+    chmod 755 "$stage/etc/init.d/sirin"
+    tr -d '\r' < "$ROOT_DIR/hotplug.d/99-sirin" > "$stage/etc/hotplug.d/iface/99-sirin"
+    chmod 755 "$stage/etc/hotplug.d/iface/99-sirin"
+    tr -d '\r' < "$ROOT_DIR/configs/client.toml.example" > "$stage/etc/sirin/client.toml.example"
+    chmod 644 "$stage/etc/sirin/client.toml.example"
+    tr -d '\r' < "$ROOT_DIR/luci-app-sirin/root/usr/libexec/rpcd/sirin" > "$stage/usr/libexec/rpcd/sirin"
+    chmod 755 "$stage/usr/libexec/rpcd/sirin"
+    tr -d '\r' < "$ROOT_DIR/luci-app-sirin/root/usr/share/rpcd/acl.d/luci-app-sirin.json" > "$stage/usr/share/rpcd/acl.d/luci-app-sirin.json"
+    chmod 644 "$stage/usr/share/rpcd/acl.d/luci-app-sirin.json"
+    tr -d '\r' < "$ROOT_DIR/luci-app-sirin/root/usr/share/luci/menu.d/luci-app-sirin.json" > "$stage/usr/share/luci/menu.d/luci-app-sirin.json"
+    chmod 644 "$stage/usr/share/luci/menu.d/luci-app-sirin.json"
+    tr -d '\r' < "$ROOT_DIR/luci-app-sirin/htdocs/luci-static/resources/view/sirin/overview.js" > "$stage/www/luci-static/resources/view/sirin/overview.js"
+    chmod 644 "$stage/www/luci-static/resources/view/sirin/overview.js"
+    tar -czf "$OUT/sirin-full-$VERSION-$arch.tar.gz" -C "$stage" .
+    rm -rf "$stage"
 done
 
 echo ""
