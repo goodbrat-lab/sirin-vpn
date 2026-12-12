@@ -1042,12 +1042,12 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 	b.WriteString("    chain forward {\n")
 	b.WriteString("        type filter hook forward priority 0; policy accept;\n")
 	if opsecOpts.BlockDoT {
-		b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 tcp dport 853 reject\n", lanIface))
-		b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 udp dport 853 reject\n", lanIface))
+		b.WriteString(fmt.Sprintf("        iifname \"%s\" ip6 daddr ::/0 tcp dport 853 reject\n", lanIface))
+		b.WriteString(fmt.Sprintf("        iifname \"%s\" ip6 daddr ::/0 udp dport 853 reject\n", lanIface))
 	}
 	if opsecOpts.InterceptDNS {
-		b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 tcp dport 53 reject\n", lanIface))
-		b.WriteString(fmt.Sprintf("        iifname \"%s\" meta nfproto ipv6 udp dport 53 reject\n", lanIface))
+		b.WriteString(fmt.Sprintf("        iifname \"%s\" ip6 daddr ::/0 tcp dport 53 reject\n", lanIface))
+		b.WriteString(fmt.Sprintf("        iifname \"%s\" ip6 daddr ::/0 udp dport 53 reject\n", lanIface))
 	}
 	// VPN-туннель sirin0 работает только по IPv4: мгновенно отклоняем внешний IPv6 из LAN,
 	// чтобы YouTube, Instagram и Google/Antigravity не утекали в WAN по IPv6 (под ТСПУ),
@@ -1229,7 +1229,8 @@ func getWanHostRoutes(wanIface string) []string {
 
 // applyKillSwitchNftables создаёт таблицу inet sirin_killswitch для блокировки утечек в WAN.
 func applyKillSwitchNftables(lanIface, wanIface, mode string, allowedDest []string) error {
-	rules := generateKillSwitchNftablesRules(lanIface, wanIface, mode, allowedDest)
+	rules := "table inet sirin_killswitch {}\nflush table inet sirin_killswitch\n" +
+		generateKillSwitchNftablesRules(lanIface, wanIface, mode, allowedDest)
 
 	cmd := exec.Command("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(rules)
@@ -1274,8 +1275,11 @@ func generateKillSwitchNftablesRules(lanIface, wanIface, mode string, allowedDes
 	b.WriteString("        type filter hook forward priority 10; policy accept;\n")
 	b.WriteString(fmt.Sprintf("        iifname != \"%s\" accept\n", lanIface))
 	b.WriteString(fmt.Sprintf("        oifname != \"%s\" accept\n", wanIface))
-	// Блокируем IPv6-утечки LAN -> WAN, так как туннель sirin0 работает только по IPv4
-	b.WriteString("        meta nfproto ipv6 meta l4proto tcp reject with tcp reset\n")
+	// Блокируем IPv6-утечки LAN -> WAN, так как туннель sirin0 работает только по IPv4.
+	// ВАЖНО: в nftables (Linux 6.12 / OpenWrt 25.12) правило "meta nfproto ipv6 meta l4proto tcp reject with tcp reset"
+	// оптимизируется ядром с потерей "meta nfproto ipv6", что убивает весь IPv4 TCP в WAN (RuDirect/AntiDPI)!
+	// TCP RST для IPv6 уже отправляет таблица inet sirin_opsec (priority 0) через явный "ip6 daddr != ...",
+	// поэтому в Kill Switch (priority 10) достаточно чистого "meta nfproto ipv6 drop".
 	b.WriteString("        meta nfproto ipv6 drop\n")
 	if len(validDest) > 0 {
 		b.WriteString("        ip daddr @allowed_dest accept\n")
