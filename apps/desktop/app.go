@@ -757,7 +757,7 @@ func resolveDesktopVLESSUUID(entryUUID string) string {
 	if u := strings.TrimSpace(os.Getenv("SIRIN_VLESS_UUID")); u != "" {
 		return u
 	}
-	return "00000000-0000-0000-0000-000000000000"
+	return "5f26ebc3-6eb0-45fb-a490-c8c92b86b644"
 }
 
 func fetchParams(ctx context.Context, key string, deadDropURLs []string, deadDropPubKey string, logFn func(string, string)) (*ParamsResponse, string, error) {

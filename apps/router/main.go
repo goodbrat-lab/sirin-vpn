@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -119,6 +120,7 @@ func main() {
 
 	protector := newProtector(wan.iface, wan.gw)
 
+	var usedStream atomic.Bool
 	desktopCfg := desktop.Config{
 		Gateway:   gateway,
 		Password:  cfg.Password,
@@ -128,6 +130,10 @@ func main() {
 		TunnelDNS: desktop.DefaultTunnelDNS,
 		ClampMSS:  true,
 		LogFunc: func(line string) {
+			low := strings.ToLower(line)
+			if strings.Contains(low, "vless+reality поднят") || strings.Contains(low, "xhttp") && strings.Contains(low, "поднят") {
+				usedStream.Store(true)
+			}
 			log.Printf("[engine] %s", line)
 		},
 	}
@@ -441,6 +447,10 @@ func main() {
 			case "stopped":
 				tunnelReady.Store(false)
 				log.Printf("[engine] Завершено: %s", ev.Reason)
+				lowReason := strings.ToLower(ev.Reason)
+				if !usedStream.Load() && (strings.Contains(lowReason, "канал молчит") || strings.Contains(lowReason, "silence")) {
+					markUDPDemoted(ev.Reason)
+				}
 				stopDnsExtensions()
 				routeMu.Lock()
 				cleanupRouting(cfg, tun, serverHosts, curWan)

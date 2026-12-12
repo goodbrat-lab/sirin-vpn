@@ -18,6 +18,12 @@ import (
 	"sirin/engine"
 )
 
+const (
+	defaultVlessUUID  = "5f26ebc3-6eb0-45fb-a490-c8c92b86b644"
+	udpDemoteFlagPath = "/tmp/sirin_udp_demoted"
+	udpDemoteTTL      = 30 * time.Minute
+)
+
 func resolveVLESSUUID(entryUUID string) string {
 	if u := strings.TrimSpace(entryUUID); u != "" {
 		return u
@@ -25,7 +31,24 @@ func resolveVLESSUUID(entryUUID string) string {
 	if u := strings.TrimSpace(os.Getenv("SIRIN_VLESS_UUID")); u != "" {
 		return u
 	}
-	return "00000000-0000-0000-0000-000000000000"
+	return defaultVlessUUID
+}
+
+func markUDPDemoted(reason string) {
+	_ = os.WriteFile(udpDemoteFlagPath, []byte(fmt.Sprintf("%s %s\n", time.Now().UTC().Format(time.RFC3339), reason)), 0600)
+	log.Printf("[ladder] UDP-транспорт временно понижен на %s (причина: %s) -> переключение на VLESS/XHTTP", udpDemoteTTL, reason)
+}
+
+func isUDPDemoted() bool {
+	info, err := os.Stat(udpDemoteFlagPath)
+	if err != nil {
+		return false
+	}
+	if time.Since(info.ModTime()) >= udpDemoteTTL {
+		_ = os.Remove(udpDemoteFlagPath)
+		return false
+	}
+	return true
 }
 
 func parseDeadDropPublicKey(raw string) ed25519.PublicKey {
@@ -277,12 +300,28 @@ func buildFromParams(resp *ParamsResponse, fallbackGw string, wlCfg WhitelistFal
 	}
 
 	hasEntries := false
+	hasStreamEntry := false
+	for _, entry := range resp.Entries {
+		tr := strings.ToLower(entry.Transport)
+		if tr == "vless" || tr == "xhttp" {
+			hasStreamEntry = true
+			break
+		}
+	}
+	skipUDP := isUDPDemoted() && hasStreamEntry
+	if skipUDP {
+		log.Printf("[ladder] Активно временное понижение UDP (обход блокировки UDP ТСПУ) -> приоритет VLESS/XHTTP")
+	}
+
 	for _, entry := range resp.Entries {
 		if entry.Host != "" {
 			hosts = append(hosts, entry.Host)
 		}
 		switch strings.ToLower(entry.Transport) {
 		case "udp", "":
+			if skipUDP {
+				continue
+			}
 			ladder.AddDirect(entry.ID, entry.Host, int32(entry.Port), entry.DTLS)
 			hasEntries = true
 		case "vless":
@@ -439,12 +478,28 @@ func buildFromStatic(entries []LadderEntry, fallbackGw string, wlCfg WhitelistFa
 	}
 
 	hasEntries := false
+	hasStreamEntry := false
+	for _, entry := range entries {
+		tr := strings.ToLower(entry.Transport)
+		if tr == "vless" || tr == "xhttp" {
+			hasStreamEntry = true
+			break
+		}
+	}
+	skipUDP := isUDPDemoted() && hasStreamEntry
+	if skipUDP {
+		log.Printf("[ladder] Активно временное понижение UDP (обход блокировки UDP ТСПУ) -> приоритет VLESS/XHTTP")
+	}
+
 	for _, entry := range entries {
 		if entry.Host != "" {
 			hosts = append(hosts, entry.Host)
 		}
 		switch strings.ToLower(entry.Transport) {
 		case "udp", "":
+			if skipUDP {
+				continue
+			}
 			ladder.AddDirect(entry.Name, entry.Host, int32(entry.Port), entry.DTLS)
 			hasEntries = true
 		case "vless":
