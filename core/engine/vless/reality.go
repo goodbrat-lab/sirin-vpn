@@ -7,6 +7,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/x509"
@@ -15,6 +16,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -50,8 +54,70 @@ var DefaultRealitySNIs = []string{
 	"www.samsung.com",
 }
 
-// Dial выполняет TCP-соединение и TLS 1.3 рукопожатие по протоколу Reality с маскировкой под Chrome.
-// Если SNIList не пустой — пробует каждый SNI по очереди.
+var (
+	lastGoodSNIMu sync.Mutex
+	lastGoodSNI   = map[string]string{} // serverHost:port -> последний успешный SNI
+)
+
+// selectUTLSClientHelloID подбирает uTLS ClientHelloID по cfg.Fingerprint.
+// Поддерживает "chrome" (по умолчанию), "firefox", "edge", "safari", "random" (ротация с учётом ОС).
+func selectUTLSClientHelloID(fingerprint string) utls.ClientHelloID {
+	switch strings.ToLower(strings.TrimSpace(fingerprint)) {
+	case "firefox":
+		return utls.HelloFirefox_Auto
+	case "edge":
+		return utls.HelloEdge_Auto
+	case "safari":
+		return utls.HelloSafari_Auto
+	case "random", "rotate":
+		pool := []utls.ClientHelloID{
+			utls.HelloChrome_Auto,
+			utls.HelloFirefox_Auto,
+			utls.HelloEdge_Auto,
+		}
+		if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+			pool = append(pool, utls.HelloSafari_Auto)
+		}
+		var b [1]byte
+		_, _ = rand.Read(b[:])
+		return pool[int(b[0])%len(pool)]
+	default:
+		return utls.HelloChrome_Auto
+	}
+}
+
+// buildOrderedSNIList формирует порядок перебора SNI:
+// 1) первым ставится последний успешный SNI для этого сервера (минимум задержки и стабильность сессии),
+// 2) остальные SNI перемешиваются (shuffle), чтобы клиенты не били в один статический SNI.
+func buildOrderedSNIList(serverKey string, base []string) []string {
+	if len(base) <= 1 {
+		return base
+	}
+	lastGoodSNIMu.Lock()
+	sticky := lastGoodSNI[serverKey]
+	lastGoodSNIMu.Unlock()
+
+	out := make([]string, 0, len(base))
+	rest := make([]string, 0, len(base))
+	for _, s := range base {
+		if sticky != "" && s == sticky {
+			out = append(out, s)
+		} else {
+			rest = append(rest, s)
+		}
+	}
+	// Fisher-Yates shuffle для оставшихся SNI
+	for i := len(rest) - 1; i > 0; i-- {
+		var b [1]byte
+		_, _ = rand.Read(b[:])
+		j := int(b[0]) % (i + 1)
+		rest[i], rest[j] = rest[j], rest[i]
+	}
+	return append(out, rest...)
+}
+
+// Dial выполняет TCP-соединение и TLS 1.3 рукопожатие по протоколу Reality с uTLS-маскировкой.
+// Если SNIList не пустой — начинает с последнего рабочего SNI, затем перебирает остальные в перемешанном порядке.
 func Dial(ctx context.Context, cfg *RealityConfig) (net.Conn, error) {
 	snis := cfg.SNIList
 	if len(snis) == 0 {
@@ -61,6 +127,8 @@ func Dial(ctx context.Context, cfg *RealityConfig) (net.Conn, error) {
 			snis = DefaultRealitySNIs
 		}
 	}
+	serverKey := net.JoinHostPort(cfg.ServerHost, fmt.Sprintf("%d", cfg.ServerPort))
+	orderedSNIs := buildOrderedSNIList(serverKey, snis)
 
 	logf := cfg.Logf
 	if logf == nil {
@@ -70,7 +138,7 @@ func Dial(ctx context.Context, cfg *RealityConfig) (net.Conn, error) {
 	const perSNITimeout = 2500 * time.Millisecond
 
 	var lastErr error
-	for _, sni := range snis {
+	for _, sni := range orderedSNIs {
 		if ctx.Err() != nil {
 			if lastErr == nil {
 				lastErr = ctx.Err()
@@ -80,7 +148,7 @@ func Dial(ctx context.Context, cfg *RealityConfig) (net.Conn, error) {
 		logf("[engine] vless: trying SNI %s", sni)
 		attemptCtx := ctx
 		var cancel context.CancelFunc
-		if len(snis) > 1 {
+		if len(orderedSNIs) > 1 {
 			attemptCtx, cancel = context.WithTimeout(ctx, perSNITimeout)
 		}
 		conn, err := dialOne(attemptCtx, cfg, sni)
@@ -88,7 +156,10 @@ func Dial(ctx context.Context, cfg *RealityConfig) (net.Conn, error) {
 			cancel()
 		}
 		if err == nil {
-			logf("[engine] vless: handshake OK")
+			lastGoodSNIMu.Lock()
+			lastGoodSNI[serverKey] = sni
+			lastGoodSNIMu.Unlock()
+			logf("[engine] vless: handshake OK (sni=%s)", sni)
 			return conn, nil
 		}
 		logf("[engine] vless: handshake failed (%v)", err)
@@ -126,7 +197,7 @@ func dialOne(ctx context.Context, cfg *RealityConfig, sni string) (net.Conn, err
 		SessionTicketsDisabled: true,
 	}
 
-	uConn := utls.UClient(rawConn, tlsConfig, utls.HelloChrome_Auto)
+	uConn := utls.UClient(rawConn, tlsConfig, selectUTLSClientHelloID(cfg.Fingerprint))
 	if err := uConn.BuildHandshakeState(); err != nil {
 		rawConn.Close()
 		return nil, fmt.Errorf("build handshake state: %w", err)

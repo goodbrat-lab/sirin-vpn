@@ -208,3 +208,15 @@ check_interval_hours = 12
 window_start = "03:00"
 window_end = "05:00"
 jitter_minutes = 30
+
+# Пример: YouTube без рекламы (WARP Manager / Psiphon Auto Pin Manager в YouTube Mode на VPS 10.77.77.1:40001)
+# При падении SOCKS5 автоматически срабатывает fallback = "vpn" (fail-open на основной IP VPS),
+# а Antigravity / googleapis.com / остальной трафик вообще не затрагиваются:
+# [service_proxy]
+# enabled = true
+# services = ["youtube"]
+# type = "socks5"
+# host = "10.77.77.1"
+# port = 40001
+# via = "vpn"
+# fallback = "vpn"

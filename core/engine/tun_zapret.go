@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -315,6 +316,36 @@ func buildDNSEmptyAAAAResponse(query []byte) []byte {
 	binary.BigEndian.PutUint16(resp[8:10], 0)
 	binary.BigEndian.PutUint16(resp[10:12], 0)
 	return resp
+}
+
+// buildDNSRCodeResponse строит RFC-совместимый DNS-ответ с заданным RCODE (например, 3=NXDOMAIN, 2=SERVFAIL)
+// и пустой секцией ответов, корректно обрезая EDNS0 OPT при ARCOUNT=0.
+func buildDNSRCodeResponse(query []byte, rcode byte) []byte {
+	resp := buildDNSEmptyAAAAResponse(query)
+	if len(resp) < 12 {
+		return nil
+	}
+	resp[3] = (resp[3] & 0xF0) | (rcode & 0x0F)
+	return resp
+}
+
+// isGeoTelemetryDomain определяет узкий список доменов локационных гео-зондов и телеметрии ОС (GeoGuard).
+// Никогда не затрагивает googleapis.com, gstatic.com, msftconnecttest.com и рабочие/локальные домены.
+func isGeoTelemetryDomain(qname string) bool {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(qname), "."))
+	if d == "" {
+		return false
+	}
+	switch d {
+	case "inference.location.live.net",
+		"geo-prod.do.dsp.mp.microsoft.com",
+		"location.services.mozilla.com",
+		"vortex.data.microsoft.com",
+		"settings-win.data.microsoft.com",
+		"watson.telemetry.microsoft.com":
+		return true
+	}
+	return false
 }
 
 // dnsQueryType извлекает тип запроса (QTYPE) из DNS-пакета (первый вопрос).
@@ -1034,19 +1065,39 @@ func (tz *tunZapret) handleOutboundDNS(srcIP [4]byte, srcPort uint16, dstIP [4]b
 		return
 	}
 
-	// СОГЛАСОВАННЫЙ GEO-DNS: для гео-заблокированных доменов (ChatGPT, Claude, PSN и др.),
-	// которым критичен зарубежный Geo-DNS, отправляем DNS-запрос через туннель, если он уже активен
-	// (или пробуждаем для строго гео-заблокированных). Для ForceVPN-доменов (YouTube / GoogleVideo)
-	// ВСЕГДА разрешаем через локальный DoH + dnsParseARecords ниже, чтобы гарантированно перехватить
-	// и зарегистрировать все IPv4 CDN в RecordDNSResolvedIPs до первого TCP SYN!
+	// СОГЛАСОВАННЫЙ GEO-DNS + GEOGUARD:
+	// 1) При активном VPN отсекаем узкий список гео-телеметрии ОС (GeoGuard -> NXDOMAIN).
+	// 2) Для гео-заблокированных доменов (ChatGPT, Claude, PSN и др.), которым критичен зарубежный Geo-DNS,
+	//    дожидаемся подъёма VPN (до 3с) и отправляем запрос через туннель без гонки DNS.
+	//    Для ForceVPN-доменов (YouTube / GoogleVideo) по-прежнему используем локальный DoH + DNS IP Snooping.
 	if qname := dnsQueryName(query); qname != "" {
+		if tz.s.hasActiveUpstream() && isGeoTelemetryDomain(qname) {
+			if nx := buildDNSRCodeResponse(query, 3); nx != nil { // NXDOMAIN
+				if pkt := buildUDPIPv4Packet(dstIP, dstPort, srcIP, srcPort, nx); pkt != nil {
+					_ = tz.writeTun(pkt)
+				}
+			}
+			return
+		}
 		if zapret.IsGeoBlockedSNI(qname) && !zapret.IsForceVPNDomain(qname) && len(origPkt) >= 28 && tz.s.lazyMode && tz.s.lazyLadder != nil {
+			if !tz.s.hasActiveUpstream() {
+				// Ждём подъёма туннеля до 3с, чтобы избежать гонки DNS и утечки локального GeoDNS
+				doneCh := make(chan struct{})
+				go func() {
+					_ = tz.s.ensureUpstream()
+					close(doneCh)
+				}()
+				select {
+				case <-doneCh:
+				case <-time.After(3 * time.Second):
+				case <-tz.s.ctx.Done():
+					return
+				}
+			}
 			if tz.s.hasActiveUpstream() {
 				if werr := tz.s.writeRawToUpstream(origPkt); werr == nil {
 					return
 				}
-			} else {
-				go func() { _ = tz.s.ensureUpstream() }()
 			}
 		}
 	}
@@ -1135,9 +1186,12 @@ func (tz *tunZapret) serveInterceptedTCP(clientConn *tunTCPConn) {
 	}
 	clientHello := initBuf[:n]
 
+	// Быстрый SYN-таймаут 2.0с (RedAtlas / Fastly blackhole-IP защита):
+	// достаточно для мобильного LTE без ложных срабатываний, но устраняет 15–60с зависания на мёртвых CDN IP (pypi.org).
+	const fastSynTimeout = 2000 * time.Millisecond
 	wanDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		d := &net.Dialer{
-			Timeout:   3 * time.Second,
+			Timeout:   fastSynTimeout,
 			KeepAlive: 30 * time.Second,
 			Control:   protectControl(tz.s.prot, tz.s.logf, "zapret2-wan"),
 		}

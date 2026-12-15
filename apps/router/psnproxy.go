@@ -136,6 +136,20 @@ var ServiceProxyDefaultPresets = map[string]struct {
 		},
 		Excludes: []string{},
 	},
+	// Пресет YouTube Ad-Free (Link Of Freedom: WARP Manager / Psiphon Auto Pin Manager в YouTube Mode на VPS 10.77.77.1:40001).
+	// Строго НЕ включает googleapis.com целиком, чтобы не затрагивать Antigravity / Google API.
+	"youtube": {
+		Domains: []string{
+			"youtube.com",
+			"googlevideo.com",
+			"ytimg.com",
+			"youtu.be",
+			"ggpht.com",
+			"youtubei.googleapis.com",
+			"wide-youtube.l.google.com",
+		},
+		Excludes: []string{},
+	},
 }
 
 // ServiceProxyConfig — универсальная конфигурация секции [service_proxy] в client.toml.

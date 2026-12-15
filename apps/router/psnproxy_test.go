@@ -313,3 +313,27 @@ func TestUpstreamHTTPConnect(t *testing.T) {
 		t.Fatalf("ожидалась ошибка 407, получено %v", err)
 	}
 }
+
+func TestServiceProxy_YouTubeAdFreePreset(t *testing.T) {
+	preset, ok := ServiceProxyDefaultPresets["youtube"]
+	if !ok {
+		t.Fatalf("expected youtube preset in ServiceProxyDefaultPresets")
+	}
+	hasYT := false
+	hasGV := false
+	for _, d := range preset.Domains {
+		if d == "youtube.com" {
+			hasYT = true
+		}
+		if d == "googlevideo.com" {
+			hasGV = true
+		}
+		// Критично для Antigravity: googleapis.com целиком НЕ должен попадать в youtube-прокси!
+		if d == "googleapis.com" {
+			t.Fatalf("youtube preset must NOT include broad googleapis.com")
+		}
+	}
+	if !hasYT || !hasGV {
+		t.Fatalf("expected youtube.com and googlevideo.com in youtube preset, got %v", preset.Domains)
+	}
+}

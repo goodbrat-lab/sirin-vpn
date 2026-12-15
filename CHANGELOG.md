@@ -1,5 +1,13 @@
 # Changelog
 
+## [v2.3.10 / router-v2.3.10 / desktop-v2.3.10] - 2026-12-15
+
+### Added & Improved
+- **VLESS Reality (`core/engine/vless/reality.go`)**: sticky-кэш последнего рабочего SNI с перемешиванием (shuffle) остальных доменов пула и ротацией `uTLS` fingerprint (`chrome`, `firefox`, `edge`, `safari`, `random`).
+- **VLESS XHTTP (`core/engine/vless/xhttp.go`)**: динамический рандомизированный `x_padding` вместо статической сигнатуры и опциональный режим `packet-up` для CDN/TurboFlare (`MaxConcurrency`, `MaxEachPostBytes`, `MinPostsIntervalMs`).
+- **Анти-таймауты CDN, DNS-гонка и GeoGuard (`core/engine/tun_zapret.go`)**: быстрый SYN-таймаут `2.0s` против «чёрных дыр» CDN (Fastly/`pypi.org`), синхронное ожидание подъёма VPN до `3s` при DNS-запросах для `GeoBlockedDomains` и узкий фильтр `geoguard` (`NXDOMAIN` при активном VPN без затрагивания `googleapis.com` и `msftconnecttest.com`).
+- **YouTube Ad-Free (`apps/router/psnproxy.go`)**: добавлен пресет `"youtube"` в `ServiceProxy` (`youtube.com`, `googlevideo.com`, `ytimg.com`, `youtu.be`, `ggpht.com`, `youtubei.googleapis.com` без широкого `googleapis.com`) с безопасным `fallback = "vpn"`.
+
 ## [v2.3.2 / android-v2.3.2] - 2026-12-04
 
 ### Fixed

@@ -178,3 +178,26 @@ func TestXHTTPBrowserHeadersForOS(t *testing.T) {
 		}
 	}
 }
+
+func TestXHTTPPacketUpLimitsAndRandomPadding(t *testing.T) {
+	p1 := randomXPadding()
+	p2 := randomXPadding()
+	if len(p1) < 64 || len(p2) < 64 {
+		t.Fatalf("expected randomXPadding len >= 64, got %d and %d", len(p1), len(p2))
+	}
+	if p1 == p2 {
+		t.Fatalf("expected distinct randomXPadding values, got identical %q", p1)
+	}
+	if strings.Contains(p1, "XXXXXXXX") {
+		t.Fatalf("randomXPadding must not contain static XXXXXXXX pattern")
+	}
+
+	conc, postBytes, interval := normalizedPacketUpLimits(&XHTTPConfig{})
+	if conc != 4 || postBytes != 512*1024 || interval.Milliseconds() != 25 {
+		t.Fatalf("unexpected default packet-up limits: conc=%d bytes=%d interval=%v", conc, postBytes, interval)
+	}
+	conc2, _, _ := normalizedPacketUpLimits(&XHTTPConfig{MaxConcurrency: 100})
+	if conc2 != 16 {
+		t.Fatalf("expected MaxConcurrency capped at 16, got %d", conc2)
+	}
+}

@@ -99,3 +99,26 @@ func TestChainedClient_FailClosed(t *testing.T) {
 		t.Fatalf("expected chain fail-closed error wrapping chainErr, got: %v", err)
 	}
 }
+
+func TestBuildOrderedSNIList_StickyFirst(t *testing.T) {
+	serverKey := "198.51.100.10:443"
+	lastGoodSNIMu.Lock()
+	lastGoodSNI[serverKey] = "www.ikea.com"
+	lastGoodSNIMu.Unlock()
+
+	ordered := buildOrderedSNIList(serverKey, DefaultRealitySNIs)
+	if len(ordered) != len(DefaultRealitySNIs) {
+		t.Fatalf("expected %d SNIs, got %d", len(DefaultRealitySNIs), len(ordered))
+	}
+	if ordered[0] != "www.ikea.com" {
+		t.Fatalf("expected sticky last-good SNI www.ikea.com first, got %s", ordered[0])
+	}
+
+	// Verify uTLS fingerprint selection does not panic and returns valid ClientHelloIDs
+	for _, fp := range []string{"", "chrome", "firefox", "edge", "safari", "random"} {
+		id := selectUTLSClientHelloID(fp)
+		if id.Client == "" {
+			t.Fatalf("empty ClientHelloID for fingerprint %q", fp)
+		}
+	}
+}

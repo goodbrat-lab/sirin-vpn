@@ -393,3 +393,40 @@ func TestUDPFlowEvictionAndFailClosed(t *testing.T) {
 		t.Fatalf("expected flow k2 for targetIP to be purged")
 	}
 }
+
+func TestGeoTelemetryDomainAndNXDomainResponse(t *testing.T) {
+	for _, blocked := range []string{
+		"inference.location.live.net",
+		"geo-prod.do.dsp.mp.microsoft.com.",
+		"location.services.mozilla.com",
+		"vortex.data.microsoft.com",
+	} {
+		if !isGeoTelemetryDomain(blocked) {
+			t.Fatalf("expected %q to match GeoGuard telemetry list", blocked)
+		}
+	}
+	// Критично: системные проверки сети и Antigravity/Google API никогда не должны блокироваться!
+	for _, safe := range []string{
+		"googleapis.com",
+		"generativelanguage.googleapis.com",
+		"gstatic.com",
+		"msftconnecttest.com",
+		"www.msftconnecttest.com",
+		"github.com",
+	} {
+		if isGeoTelemetryDomain(safe) {
+			t.Fatalf("critical domain %q must NOT be blocked by GeoGuard telemetry list", safe)
+		}
+	}
+
+	// Проверяем корректность RCODE=3 (NXDOMAIN)
+	query := make([]byte, 24)
+	query[0], query[1] = 0x12, 0x34 // TXID
+	query[2] = 0x01                 // RD=1
+	query[5] = 1                    // QDCOUNT=1
+	copy(query[12:], []byte{4, 't', 'e', 's', 't', 0, 0, 1, 0, 1})
+	resp := buildDNSRCodeResponse(query, 3)
+	if len(resp) < 12 || resp[3]&0x0F != 3 {
+		t.Fatalf("expected NXDOMAIN (RCODE=3), got resp=%x", resp)
+	}
+}
