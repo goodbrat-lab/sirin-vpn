@@ -56,6 +56,14 @@ object SplitTunnel {
     private const val K_MODE = "mode"
     private const val K_PACKAGES = "packages"
 
+    /**
+     * Локальные прокси-шлюзы, которые всегда идут мимо туннеля в режиме BYPASS,
+     * чтобы не создавать двойную инкапсуляцию (VPN поверх MTProto-прокси).
+     */
+    private val ALWAYS_BYPASS_APPS = setOf(
+        "com.tgproxy.autoswitch", // TG Proxy AutoSwitch (MTProto-шлюз)
+    )
+
     private var appCtx: Context? = null
     private var loaded = false
 
@@ -251,6 +259,13 @@ object SplitTunnel {
             // мимо, если человек не выбрал их сам.
             val ru = RuDirect.installedApps(ctx).filter { it != self && it !in alive }
             for (p in ru) addDisallowed(builder, p, ctx)
+            val bypassExtra = ALWAYS_BYPASS_APPS.filter {
+                it != self && it !in alive && it !in ru && installed(ctx, it)
+            }
+            for (p in bypassExtra) addDisallowed(builder, p, ctx)
+            if (bypassExtra.isNotEmpty()) {
+                TunnelLog.add("локальные прокси-шлюзы мимо туннеля: ${bypassExtra.joinToString()}")
+            }
             TunnelLog.add("российских приложений мимо туннеля: ${ru.size}")
             TunnelLog.add(
                 if (alive.isEmpty()) "раздельный туннель: мимо не идёт ничего, кроме российских"
