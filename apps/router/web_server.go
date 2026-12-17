@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ const DefaultWebUIPort = 8090
 type WebUIServer struct {
 	configPath  string
 	port        int
+	startedAt   time.Time
 	getSmartDNS func() *SmartDNSServer
 	srv         *http.Server
 }
@@ -34,6 +36,7 @@ func NewWebUIServer(configPath string, port int, getSmartDNS func() *SmartDNSSer
 	return &WebUIServer{
 		configPath:  configPath,
 		port:        port,
+		startedAt:   time.Now(),
 		getSmartDNS: getSmartDNS,
 	}
 }
@@ -96,7 +99,21 @@ func (w *WebUIServer) handleIndex(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *WebUIServer) handleStatus(rw http.ResponseWriter, r *http.Request) {
-	writeWebJSON(rw, http.StatusOK, rpcStatus(w.configPath))
+	st := rpcStatus(w.configPath)
+	// WebUIServer работает внутри самого процесса sirin-client, а rpcStatus пропускает os.Getpid()
+	// (рассчитан на внешний вызов `sirin-client rpc status`), поэтому дополняем статус текущим процессом.
+	if running, _ := st["running"].(bool); !running {
+		st["running"] = true
+		st["pid"] = os.Getpid()
+		st["uptime_sec"] = int64(time.Since(w.startedAt).Seconds())
+		if rt := readRuntimeState(); rt != nil {
+			st["runtime"] = rt
+			st["transport"] = formatRuntimeTransportSummary(rt)
+		} else {
+			st["transport"] = "Подключение..."
+		}
+	}
+	writeWebJSON(rw, http.StatusOK, st)
 }
 
 func (w *WebUIServer) handleMetrics(rw http.ResponseWriter, r *http.Request) {

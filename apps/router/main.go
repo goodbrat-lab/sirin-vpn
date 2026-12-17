@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -17,7 +18,7 @@ import (
 	"sirin/engine/desktop"
 )
 
-var Version = "2.3.18"
+var Version = "2.3.19"
 
 func main() {
 	configPath := flag.String("config", "/etc/sirin/client.toml", "путь к конфигурационному файлу TOML")
@@ -244,16 +245,20 @@ func main() {
 			case <-hupCh:
 				log.Printf("[net] Получен сигнал SIGHUP (hotplug/reconcile/device_rules) — проверка таблиц PBR, WAN и правил устройств...")
 				if freshCfg, ferr := LoadConfig(*configPath); ferr == nil && freshCfg != nil {
-					routeMu.Lock()
-					cfg.DeviceRules = freshCfg.DeviceRules
-					sessMu.Lock()
-					curH := activeHandle
-					curHosts := activeServerHosts
-					sessMu.Unlock()
-					if tunnelReady.Load() && curH != nil {
-						_ = setupRouting(cfg, tun, curH.Info(), curHosts, curWan)
+					oldJ, _ := json.Marshal(cfg.DeviceRules)
+					newJ, _ := json.Marshal(freshCfg.DeviceRules)
+					if string(oldJ) != string(newJ) {
+						routeMu.Lock()
+						cfg.DeviceRules = freshCfg.DeviceRules
+						sessMu.Lock()
+						curH := activeHandle
+						curHosts := activeServerHosts
+						sessMu.Unlock()
+						if tunnelReady.Load() && curH != nil {
+							_ = setupRouting(cfg, tun, curH.Info(), curHosts, curWan)
+						}
+						routeMu.Unlock()
 					}
-					routeMu.Unlock()
 				}
 				runReconcile()
 			case <-ticker.C:
@@ -507,6 +512,7 @@ func main() {
 						smartCfg.DirectWANDomains = []string{"dl.playstation.net"}
 					}
 				}
+				smartCfg.DirectWANDomains = mergeDirectWANDomains(smartCfg.DirectWANDomains, AIUnlockerDirectWANDomains)
 				if cfg.GetSplitDomainOptions().Enabled && cfg.SplitTunnel != nil {
 					smartCfg.SplitDomains = cfg.SplitTunnel.Domains
 					smartCfg.SplitMode = cfg.SplitTunnel.Mode
@@ -549,10 +555,14 @@ func main() {
 					restartDnsmasq()
 				}
 				curPSNProxy := psnProxyServer
+				curSmartDNS := smartDNSServer
 				extMu.Unlock()
 
 				if curPSNProxy != nil {
 					go curPSNProxy.Warm(ctx)
+				}
+				if curSmartDNS != nil {
+					go curSmartDNS.StartDirectWANWarmLoop(ctx, AIUnlockerWarmHosts())
 				}
 				// Подтверждаем успешное OTA-обновление (снимаем 90s watchdog отката)
 				ConfirmPendingUpdate()
