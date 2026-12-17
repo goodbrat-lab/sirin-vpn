@@ -27,6 +27,10 @@ type RuntimeState struct {
 	AntiDPIDirectBytes int64  `json:"antidpi_direct_bytes"`           // сколько байт сэкономлено на VPS через Zapret 2
 	AntiDPIFallback    int64  `json:"antidpi_fallback_conns"`         // сколько соединений переведено в VPN (RST/block)
 	AntiDPIThrottled   int64  `json:"antidpi_throttled_conns"`        // сколько потоков переведено в VPN из-за throttling ТСПУ
+	DNSQueries         int64  `json:"dns_queries,omitempty"`          // всего запросов через SmartDNS
+	DNSCacheHits       int64  `json:"dns_cache_hits,omitempty"`       // попаданий в in-memory кэш SmartDNS
+	DNSBlocked         int64  `json:"dns_blocked,omitempty"`          // заблокировано рекламы/DoH-canary
+	DNSNftBatches      int64  `json:"dns_nft_batches,omitempty"`      // батчевых обновлений nftables
 	SpeedState         int32  `json:"speed_state"`                    // 0=none, 1=running, 2=done, 3=silent
 	SpeedKbps          int64  `json:"speed_kbps"`                     // измеренная скорость туннеля (кбит/с)
 	SpeedRttMs         int32  `json:"speed_rtt_ms"`                   // измеренный RTT внутри туннеля (мс)

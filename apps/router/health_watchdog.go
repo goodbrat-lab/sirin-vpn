@@ -42,6 +42,7 @@ type HealthWatchdog struct {
 	cfg           *Config
 	tunnelReady   *atomic.Bool
 	getAntiDPI    func() *AntiDPIServer
+	getSmartDNS   func() *SmartDNSServer
 	onSwitch      func(reason string, nextParams *ParamsResponse)
 	fetchEscalate func(ctx context.Context, apiBase, key string, excludeRelay int, excludeHost string) (*ParamsResponse, bool, error)
 	probeTarget   func(ctx context.Context, host string, port int, timeout time.Duration) error
@@ -112,6 +113,13 @@ func (w *HealthWatchdog) BuildRuntimeSnapshot(stateOverride string) RuntimeState
 		adStrategy = prof.Strategy
 	}
 
+	var dnsStats SmartDNSStats
+	if w.getSmartDNS != nil {
+		if sd := w.getSmartDNS(); sd != nil {
+			dnsStats = sd.SnapshotStats()
+		}
+	}
+
 	return RuntimeState{
 		State:              state,
 		Transport:          tr,
@@ -125,6 +133,10 @@ func (w *HealthWatchdog) BuildRuntimeSnapshot(stateOverride string) RuntimeState
 		AntiDPIDirectBytes: adStats.DirectBytes,
 		AntiDPIFallback:    adStats.FallbackConns,
 		AntiDPIThrottled:   adStats.ThrottledConns,
+		DNSQueries:         dnsStats.Queries,
+		DNSCacheHits:       dnsStats.CacheHits,
+		DNSBlocked:         dnsStats.Blocked,
+		DNSNftBatches:      dnsStats.NftBatches,
 		SpeedState:         st.SpeedState,
 		SpeedKbps:          st.SpeedKbps,
 		SpeedRttMs:         st.SpeedRttMs,
