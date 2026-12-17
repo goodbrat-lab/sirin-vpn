@@ -16,12 +16,13 @@ import (
 	"sirin/engine/desktop"
 )
 
-var Version = "2.3.10"
+var Version = "2.3.11"
 
 func main() {
 	configPath := flag.String("config", "/etc/sirin/client.toml", "путь к конфигурационному файлу TOML")
 	showVersion := flag.Bool("version", false, "показать версию и выйти")
 	checkConfig := flag.Bool("check-config", false, "проверить корректность конфигурационного файла и выйти")
+	assistDaemon := flag.Bool("assist-daemon", false, "запустить независимый Out-of-Band демон удалённой поддержки")
 
 	// Проверяем вызов RPC в формате: sirin-client rpc <method> [input]
 	if len(os.Args) > 1 && os.Args[1] == "rpc" {
@@ -53,6 +54,21 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("OK")
+		return
+	}
+
+	if *assistDaemon {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// Игнорируем SIGHUP (hotplug/reconcile для VPN), чтобы не прерывать Out-of-Band удалёнку.
+		signal.Ignore(syscall.SIGHUP)
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			<-sigCh
+			cancel()
+		}()
+		RunRemoteAssistDaemon(ctx, *configPath)
 		return
 	}
 
@@ -462,7 +478,13 @@ func main() {
 	}()
 
 	go RunAutoUpdateLoop(ctx, cfg, *configPath)
-	go RunRemoteAssistLoop(ctx, cfg, *configPath, &tunnelReady)
+	// Если работает отдельный Out-of-Band сервис /etc/init.d/sirin-assist, не дублируем поллинг внутри VPN-демона.
+	// Встроенный цикл запускается только как страховка на старых/нестандартных установках без sirin-assist.
+	if !isAssistDaemonRunning() {
+		go RunRemoteAssistLoop(ctx, cfg, *configPath, &tunnelReady)
+	} else {
+		log.Printf("[assist] Обнаружен независимый сервис sirin-assist — встроенный цикл отключён (Out-of-Band активен)")
+	}
 
 	select {
 	case sig := <-sigCh:

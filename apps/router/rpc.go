@@ -452,7 +452,9 @@ func rpcStatus(configPath string) map[string]any {
 					continue
 				}
 				cmdStr := strings.ReplaceAll(string(cmdBytes), "\x00", " ")
-				if strings.Contains(cmdStr, "sirin-client") && !strings.Contains(cmdStr, " rpc ") {
+				if strings.Contains(cmdStr, "sirin-client") &&
+					!strings.Contains(cmdStr, " rpc ") &&
+					!strings.Contains(cmdStr, "assist-daemon") {
 					running = true
 					pid = p
 					if stat, err := os.Stat(fmt.Sprintf("/proc/%d", p)); err == nil {
@@ -497,7 +499,9 @@ func rpcStatus(configPath string) map[string]any {
 		"transport":  transport,
 		"uptime_sec": uptimeSec,
 	}
-	if assistSt := readRemoteAssistStatus(); assistSt != nil && running {
+	if assistSt := readRemoteAssistStatus(); assistSt != nil {
+		// Remote Assist теперь работает как независимый Out-of-Band сервис (/etc/init.d/sirin-assist),
+		// поэтому его статус отображается в LuCI даже при выключенном VPN!
 		res["remote_assist"] = assistSt
 	} else {
 		res["remote_assist"] = map[string]any{

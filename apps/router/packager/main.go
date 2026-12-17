@@ -102,6 +102,11 @@ func getClientDataFiles(routerRoot, binPath string) []PackageFile {
 			Mode:          0755,
 		},
 		{
+			TargetRelPath: "etc/init.d/sirin-assist",
+			SourcePath:    filepath.Join(routerRoot, "init.d", "sirin-assist"),
+			Mode:          0755,
+		},
+		{
 			TargetRelPath: "etc/hotplug.d/iface/99-sirin",
 			SourcePath:    filepath.Join(routerRoot, "hotplug.d", "99-sirin"),
 			Mode:          0755,
@@ -225,6 +230,8 @@ Description: Sirin VPN Router Client for OpenWrt. Supports full tunneling, RuDir
         cp /etc/sirin/client.toml.example /etc/sirin/client.toml
     fi
     /etc/init.d/sirin enable
+    /etc/init.d/sirin-assist enable 2>/dev/null || true
+    /etc/init.d/sirin-assist restart 2>/dev/null || true
 }
 exit 0
 `
@@ -233,6 +240,8 @@ exit 0
 [ -n "$IPKG_INSTROOT" ] || {
     /etc/init.d/sirin stop 2>/dev/null || true
     /etc/init.d/sirin disable 2>/dev/null || true
+    /etc/init.d/sirin-assist stop 2>/dev/null || true
+    /etc/init.d/sirin-assist disable 2>/dev/null || true
 }
 exit 0
 `
@@ -307,6 +316,8 @@ Description: Complete Sirin VPN package for OpenWrt, including daemon and LuCI W
         cp /etc/sirin/client.toml.example /etc/sirin/client.toml
     fi
     /etc/init.d/sirin enable
+    /etc/init.d/sirin-assist enable 2>/dev/null || true
+    /etc/init.d/sirin-assist restart 2>/dev/null || true
     rm -f /tmp/luci-indexcache /tmp/luci-modulecache/* 2>/dev/null || true
     /etc/init.d/rpcd reload 2>/dev/null || true
 }
@@ -317,6 +328,8 @@ exit 0
 [ -n "$IPKG_INSTROOT" ] || {
     /etc/init.d/sirin stop 2>/dev/null || true
     /etc/init.d/sirin disable 2>/dev/null || true
+    /etc/init.d/sirin-assist stop 2>/dev/null || true
+    /etc/init.d/sirin-assist disable 2>/dev/null || true
     rm -f /tmp/luci-indexcache /tmp/luci-modulecache/* 2>/dev/null || true
     /etc/init.d/rpcd reload 2>/dev/null || true
 }

@@ -40,9 +40,9 @@ get_input() {
 }
 
 method_status() {
-    pid=$(pgrep -f "/usr/bin/sirin-client" 2>/dev/null | head -n1)
+    pid=$(pgrep -af "/usr/bin/sirin-client" 2>/dev/null | grep -v "assist-daemon" | grep -v " rpc " | awk '{print $1}' | head -n1)
     if [ -z "$pid" ]; then
-        pid=$(pgrep -f "sirin-client" 2>/dev/null | head -n1)
+        pid=$(pgrep -af "sirin-client" 2>/dev/null | grep -v "assist-daemon" | grep -v " rpc " | awk '{print $1}' | head -n1)
     fi
 
     running=false
@@ -1982,6 +1982,7 @@ run_upgrade_bg() {
                     [ -f /usr/bin/sirin-client ] && cp -f /usr/bin/sirin-client /usr/bin/sirin-client.prev 2>/dev/null || true
                     if cp -f "$extract_dir/usr/bin/sirin-client" /usr/bin/sirin-client.new && chmod 755 /usr/bin/sirin-client.new && mv -f /usr/bin/sirin-client.new /usr/bin/sirin-client; then
                         [ -f "$extract_dir/etc/init.d/sirin" ] && cp -f "$extract_dir/etc/init.d/sirin" /etc/init.d/sirin.new && chmod 755 /etc/init.d/sirin.new && mv -f /etc/init.d/sirin.new /etc/init.d/sirin
+                        [ -f "$extract_dir/etc/init.d/sirin-assist" ] && cp -f "$extract_dir/etc/init.d/sirin-assist" /etc/init.d/sirin-assist.new && chmod 755 /etc/init.d/sirin-assist.new && mv -f /etc/init.d/sirin-assist.new /etc/init.d/sirin-assist
                         [ -f "$extract_dir/etc/hotplug.d/iface/99-sirin" ] && mkdir -p /etc/hotplug.d/iface && cp -f "$extract_dir/etc/hotplug.d/iface/99-sirin" /etc/hotplug.d/iface/99-sirin && chmod 755 /etc/hotplug.d/iface/99-sirin
                         [ -f "$extract_dir/etc/sirin/client.toml.example" ] && mkdir -p /etc/sirin && cp -f "$extract_dir/etc/sirin/client.toml.example" /etc/sirin/client.toml.example
                         [ -d "$extract_dir/usr/share" ] && cp -rf "$extract_dir/usr/share/"* /usr/share/ 2>/dev/null || true
@@ -1991,6 +1992,7 @@ run_upgrade_bg() {
                         fi
                         rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
                         /etc/init.d/sirin enable 2>/dev/null || true
+                        [ -x /etc/init.d/sirin-assist ] && /etc/init.d/sirin-assist enable 2>/dev/null || true
                         ret=0
                     else
                         install_out="Не удалось атомарно обновить /usr/bin/sirin-client"
@@ -2019,7 +2021,7 @@ run_upgrade_bg() {
 
     if [ $ret -eq 0 ]; then
         set_upgrade_status '{"state":"done","message":"Обновление успешно установлено, служба перезапущена"}'
-        ( sleep 1; /etc/init.d/rpcd restart >/dev/null 2>&1 || true; /etc/init.d/uhttpd restart >/dev/null 2>&1 || true; /etc/init.d/sirin restart >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 &
+        ( sleep 1; /etc/init.d/rpcd restart >/dev/null 2>&1 || true; /etc/init.d/uhttpd restart >/dev/null 2>&1 || true; /etc/init.d/sirin restart >/dev/null 2>&1 || true; sleep 2; [ -x /etc/init.d/sirin-assist ] && /etc/init.d/sirin-assist restart >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 &
     else
         clean_out=$(echo "$install_out" | tr '\r\n"\\`' '     ' | head -c 300)
         set_upgrade_status "$(printf '{"state":"error","error":"Ошибка установки: %s"}' "$clean_out")"

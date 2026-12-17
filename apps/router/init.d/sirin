@@ -44,9 +44,19 @@ ensure_firewall_zone() {
     fi
 }
 
+ensure_assist_service() {
+    if [ -x /etc/init.d/sirin-assist ]; then
+        /etc/init.d/sirin-assist enable >/dev/null 2>&1 || true
+        if ! /etc/init.d/sirin-assist running >/dev/null 2>&1; then
+            /etc/init.d/sirin-assist start >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
 start_service() {
     disable_ipv6_once
     ensure_firewall_zone
+    ensure_assist_service
     procd_open_instance
     procd_set_param command "$PROG" -config "$CONFIG"
     procd_set_param respawn 3600 5 0

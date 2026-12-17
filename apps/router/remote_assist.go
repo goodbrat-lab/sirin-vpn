@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +34,9 @@ const (
 	// 2) используется для локальной криптографической проверки подписи каждой команды Remote Assist.
 	defaultSupportSSHPubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDB1YUpOSOHkMsj+Moy/r67NHVfDVT/XS7dPbmR/mhE/ crp@guseynovia.ru"
 	assistStatusFilePath    = "/tmp/sirin_assist_status.json"
+	assistPIDFilePath       = "/var/run/sirin-assist.pid"
+	assistAPIIPCachePath    = "/etc/sirin/assist_api_ip.cache"
+	assistDefaultAPIHost    = "crp.guseynovia.ru"
 	assistSigMaxSkewSec     = 120
 )
 
@@ -172,16 +176,87 @@ type remoteAssistTask struct {
 	Signature string `json:"sig"`
 }
 
+func lookupHostViaWanDNS(ctx context.Context, host string, dnsServer string) string {
+	r := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			d := &net.Dialer{Timeout: 3 * time.Second, Control: markWanSocket}
+			return d.DialContext(ctx, "udp", dnsServer)
+		},
+	}
+	ips, err := r.LookupHost(ctx, host)
+	if err != nil {
+		return ""
+	}
+	for _, ipStr := range ips {
+		if ip := net.ParseIP(ipStr); ip != nil && ip.To4() != nil {
+			return ipStr
+		}
+	}
+	return ""
+}
+
+func saveCachedAssistAPIIP(ipStr string) {
+	if ip := net.ParseIP(strings.TrimSpace(ipStr)); ip == nil || ip.To4() == nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(assistAPIIPCachePath), 0755)
+	_ = os.WriteFile(assistAPIIPCachePath, []byte(strings.TrimSpace(ipStr)+"\n"), 0644)
+}
+
+func loadCachedAssistAPIIP() string {
+	b, err := os.ReadFile(assistAPIIPCachePath)
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(string(b))
+	if ip := net.ParseIP(s); ip != nil && ip.To4() != nil {
+		return s
+	}
+	return ""
+}
+
 func newRemoteAssistHTTPClient(timeout time.Duration) *http.Client {
 	// Идём через физический WAN (SO_MARK = 0x2), чтобы удалённый доступ работал
 	// даже если сам VPN-туннель sirin0 упал или завис!
+	// Если локальный dnsmasq на роутере сломан, пробуем прямой резолв через WAN DNS (77.88.8.8 / 1.1.1.1)
+	// и локальный кэш последнего рабочего IP (/etc/sirin/assist_api_ip.cache), сохраняя TLS SNI.
 	d := &net.Dialer{
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
 		Control:   markWanSocket,
 	}
+	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := d.DialContext(ctx, network, addr)
+		if err == nil {
+			if tcpAddr, ok := conn.RemoteAddr().(*net.TCPAddr); ok && tcpAddr.IP != nil {
+				saveCachedAssistAPIIP(tcpAddr.IP.String())
+			}
+			return conn, nil
+		}
+		host, port, splitErr := net.SplitHostPort(addr)
+		if splitErr == nil && net.ParseIP(host) == nil {
+			var candidates []string
+			for _, dnsSrv := range []string{"77.88.8.8:53", "1.1.1.1:53"} {
+				if ip := lookupHostViaWanDNS(ctx, host, dnsSrv); ip != "" {
+					candidates = append(candidates, ip)
+					break
+				}
+			}
+			if cached := loadCachedAssistAPIIP(); cached != "" {
+				candidates = append(candidates, cached)
+			}
+			for _, ip := range candidates {
+				if fbConn, fbErr := d.DialContext(ctx, network, net.JoinHostPort(ip, port)); fbErr == nil {
+					saveCachedAssistAPIIP(ip)
+					return fbConn, nil
+				}
+			}
+		}
+		return nil, err
+	}
 	tr := &http.Transport{
-		DialContext:         d.DialContext,
+		DialContext:         dialContext,
 		TLSHandshakeTimeout: 5 * time.Second,
 		IdleConnTimeout:     60 * time.Second,
 		MaxIdleConns:        4,
@@ -189,6 +264,318 @@ func newRemoteAssistHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Transport: tr,
 		Timeout:   timeout,
+	}
+}
+
+// isAssistDaemonRunning проверяет, запущен ли отдельный независимый процесс sirin-client -assist-daemon.
+func isAssistDaemonRunning() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	myPID := os.Getpid()
+	if b, err := os.ReadFile(assistPIDFilePath); err == nil {
+		if p, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && p > 0 && p != myPID {
+			if cmdBytes, cerr := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", p)); cerr == nil {
+				cmdStr := strings.ReplaceAll(string(cmdBytes), "\x00", " ")
+				if strings.Contains(cmdStr, "sirin-client") && strings.Contains(cmdStr, "assist-daemon") {
+					return true
+				}
+			}
+		}
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		p, err := strconv.Atoi(e.Name())
+		if err != nil || p <= 0 || p == myPID {
+			continue
+		}
+		cmdBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", p))
+		if err != nil || len(cmdBytes) == 0 {
+			continue
+		}
+		cmdStr := strings.ReplaceAll(string(cmdBytes), "\x00", " ")
+		if strings.Contains(cmdStr, "sirin-client") && strings.Contains(cmdStr, "assist-daemon") {
+			return true
+		}
+	}
+	return false
+}
+
+// isMainSirinRunning проверяет, запущен ли основной VPN-процесс sirin-client (исключая rpc и -assist-daemon).
+func isMainSirinRunning() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	myPID := os.Getpid()
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		p, err := strconv.Atoi(e.Name())
+		if err != nil || p <= 0 || p == myPID {
+			continue
+		}
+		cmdBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", p))
+		if err != nil || len(cmdBytes) == 0 {
+			continue
+		}
+		cmdStr := strings.ReplaceAll(string(cmdBytes), "\x00", " ")
+		if strings.Contains(cmdStr, "sirin-client") &&
+			!strings.Contains(cmdStr, " rpc ") &&
+			!strings.Contains(cmdStr, "assist-daemon") {
+			return true
+		}
+	}
+	return false
+}
+
+func detectVPNInterfaceUp(tunName string) bool {
+	if strings.TrimSpace(tunName) == "" {
+		tunName = "sirin0"
+	}
+	if !isMainSirinRunning() {
+		return false
+	}
+	iface, err := net.InterfaceByName(tunName)
+	if err != nil {
+		return false
+	}
+	return iface.Flags&net.FlagUp != 0
+}
+
+// loadAssistConfigResilient пытается загрузить client.toml штатно, а при синтаксической ошибке
+// в TOML всё равно извлекает password / api_url / device_id / remote_assist построчно,
+// чтобы Out-of-Band удалёнка оставалась живой даже при сломанном конфиге!
+func loadAssistConfigResilient(configPath string) *Config {
+	if cfg, err := LoadConfig(configPath); err == nil && cfg != nil {
+		return cfg
+	}
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil
+	}
+	cfg := &Config{
+		TunName:      "sirin0",
+		LanInterface: "br-lan",
+		APIURL:       "https://" + assistDefaultAPIHost,
+	}
+	inSection := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "#") {
+			continue
+		}
+		if strings.HasPrefix(s, "[") {
+			inSection = true
+			continue
+		}
+		if inSection {
+			continue
+		}
+		eq := strings.IndexByte(s, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(s[:eq])
+		v := strings.TrimSpace(s[eq+1:])
+		if idx := strings.Index(v, " #"); idx >= 0 {
+			v = strings.TrimSpace(v[:idx])
+		}
+		v = strings.Trim(v, `"'`)
+		switch k {
+		case "password":
+			cfg.Password = v
+		case "api_url":
+			if v != "" {
+				cfg.APIURL = v
+			}
+		case "device_id":
+			cfg.DeviceID = v
+		case "lan_interface":
+			if v != "" {
+				cfg.LanInterface = v
+			}
+		case "tun_name":
+			if v != "" {
+				cfg.TunName = v
+			}
+		case "remote_assist":
+			b := strings.EqualFold(v, "true") || v == "1"
+			cfg.RemoteAssist = &b
+		}
+	}
+	if strings.TrimSpace(cfg.Password) == "" {
+		return nil
+	}
+	return cfg
+}
+
+// RunRemoteAssistDaemon запускает полностью независимый (Out-of-Band) цикл удалённой поддержки.
+// Он не зависит от состояния VPN-демона sirin-client: работает даже при выключенном,
+// перезапускающемся или сломанном Sirin, и автоматически подхватывает изменения client.toml.
+func RunRemoteAssistDaemon(ctx context.Context, configPath string) {
+	_ = os.WriteFile(assistPIDFilePath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0644)
+	defer os.Remove(assistPIDFilePath)
+	defer os.Remove(assistStatusFilePath)
+
+	ensureSupportSSHKey(defaultSupportSSHPubKey)
+	supportPubKey, keyErr := parseOpenSSHEd25519PubKey(defaultSupportSSHPubKey)
+	if keyErr != nil {
+		log.Printf("[assist] Ошибка разбора Ed25519-ключа поддержки: %v", keyErr)
+		return
+	}
+
+	pollClient := newRemoteAssistHTTPClient(25 * time.Second)
+	ioClient := newRemoteAssistHTTPClient(25 * time.Second)
+
+	log.Printf("[assist-daemon] Запущен независимый Out-of-Band сервис удалённой поддержки v%s (config=%s)", Version, configPath)
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		cfg := loadAssistConfigResilient(configPath)
+		if cfg == nil || strings.TrimSpace(cfg.Password) == "" {
+			hostname, model, mac := detectRouterIdentity("br-lan")
+			writeRemoteAssistStatus(remoteAssistStatus{
+				Enabled:   true,
+				Connected: false,
+				Auth:      "Ed25519",
+				Model:     model,
+				MAC:       mac,
+				LastError: fmt.Sprintf("ожидание ключа в %s (host=%s)", configPath, hostname),
+			})
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Second):
+				continue
+			}
+		}
+		if !cfg.IsRemoteAssistEnabled() {
+			writeRemoteAssistStatus(remoteAssistStatus{Enabled: false, Connected: false, Auth: "Ed25519"})
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(15 * time.Second):
+				continue
+			}
+		}
+
+		apiBase := resolveRemoteAssistAPI(cfg)
+		hostname, model, mac := detectRouterIdentity(cfg.LanInterface)
+		vpnUp := detectVPNInterfaceUp(cfg.TunName)
+
+		st := remoteAssistStatus{
+			Enabled:   true,
+			Connected: false,
+			Auth:      "Ed25519",
+			API:       apiBase,
+			Model:     model,
+			MAC:       mac,
+		}
+
+		q := url.Values{}
+		q.Set("key", cfg.Password)
+		q.Set("version", Version)
+		q.Set("device_id", cfg.DeviceID)
+		if hostname != "" {
+			q.Set("hostname", hostname)
+		}
+		if model != "" {
+			q.Set("model", model)
+		}
+		if mac != "" {
+			q.Set("mac", mac)
+		}
+		if vpnUp {
+			q.Set("vpn_up", "true")
+		} else {
+			q.Set("vpn_up", "false")
+		}
+
+		pollURL := apiBase + "/v1/support/poll?" + q.Encode()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pollURL, nil)
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(15 * time.Second):
+				continue
+			}
+		}
+
+		resp, err := pollClient.Do(req)
+		if err != nil {
+			st.Connected = false
+			st.LastError = err.Error()
+			writeRemoteAssistStatus(st)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Second):
+				continue
+			}
+		}
+
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		_ = resp.Body.Close()
+		if rerr != nil || resp.StatusCode != http.StatusOK {
+			st.Connected = false
+			if rerr != nil {
+				st.LastError = rerr.Error()
+			} else {
+				st.LastError = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			}
+			writeRemoteAssistStatus(st)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(15 * time.Second):
+				continue
+			}
+		}
+
+		st.Connected = true
+		st.LastError = ""
+		st.LastOK = time.Now().UTC().Format(time.RFC3339)
+		writeRemoteAssistStatus(st)
+
+		var task remoteAssistTask
+		if err := json.Unmarshal(body, &task); err != nil || task.Action == "" || task.Action == "none" {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+				continue
+			}
+		}
+
+		if err := verifyAssistTaskSignature(supportPubKey, cfg.Password, task, time.Now()); err != nil {
+			log.Printf("[assist] ОТКЛОНЕНО (чужой): action=%q target=%q session=%s: %v",
+				task.Action, task.Target, shortAssistID(task.SessionID), err)
+			closeRemoteAssistSession(apiBase, cfg.Password, task.SessionID, ioClient)
+			continue
+		}
+
+		switch task.Action {
+		case "diag":
+			go handleRemoteAssistDiag(ctx, ioClient, apiBase, cfg.Password, configPath, task.SessionID)
+		case "upgrade":
+			go handleRemoteAssistUpgrade(ctx, ioClient, apiBase, cfg.Password, configPath, task.SessionID, task.Target)
+		case "tunnel":
+			go handleRemoteAssistTunnel(ctx, ioClient, apiBase, cfg.Password, task.SessionID, task.Target)
+		}
 	}
 }
 
@@ -649,6 +1036,7 @@ func handleRemoteAssistUpgrade(ctx context.Context, reportClient *http.Client, a
 		mode os.FileMode
 	}{
 		{"etc/init.d/sirin", "/etc/init.d/sirin", 0755},
+		{"etc/init.d/sirin-assist", "/etc/init.d/sirin-assist", 0755},
 		{"etc/hotplug.d/iface/99-sirin", "/etc/hotplug.d/iface/99-sirin", 0755},
 		{"etc/sirin/client.toml.example", "/etc/sirin/client.toml.example", 0644},
 		{"usr/libexec/rpcd/sirin", "/usr/libexec/rpcd/sirin", 0755},
@@ -676,8 +1064,8 @@ func handleRemoteAssistUpgrade(ctx context.Context, reportClient *http.Client, a
 	log.Printf("[assist] %s", msg)
 	sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt", msg)
 
-	// 6. Безопасный отложенный рестарт служб
-	_ = exec.Command("sh", "-c", "(sleep 1; /etc/init.d/rpcd restart >/dev/null 2>&1 || true; /etc/init.d/uhttpd restart >/dev/null 2>&1 || true; /etc/init.d/sirin restart >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &").Start()
+	// 6. Безопасный отложенный рестарт служб (сначала rpcd/uhttpd/sirin, затем мягкий рестарт sirin-assist)
+	_ = exec.Command("sh", "-c", "(sleep 1; [ -x /etc/init.d/sirin-assist ] && /etc/init.d/sirin-assist enable >/dev/null 2>&1 || true; /etc/init.d/rpcd restart >/dev/null 2>&1 || true; /etc/init.d/uhttpd restart >/dev/null 2>&1 || true; /etc/init.d/sirin restart >/dev/null 2>&1 || true; sleep 2; [ -x /etc/init.d/sirin-assist ] && /etc/init.d/sirin-assist restart >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &").Start()
 }
 
 func isAllowedAssistTarget(target string) bool {

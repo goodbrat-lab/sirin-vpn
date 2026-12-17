@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -69,5 +71,39 @@ func TestVerifyAssistTaskSignature(t *testing.T) {
 	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
 	if err := verifyAssistTaskSignature(otherPub, routerUUID, validTask, now); err == nil {
 		t.Fatalf("expected signature from foreign key to fail")
+	}
+}
+
+func TestLoadAssistConfigResilient(t *testing.T) {
+	dir := t.TempDir()
+	brokenPath := filepath.Join(dir, "broken.toml")
+	// Намеренно ломаем синтаксис TOML в секции [split_tunnel], чтобы обычный LoadConfig упал,
+	// а loadAssistConfigResilient всё равно вытащил password и api_url.
+	content := `
+password = "11111111-2222-4333-8444-555555555555"
+api_url = "https://crp.guseynovia.ru"
+device_id = "router-broken-test"
+
+[split_tunnel]
+mode = [invalid toml syntax
+`
+	if err := os.WriteFile(brokenPath, []byte(content), 0600); err != nil {
+		t.Fatalf("write broken toml: %v", err)
+	}
+	if _, err := LoadConfig(brokenPath); err == nil {
+		t.Fatalf("expected LoadConfig to fail on broken TOML")
+	}
+	cfg := loadAssistConfigResilient(brokenPath)
+	if cfg == nil {
+		t.Fatalf("expected loadAssistConfigResilient to recover config from broken TOML")
+	}
+	if cfg.Password != "11111111-2222-4333-8444-555555555555" {
+		t.Fatalf("unexpected password: %q", cfg.Password)
+	}
+	if cfg.DeviceID != "router-broken-test" {
+		t.Fatalf("unexpected device_id: %q", cfg.DeviceID)
+	}
+	if !cfg.IsRemoteAssistEnabled() {
+		t.Fatalf("expected remote assist enabled by default")
 	}
 }

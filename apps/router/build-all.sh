@@ -46,6 +46,7 @@ for bin in "$OUT"/sirin-client-*; do
     tar -czf "$OUT/sirin-client-$VERSION-$arch.tar.gz" \
         -C "$OUT" "sirin-client-$arch" \
         -C "$ROOT_DIR" "init.d/sirin" \
+        -C "$ROOT_DIR" "init.d/sirin-assist" \
         -C "$ROOT_DIR" "hotplug.d/99-sirin" \
         -C "$ROOT_DIR/configs" "client.toml.example" \
         -C "$ROOT_DIR" "configs/client.toml.example" \
@@ -66,6 +67,8 @@ for bin in "$OUT"/sirin-client-*; do
     chmod 755 "$stage/usr/bin/sirin-client"
     tr -d '\r' < "$ROOT_DIR/init.d/sirin" > "$stage/etc/init.d/sirin"
     chmod 755 "$stage/etc/init.d/sirin"
+    tr -d '\r' < "$ROOT_DIR/init.d/sirin-assist" > "$stage/etc/init.d/sirin-assist"
+    chmod 755 "$stage/etc/init.d/sirin-assist"
     tr -d '\r' < "$ROOT_DIR/hotplug.d/99-sirin" > "$stage/etc/hotplug.d/iface/99-sirin"
     chmod 755 "$stage/etc/hotplug.d/iface/99-sirin"
     tr -d '\r' < "$ROOT_DIR/configs/client.toml.example" > "$stage/etc/sirin/client.toml.example"
