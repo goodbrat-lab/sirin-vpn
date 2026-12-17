@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"sirin/engine/desktop"
+	"sirin/engine/zapret"
 )
 
 func TestRuntimeStateWriteReadAndFormat(t *testing.T) {
@@ -181,5 +182,57 @@ func TestAntiDPIThrottleDetector(t *testing.T) {
 	}
 	if directBytes.Load() < 70*1024 {
 		t.Fatalf("expected directBytes >= 70KB, got %d", directBytes.Load())
+	}
+}
+
+func TestZapretAutoTuneSelectionAndPersistence(t *testing.T) {
+	if got := classifyTransportFromWinner("sirin-main"); got != "Noise UDP" {
+		t.Fatalf("expected sirin-main -> Noise UDP, got %q", got)
+	}
+
+	origPath := zapretProfilePath
+	zapretProfilePath = filepath.Join(t.TempDir(), "zapret_profile.json")
+	defer func() {
+		zapretProfilePath = origPath
+		setZapretProfile(nil)
+		zapret.GlobalEngine.SetAllowForceVPNDomainsDirect(false)
+		zapret.GlobalEngine.SetDefaultStrategy(zapret.StrategyTLSRecSplit)
+	}()
+
+	// Эмулируем провайдера: oob_tlsrec_split пробивает оба сервиса за 40мс,
+	// fake_lowttl_multisplit пробивает оба за 80мс, остальные не пробивают.
+	probe := func(ctx context.Context, targetAddr, sni string, strat zapret.StrategyID) (time.Duration, bool) {
+		switch strat {
+		case zapret.StrategyOOBSplit:
+			return 40 * time.Millisecond, true
+		case zapret.StrategyFakeLowTTLSplit:
+			return 80 * time.Millisecond, true
+		default:
+			return 0, false
+		}
+	}
+
+	prof := selectBestProviderStrategy(context.Background(), "198.51.100.10:443", "198.51.100.20:443", probe)
+	if prof.Strategy != "oob_tlsrec_split" || !prof.YouTubeOK || !prof.DiscordOK || prof.RTTMs != 40 {
+		t.Fatalf("unexpected selected profile: %+v", prof)
+	}
+	saveZapretProfileToDisk(prof)
+	applyZapretProfile(prof)
+
+	loaded := loadZapretProfileFromDisk()
+	if loaded == nil || loaded.Strategy != "oob_tlsrec_split" {
+		t.Fatalf("expected persisted profile oob_tlsrec_split, got %+v", loaded)
+	}
+	if zapret.GlobalEngine.DefaultStrategy() != zapret.StrategyOOBSplit {
+		t.Fatalf("expected GlobalEngine default strategy to be StrategyOOBSplit, got %v", zapret.GlobalEngine.DefaultStrategy())
+	}
+
+	// Если ни одна стратегия не пробивает -> vpn-only
+	profFail := selectBestProviderStrategy(context.Background(), "198.51.100.10:443", "198.51.100.20:443",
+		func(ctx context.Context, targetAddr, sni string, strat zapret.StrategyID) (time.Duration, bool) {
+			return 0, false
+		})
+	if profFail.Strategy != "vpn-only" || profFail.YouTubeOK || profFail.DiscordOK {
+		t.Fatalf("expected vpn-only fallback profile, got %+v", profFail)
 	}
 }

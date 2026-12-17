@@ -16,7 +16,7 @@ import (
 	"sirin/engine/desktop"
 )
 
-var Version = "2.3.13"
+var Version = "2.3.14"
 
 func main() {
 	configPath := flag.String("config", "/etc/sirin/client.toml", "путь к конфигурационному файлу TOML")
@@ -497,6 +497,9 @@ func main() {
 
 	go RunAutoUpdateLoop(ctx, cfg, *configPath)
 	go watchdog.Run(ctx)
+	if cfg.IsAntiDPIEnabled() {
+		go RunZapretAutoTuneLoop(ctx, cfg.GetAntiDPIConfig().SplitPos)
+	}
 	// Если работает отдельный Out-of-Band сервис /etc/init.d/sirin-assist, не дублируем поллинг внутри VPN-демона.
 	// Встроенный цикл запускается только как страховка на старых/нестандартных установках без sirin-assist.
 	if !isAssistDaemonRunning() {

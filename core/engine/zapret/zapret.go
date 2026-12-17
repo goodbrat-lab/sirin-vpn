@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,6 +51,32 @@ func (s StrategyID) String() string {
 		return "fake_lowttl_multisplit"
 	default:
 		return "unknown"
+	}
+}
+
+// AllStrategies возвращает все доступные стратегии Zapret 2 в порядке эффективности против ТСПУ.
+func AllStrategies() []StrategyID {
+	return []StrategyID{
+		StrategyFakeLowTTLSplit,
+		StrategyOOBSplit,
+		StrategyMultiSplit,
+		StrategyTLSRecSplit,
+	}
+}
+
+// ParseStrategyID разбирает строковое имя стратегии Zapret 2.
+func ParseStrategyID(name string) (StrategyID, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "tlsrec_sni_split":
+		return StrategyTLSRecSplit, true
+	case "tlsrec_multisplit":
+		return StrategyMultiSplit, true
+	case "oob_tlsrec_split":
+		return StrategyOOBSplit, true
+	case "fake_lowttl_multisplit":
+		return StrategyFakeLowTTLSplit, true
+	default:
+		return StrategyTLSRecSplit, false
 	}
 }
 
@@ -854,10 +881,37 @@ type winnerEntry struct {
 
 // Engine управляет автоподбором стратегий Zapret 2 (zapret-auto) и иерархическим кэшем отката на VPN.
 type Engine struct {
-	vpnFallbackCache sync.Map // ключ: exactSNI, IP, "/24", "*.baseDomain" -> time.Time
-	wildcardFails    sync.Map // ключ: baseDomain -> *failCounter
-	winnerStrategies sync.Map // ключ: baseDomain или exactSNI -> winnerEntry
-	Logf             func(format string, args ...interface{})
+	vpnFallbackCache    sync.Map // ключ: exactSNI, IP, "/24", "*.baseDomain" -> time.Time
+	wildcardFails       sync.Map // ключ: baseDomain -> *failCounter
+	winnerStrategies    sync.Map // ключ: baseDomain или exactSNI -> winnerEntry
+	defaultStrategy     atomic.Int32
+	allowForceVPNDirect atomic.Bool
+	Logf                func(format string, args ...interface{})
+}
+
+func (e *Engine) SetDefaultStrategy(s StrategyID) {
+	if e != nil && s >= 0 && s < strategyCount {
+		e.defaultStrategy.Store(int32(s))
+	}
+}
+
+func (e *Engine) DefaultStrategy() StrategyID {
+	if e == nil {
+		return StrategyTLSRecSplit
+	}
+	s := StrategyID(e.defaultStrategy.Load())
+	if s < 0 || s >= strategyCount {
+		return StrategyTLSRecSplit
+	}
+	return s
+}
+
+// SetAllowForceVPNDomainsDirect разрешает пробовать Zapret 2 даже для доменов из ForceVPNDomains (YouTube),
+// когда автоподбор подтвердил работоспособность прямого обхода на текущем проводном провайдере.
+func (e *Engine) SetAllowForceVPNDomainsDirect(allow bool) {
+	if e != nil {
+		e.allowForceVPNDirect.Store(allow)
+	}
 }
 
 // GlobalEngine — общий экземпляр движка Zapret 2 внутри процесса.
@@ -1059,7 +1113,7 @@ func (e *Engine) RecordDNSResolvedIPs(domain string, ips []net.IP) {
 // PreferredStrategy возвращает запомненную рабочую стратегию для домена (или StrategyTLSRecSplit по умолчанию).
 func (e *Engine) PreferredStrategy(key string) StrategyID {
 	if key == "" {
-		return StrategyTLSRecSplit
+		return e.DefaultStrategy()
 	}
 	if v, ok := e.winnerStrategies.Load(key); ok {
 		we := v.(winnerEntry)
@@ -1068,7 +1122,7 @@ func (e *Engine) PreferredStrategy(key string) StrategyID {
 		}
 		e.winnerStrategies.Delete(key)
 	}
-	return StrategyTLSRecSplit
+	return e.DefaultStrategy()
 }
 
 // RecordSuccess сохраняет рабочую стратегию Zapret 2 для домена.
@@ -1165,7 +1219,7 @@ func (e *Engine) DialAndDesync(
 		domainKey = hostIP
 	}
 
-	if IsGeoBlockedSNI(sni) || IsForceVPNDomain(sni) {
+	if IsGeoBlockedSNI(sni) || (IsForceVPNDomain(sni) && !e.allowForceVPNDirect.Load()) {
 		now := time.Now()
 		if hostIP != "" {
 			e.vpnFallbackCache.Store(hostIP, now.Add(ExactHostBlockedTTL))
@@ -1258,4 +1312,48 @@ func (e *Engine) DialAndDesync(
 		lastErr = errors.New("прямой обход ТСПУ не удался")
 	}
 	return nil, nil, lastErr
+}
+
+// ProbeStrategy тестирует одну конкретную стратегию Zapret 2 на целевом адресе (host:443) с заданным SNI.
+// Используется автоподбором провайдера на роутере для выбора лучшей рабочей стратегии без блокировки клиентского трафика.
+func (e *Engine) ProbeStrategy(
+	ctx context.Context,
+	dialFunc func(ctx context.Context, network, addr string) (net.Conn, error),
+	targetAddr string,
+	sni string,
+	strat StrategyID,
+	splitPos int,
+	timeout time.Duration,
+) (time.Duration, bool) {
+	if timeout <= 0 {
+		timeout = 1200 * time.Millisecond
+	}
+	payload := BuildFakeClientHello(sni)
+	_, offset := ExtractSNI(payload)
+
+	start := time.Now()
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	conn, err := dialFunc(dialCtx, "tcp", targetAddr)
+	cancel()
+	if err != nil {
+		return 0, false
+	}
+	defer conn.Close()
+
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+	if err := ApplyStrategy(conn, strat, payload, splitPos, sni, offset); err != nil {
+		return 0, false
+	}
+	_ = conn.SetWriteDeadline(time.Time{})
+
+	replyBuf := make([]byte, 4096)
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	rn, rerr := conn.Read(replyBuf)
+	if rerr != nil || rn == 0 || isInvalidServerResponse(true, replyBuf[:rn]) {
+		return 0, false
+	}
+	return time.Since(start), true
 }

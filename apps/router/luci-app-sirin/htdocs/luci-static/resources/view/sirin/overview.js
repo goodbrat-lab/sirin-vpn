@@ -219,10 +219,16 @@ function formatTransportHuman(tr, rt) {
 		if (rt.relay_label) parts.push(rt.relay_label);
 		var line = parts.length ? parts.join(' • ') : (tr || 'Подключение...');
 		if (rt.antidpi_enabled) {
+			var stratLabel = '';
+			if (rt.antidpi_strategy === 'vpn-only') {
+				stratLabel = ' [VPN-защита]';
+			} else if (rt.antidpi_strategy) {
+				stratLabel = ' [' + rt.antidpi_strategy + ']';
+			}
 			if (rt.antidpi_direct_bytes > 0) {
-				line += ' + Zapret 2 (экономия: ' + formatBytesHuman(rt.antidpi_direct_bytes) + ')';
+				line += ' + Zapret 2' + stratLabel + ' (экономия: ' + formatBytesHuman(rt.antidpi_direct_bytes) + ')';
 			} else {
-				line += ' + Zapret 2';
+				line += ' + Zapret 2' + stratLabel;
 			}
 		}
 		if (rt.speed_state === 2 && rt.speed_kbps > 0) {

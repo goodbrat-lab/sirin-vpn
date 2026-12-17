@@ -939,6 +939,9 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 		b.WriteString("        ip daddr @force_vpn_cidrs meta mark set 0x00000001 return\n")
 	}
 	if antidpiOpts.Enabled {
+		// Голосовые UDP-каналы Discord / WebRTC (19294-19344, 50000-50100) направляем через VPN (0x1),
+		// чтобы они не зависали в «RTC Connecting» при попадании IP в @antidpi_cidrs.
+		b.WriteString("        ip daddr @antidpi_cidrs udp dport { 19294-19344, 50000-50100 } meta mark set 0x00000001 return\n")
 		b.WriteString("        ip daddr @antidpi_cidrs meta mark set 0x00000002 return\n")
 	}
 	if opsecOpts.StunViaVPN {
@@ -965,6 +968,9 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 		b.WriteString("        ip daddr @force_vpn_cidrs meta mark set 0x00000001 return\n")
 	}
 	if antidpiOpts.Enabled {
+		// Голосовые UDP-каналы Discord / WebRTC (19294-19344, 50000-50100) направляем через VPN (0x1),
+		// чтобы они не зависали в «RTC Connecting» при попадании IP в @antidpi_cidrs.
+		b.WriteString("        ip daddr @antidpi_cidrs udp dport { 19294-19344, 50000-50100 } meta mark set 0x00000001 return\n")
 		b.WriteString("        ip daddr @antidpi_cidrs meta mark set 0x00000002 return\n")
 	}
 	if opsecOpts.StunViaVPN {

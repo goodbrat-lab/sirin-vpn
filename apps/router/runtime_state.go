@@ -22,6 +22,7 @@ type RuntimeState struct {
 	RelayID            int    `json:"relay_id"`                       // 0 = Direct NL, >0 = Relay ID
 	RelayLabel         string `json:"relay_label,omitempty"`          // например: "Москва (Relay 1)" / "Германия (Relay 2)" / "Нидерланды (Direct)"
 	AntiDPIEnabled     bool   `json:"antidpi_enabled"`                // реально ли включён и работает Anti-DPI (Zapret 2)
+	AntiDPIStrategy    string `json:"antidpi_strategy,omitempty"`     // подобранная под провайдера стратегия Zapret 2
 	AntiDPIDirectConns int64  `json:"antidpi_direct_conns"`           // сколько соединений прошло напрямую через Zapret 2
 	AntiDPIDirectBytes int64  `json:"antidpi_direct_bytes"`           // сколько байт сэкономлено на VPS через Zapret 2
 	AntiDPIFallback    int64  `json:"antidpi_fallback_conns"`         // сколько соединений переведено в VPN (RST/block)
@@ -53,7 +54,7 @@ func classifyTransportFromWinner(winner string) string {
 		return "VLESS Reality"
 	case strings.Contains(low, "vk") || strings.Contains(low, "dion") || strings.Contains(low, "turn") || strings.Contains(low, "relay"):
 		return "Whitelist TURN"
-	case strings.Contains(low, "udp") || strings.Contains(low, "direct") || strings.Contains(low, "noise") || strings.Contains(low, "dtls"):
+	case strings.Contains(low, "udp") || strings.Contains(low, "direct") || strings.Contains(low, "noise") || strings.Contains(low, "dtls") || strings.Contains(low, "sirin-main") || low == "main":
 		return "Noise UDP"
 	default:
 		return strings.TrimSpace(winner)

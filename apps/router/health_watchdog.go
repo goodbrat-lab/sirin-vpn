@@ -107,6 +107,11 @@ func (w *HealthWatchdog) BuildRuntimeSnapshot(stateOverride string) RuntimeState
 		srvHost = st.ResolvedAddr
 	}
 
+	var adStrategy string
+	if prof := CurrentZapretProfile(); prof != nil {
+		adStrategy = prof.Strategy
+	}
+
 	return RuntimeState{
 		State:              state,
 		Transport:          tr,
@@ -115,6 +120,7 @@ func (w *HealthWatchdog) BuildRuntimeSnapshot(stateOverride string) RuntimeState
 		RelayID:            meta.RelayID,
 		RelayLabel:         meta.RelayName,
 		AntiDPIEnabled:     adEnabled,
+		AntiDPIStrategy:    adStrategy,
 		AntiDPIDirectConns: adStats.DirectConns,
 		AntiDPIDirectBytes: adStats.DirectBytes,
 		AntiDPIFallback:    adStats.FallbackConns,
