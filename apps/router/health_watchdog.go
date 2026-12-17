@@ -238,11 +238,15 @@ func (w *HealthWatchdog) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-statusTick.C:
-			writeRuntimeState(w.BuildRuntimeSnapshot(""))
+			snap := w.BuildRuntimeSnapshot("")
+			writeRuntimeState(snap)
+			AppendMetricsSnapshot(snap, false)
 		case <-firstCheck.C:
 			if w.tunnelReady != nil && w.tunnelReady.Load() {
 				st := desktop.CurrentStatus()
-				writeRuntimeState(w.BuildRuntimeSnapshot(""))
+				snap := w.BuildRuntimeSnapshot("")
+				writeRuntimeState(snap)
+				AppendMetricsSnapshot(snap, true)
 				if degraded, _ := isProbeDegraded(st); degraded {
 					w.EvaluateAndMaybeSwitch(ctx, st, time.Now())
 					// Если это был 1-й плохой замер — запускаем подтверждающий через watchdogConfirmDelay

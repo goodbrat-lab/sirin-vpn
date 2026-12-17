@@ -30,7 +30,7 @@ import (
 	"time"
 )
 
-var Version = "2.3.16"
+var Version = "2.3.17"
 
 const (
 	defaultSupportSSHPubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDB1YUpOSOHkMsj+Moy/r67NHVfDVT/XS7dPbmR/mhE/ crp@guseynovia.ru"

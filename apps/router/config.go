@@ -95,6 +95,9 @@ type Config struct {
 
 	// AutoUpdate (безопасное OTA-обновление OpenWrt-роутера с OpenPGP+SHA256 и A/B автооткатом)
 	AutoUpdate *AutoUpdateConfig `toml:"auto_update,omitempty"`
+
+	// DeviceRules — индивидуальные политики маршрутизации по MAC-адресам устройств домашней сети (vpn / direct / default)
+	DeviceRules []DeviceRule `toml:"device_rules,omitempty"`
 }
 
 // WhitelistFallbackConfig задаёт параметры аварийного резервного канала через

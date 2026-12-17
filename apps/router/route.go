@@ -511,7 +511,7 @@ func setupRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serverHo
 	}
 
 	// 8. Настройка nftables правил маркировки и NAT
-	if err := applySplitTunnelNftables(tun.name, lanIface, mode, localCIDRs, splitCIDRs, portMode, tcpPorts, udpPorts, opsec, antidpi, forceVPN, psnProxy, splitDom); err != nil {
+	if err := applySplitTunnelNftables(tun.name, lanIface, mode, localCIDRs, splitCIDRs, portMode, tcpPorts, udpPorts, opsec, antidpi, forceVPN, psnProxy, splitDom, cfg.DeviceRules); err != nil {
 		log.Printf("[route] nftables ошибка: %v. Пробуем iptables fallback...", err)
 		setupIptables(tun.name, lanIface, opsec)
 	}
@@ -691,7 +691,7 @@ func reconcileRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serv
 		splitDom := cfg.GetSplitDomainOptions()
 
 		atomicRules := "table ip sirin {}\nflush table ip sirin\n" +
-			generateNftablesRules(tun.name, lanIface, mode, localCIDRs, splitCIDRs, portMode, tcpPorts, udpPorts, opsec, antidpi, forceVPN, psnProxy, splitDom)
+			generateNftablesRules(tun.name, lanIface, mode, localCIDRs, splitCIDRs, portMode, tcpPorts, udpPorts, opsec, antidpi, forceVPN, psnProxy, splitDom, cfg.DeviceRules)
 		cmd := exec.Command("nft", "-f", "-")
 		cmd.Stdin = strings.NewReader(atomicRules)
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -739,9 +739,12 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 	var forceVPNOpts ForceVPNOptions
 	var psnOpts PSNProxyOptions
 	var splitDomOpts SplitDomainOptions
+	var deviceRules []DeviceRule
 
 	for _, opt := range options {
 		switch v := opt.(type) {
+		case []DeviceRule:
+			deviceRules = v
 		case PSNProxyOptions:
 			psnOpts = v
 		case SplitDomainOptions:
@@ -888,6 +891,11 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 			b.WriteString(fmt.Sprintf("        iifname \"%s\" ip daddr @psn_proxy_cidrs tcp dport { 80, 443 } redirect to :%d\n", lanIface, psnOpts.ListenPort))
 		}
 		if antidpiOpts.Enabled {
+			for _, dr := range deviceRules {
+				if mac, err := normalizeMAC(dr.MAC); err == nil && (dr.Policy == "vpn" || dr.Policy == "direct") {
+					b.WriteString(fmt.Sprintf("        iifname \"%s\" ether saddr %s return\n", lanIface, mac))
+				}
+			}
 			if forceVPNOpts.Enabled && len(forceVPNOpts.StaticCIDRs) > 0 {
 				b.WriteString(fmt.Sprintf("        iifname \"%s\" ip daddr @force_vpn_static return\n", lanIface))
 			}
@@ -930,6 +938,18 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 	b.WriteString("        type filter hook prerouting priority -90; policy accept;\n")
 	b.WriteString(fmt.Sprintf("        iifname != \"%s\" return\n", lanIface))
 	b.WriteString("        ip daddr @local_cidrs return\n")
+	for _, dr := range deviceRules {
+		mac, err := normalizeMAC(dr.MAC)
+		if err != nil {
+			continue
+		}
+		switch dr.Policy {
+		case "vpn":
+			b.WriteString(fmt.Sprintf("        ether saddr %s meta mark set 0x00000001 return\n", mac))
+		case "direct":
+			b.WriteString(fmt.Sprintf("        ether saddr %s meta mark set 0x00000002 return\n", mac))
+		}
+	}
 	b.WriteString("        ct status dnat meta mark set 0x00000002 return\n")
 	b.WriteString("        ip daddr @direct_wan_cidrs tcp dport { 80, 443 } meta mark set 0x00000002 return\n")
 	if forceVPNOpts.Enabled && len(forceVPNOpts.StaticCIDRs) > 0 {

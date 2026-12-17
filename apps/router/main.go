@@ -17,7 +17,7 @@ import (
 	"sirin/engine/desktop"
 )
 
-var Version = "2.3.16"
+var Version = "2.3.17"
 
 func main() {
 	configPath := flag.String("config", "/etc/sirin/client.toml", "путь к конфигурационному файлу TOML")
@@ -242,7 +242,19 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-hupCh:
-				log.Printf("[net] Получен сигнал SIGHUP (hotplug/reconcile) — проверка таблиц PBR и WAN...")
+				log.Printf("[net] Получен сигнал SIGHUP (hotplug/reconcile/device_rules) — проверка таблиц PBR, WAN и правил устройств...")
+				if freshCfg, ferr := LoadConfig(*configPath); ferr == nil && freshCfg != nil {
+					routeMu.Lock()
+					cfg.DeviceRules = freshCfg.DeviceRules
+					sessMu.Lock()
+					curH := activeHandle
+					curHosts := activeServerHosts
+					sessMu.Unlock()
+					if tunnelReady.Load() && curH != nil {
+						_ = setupRouting(cfg, tun, curH.Info(), curHosts, curWan)
+					}
+					routeMu.Unlock()
+				}
 				runReconcile()
 			case <-ticker.C:
 				runReconcile()

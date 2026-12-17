@@ -19,7 +19,9 @@
           "test_connection",
           "leak_check",
           "check_update",
-          "upgrade_status"
+          "upgrade_status",
+          "get_metrics_history",
+          "get_lan_devices"
         ]
       }
     },
@@ -41,7 +43,8 @@
           "enable",
           "disable",
           "reconcile",
-          "upgrade"
+          "upgrade",
+          "set_device_policy"
         ]
       }
     }

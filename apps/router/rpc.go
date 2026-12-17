@@ -130,7 +130,14 @@ func RPCSchema() map[string]any {
 		"upgrade": map[string]any{
 			"url": "str",
 		},
-		"upgrade_status": map[string]any{},
+		"upgrade_status":      map[string]any{},
+		"get_metrics_history": map[string]any{},
+		"get_lan_devices":     map[string]any{},
+		"set_device_policy": map[string]any{
+			"mac":    "str",
+			"name":   "str",
+			"policy": "str",
+		},
 	}
 }
 
@@ -376,6 +383,80 @@ func ExecuteRPC(method string, rawInput string, configPath string) (string, int)
 		cfg.AutoUpdate = &cur
 		if err := SaveConfig(configPath, cfg); err != nil {
 			return errJSON(err), 1
+		}
+		return `{"ok":true,"success":true}`, 0
+
+	case "get_metrics_history":
+		res := map[string]any{
+			"ok":      true,
+			"points":  ReadMetricsHistory(),
+			"runtime": readRuntimeState(),
+		}
+		data, _ := json.Marshal(res)
+		return string(data), 0
+
+	case "get_lan_devices":
+		cfg, _ := loadOrCreateConfig(configPath)
+		var rules []DeviceRule
+		lanIface := "br-lan"
+		if cfg != nil {
+			rules = cfg.DeviceRules
+			if cfg.LanInterface != "" {
+				lanIface = cfg.LanInterface
+			}
+		}
+		res := map[string]any{
+			"ok":      true,
+			"devices": DiscoverLANDevices(rules, lanIface),
+		}
+		data, _ := json.Marshal(res)
+		return string(data), 0
+
+	case "set_device_policy":
+		var in struct {
+			MAC    string `json:"mac"`
+			Name   string `json:"name"`
+			Policy string `json:"policy"`
+		}
+		if err := json.Unmarshal([]byte(rawInput), &in); err != nil {
+			return errJSON(err), 1
+		}
+		mac, err := normalizeMAC(in.MAC)
+		if err != nil {
+			return errJSON(err), 1
+		}
+		pol, err := normalizeDevicePolicy(in.Policy)
+		if err != nil {
+			return errJSON(err), 1
+		}
+		if err := mutateConfig(configPath, func(cfg *Config) error {
+			var next []DeviceRule
+			for _, r := range cfg.DeviceRules {
+				if rMac, merr := normalizeMAC(r.MAC); merr == nil && rMac == mac {
+					continue
+				}
+				next = append(next, r)
+			}
+			if pol != "default" {
+				next = append(next, DeviceRule{
+					MAC:    mac,
+					Name:   strings.TrimSpace(in.Name),
+					Policy: pol,
+				})
+			}
+			cfg.DeviceRules = next
+			return nil
+		}); err != nil {
+			return errJSON(err), 1
+		}
+		// Сигнализируем работающему sirin-client о применении нового правила без перезапуска VPN
+		st := rpcStatus(configPath)
+		if running, _ := st["running"].(bool); running {
+			if pid, _ := st["pid"].(int); pid > 0 {
+				if proc, perr := os.FindProcess(pid); perr == nil {
+					_ = proc.Signal(syscall.SIGHUP)
+				}
+			}
 		}
 		return `{"ok":true,"success":true}`, 0
 

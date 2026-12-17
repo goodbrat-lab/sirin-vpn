@@ -113,6 +113,25 @@ var callGetRuDirectInfo = rpc.declare({
 	expect: {}
 });
 
+var callGetMetricsHistory = rpc.declare({
+	object: 'sirin',
+	method: 'get_metrics_history',
+	expect: {}
+});
+
+var callGetLanDevices = rpc.declare({
+	object: 'sirin',
+	method: 'get_lan_devices',
+	expect: {}
+});
+
+var callSetDevicePolicy = rpc.declare({
+	object: 'sirin',
+	method: 'set_device_policy',
+	params: ['mac', 'name', 'policy'],
+	expect: {}
+});
+
 var callStart = rpc.declare({
 	object: 'sirin',
 	method: 'start',
@@ -1942,12 +1961,156 @@ return view.extend({
 			])
 		]);
 
+		// --- TAB 5: ANALYTICS (24h) & LAN DEVICES ---
+		var metricsCardsBox = E('div', { style: 'display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin: 10px 0 14px 0;' });
+		var metricsChartBox = E('div', { style: 'background: #f8f9fa; border: 1px solid #dee2e6; border-radius: 8px; padding: 12px; overflow-x: auto;' }, 'Загрузка графика за 24 часа...');
+		var lanDevicesBox = E('div', { style: 'margin-top: 10px;' }, 'Загрузка списка устройств...');
+
+		function renderMetricCard(title, value, sub, color) {
+			return E('div', { style: 'background: #fff; border: 1px solid #dee2e6; border-left: 4px solid ' + color + '; border-radius: 6px; padding: 10px 12px;' }, [
+				E('div', { style: 'font-size: 11px; color: #6c757d; text-transform: uppercase;' }, title),
+				E('div', { style: 'font-size: 18px; font-weight: bold; color: #212529; margin: 2px 0;' }, value),
+				E('div', { style: 'font-size: 11px; color: #6c757d;' }, sub || '')
+			]);
+		}
+
+		function buildSVGChart(points) {
+			if (!points || points.length < 2) {
+				return E('div', { style: 'color: #6c757d; font-size: 13px; padding: 12px;' },
+					'Накапливаются данные (точки снимаются каждые 5 минут). Уже собрано точек: ' + ((points && points.length) || 0) + '.');
+			}
+			var W = 680, H = 170, padL = 42, padR = 42, padT = 16, padB = 24;
+			var plotW = W - padL - padR, plotH = H - padT - padB;
+			var maxMbps = 10, maxRtt = 100;
+			for (var i = 0; i < points.length; i++) {
+				var mb = (points[i].speed_kbps || 0) / 1000;
+				if (mb > maxMbps) maxMbps = Math.ceil(mb / 10) * 10;
+				var rt = points[i].rtt_ms || 0;
+				if (rt > maxRtt) maxRtt = Math.ceil(rt / 50) * 50;
+			}
+			var speedPts = [], rttPts = [];
+			for (var j = 0; j < points.length; j++) {
+				var x = padL + (plotW * j) / (points.length - 1);
+				var ySpd = padT + plotH - (((points[j].speed_kbps || 0) / 1000) / maxMbps) * plotH;
+				var yRtt = padT + plotH - ((points[j].rtt_ms || 0) / maxRtt) * plotH;
+				speedPts.push(x.toFixed(1) + ',' + ySpd.toFixed(1));
+				rttPts.push(x.toFixed(1) + ',' + yRtt.toFixed(1));
+			}
+			var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;max-width:720px;height:auto;display:block;">' +
+				'<line x1="' + padL + '" y1="' + padT + '" x2="' + padL + '" y2="' + (padT + plotH) + '" stroke="#ced4da"/>' +
+				'<line x1="' + padL + '" y1="' + (padT + plotH) + '" x2="' + (W - padR) + '" y2="' + (padT + plotH) + '" stroke="#ced4da"/>' +
+				'<text x="4" y="' + (padT + 8) + '" font-size="10" fill="#28a745">' + maxMbps + ' Мбит</text>' +
+				'<text x="4" y="' + (padT + plotH) + '" font-size="10" fill="#6c757d">0</text>' +
+				'<text x="' + (W - padR + 4) + '" y="' + (padT + 8) + '" font-size="10" fill="#0069d9">' + maxRtt + ' мс</text>' +
+				'<polyline fill="none" stroke="#28a745" stroke-width="2.2" points="' + speedPts.join(' ') + '"/>' +
+				'<polyline fill="none" stroke="#0069d9" stroke-width="1.8" stroke-dasharray="4,3" points="' + rttPts.join(' ') + '"/>' +
+				'<text x="' + padL + '" y="' + (H - 5) + '" font-size="10" fill="#28a745">━━ Скорость (Мбит/с)</text>' +
+				'<text x="' + (padL + 150) + '" y="' + (H - 5) + '" font-size="10" fill="#0069d9">┅┅ Пинг RTT (мс)</text>' +
+				'<text x="' + (W - padR - 110) + '" y="' + (H - 5) + '" font-size="10" fill="#6c757d">Точек: ' + points.length + ' / 288</text>' +
+				'</svg>';
+			var wrap = E('div', {});
+			wrap.innerHTML = svg;
+			return wrap;
+		}
+
+		function refreshAnalyticsAndDevices() {
+			callGetMetricsHistory().then(function(res) {
+				var rt = (res && res.runtime) || (currentStatus && currentStatus.runtime) || {};
+				var pts = (res && res.points) || [];
+				var spdText = (rt.speed_kbps > 0) ? ((rt.speed_kbps / 1000).toFixed(1) + ' Мбит/с') : '—';
+				var rttText = (rt.speed_rtt_ms > 0) ? (rt.speed_rtt_ms + ' мс') : '—';
+				var zapText = formatBytesHuman(rt.antidpi_direct_bytes || 0);
+				var hitPct = (rt.dns_queries > 0) ? (Math.round((rt.dns_cache_hits || 0) * 100 / rt.dns_queries) + '%') : '—';
+				setElContent(metricsCardsBox, [
+					renderMetricCard('Скорость VPN', spdText, (rt.relay_label || 'Туннель') + ' • потери ' + (rt.speed_loss_pct || 0) + '%', '#28a745'),
+					renderMetricCard('Отклик (RTT)', rttText, rt.transport || 'Ожидание замера', '#0069d9'),
+					renderMetricCard('Экономия Zapret 2', zapText, 'Прямых: ' + (rt.antidpi_direct_conns || 0) + ' • В VPN: ' + (rt.antidpi_fallback_conns || 0), '#fd7e14'),
+					renderMetricCard('SmartDNS Кэш', hitPct, 'Запросов: ' + (rt.dns_queries || 0) + ' • Блок: ' + (rt.dns_blocked || 0), '#6f42c1')
+				]);
+				setElContent(metricsChartBox, buildSVGChart(pts));
+			}).catch(function() {
+				setElContent(metricsChartBox, E('div', { style: 'color:#d9534f;' }, 'Не удалось загрузить историю метрик'));
+			});
+
+			callGetLanDevices().then(function(res) {
+				var devs = (res && res.devices) || [];
+				if (!devs.length) {
+					setElContent(lanDevicesBox, E('div', { style: 'color:#6c757d;' }, 'Активных устройств в домашней сети пока не обнаружено.'));
+					return;
+				}
+				var rows = [
+					E('tr', { style: 'background: #f1f3f5; text-align: left;' }, [
+						E('th', { style: 'padding: 8px;' }, 'Устройство'),
+						E('th', { style: 'padding: 8px;' }, 'IP / MAC'),
+						E('th', { style: 'padding: 8px;' }, 'Маршрутизация (в 1 клик)')
+					])
+				];
+				for (var i = 0; i < devs.length; i++) {
+					(function(d) {
+						function makePolBtn(pol, label, activeColor) {
+							var active = (d.policy || 'default') === pol;
+							return E('button', {
+								class: 'btn cbi-button',
+								type: 'button',
+								style: 'margin-right: 4px; padding: 3px 9px; font-size: 12px;' + (active ? (' background:' + activeColor + '; color:#fff; border-color:' + activeColor + '; font-weight:bold;') : ''),
+								click: function() {
+									callSetDevicePolicy(d.mac, d.name || '', pol).then(function(r) {
+										if (r && r.ok) {
+											ui.addNotification(null, E('p', {}, 'Политика для ' + (d.name || d.mac) + ' изменена на «' + label + '» (применено без перезапуска VPN)'), 'info');
+											refreshAnalyticsAndDevices();
+										} else {
+											ui.addNotification(null, E('p', {}, (r && r.error) || 'Ошибка сохранения политики'), 'error');
+										}
+									});
+								}
+							}, label);
+						}
+						rows.push(E('tr', { style: 'border-top: 1px solid #dee2e6;' }, [
+							E('td', { style: 'padding: 8px; font-weight: bold;' }, (d.online ? '🟢 ' : '⚪ ') + (d.name || d.ip || d.mac)),
+							E('td', { style: 'padding: 8px; font-family: monospace; font-size: 12px; color: #495057;' }, (d.ip || '—') + '  (' + d.mac + ')'),
+							E('td', { style: 'padding: 8px;' }, [
+								makePolBtn('default', 'Стандарт', '#0069d9'),
+								makePolBtn('vpn', '🔒 Всегда VPN', '#28a745'),
+								makePolBtn('direct', '⚡ Напрямую WAN', '#fd7e14')
+							])
+						]));
+					})(devs[i]);
+				}
+				setElContent(lanDevicesBox, E('table', { style: 'width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #dee2e6; border-radius: 6px;' }, rows));
+			}).catch(function() {
+				setElContent(lanDevicesBox, E('div', { style: 'color:#d9534f;' }, 'Не удалось загрузить список устройств LAN'));
+			});
+		}
+
+		var btnRefreshAnalytics = E('button', {
+			class: 'btn cbi-button',
+			type: 'button',
+			click: function() { refreshAnalyticsAndDevices(); }
+		}, '↻ Обновить');
+
+		var tab5Content = E('div', {}, [
+			E('div', { class: 'cbi-section' }, [
+				E('div', { style: 'display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;' }, [
+					E('h3', { style: 'margin: 0;' }, '📈 Аналитика канала и экономии за 24 часа'),
+					btnRefreshAnalytics
+				]),
+				metricsCardsBox,
+				metricsChartBox
+			]),
+			E('div', { class: 'cbi-section' }, [
+				E('h3', {}, '🖥️ Устройства домашней сети (управление по MAC в 1 клик)'),
+				E('p', { class: 'cbi-section-descr' }, 'Выберите индивидуальный режим для любого устройства (ТВ, PlayStation, рабочий ПК). Изменения применяются мгновенно через nftables без перезапуска VPN.'),
+				lanDevicesBox
+			])
+		]);
+
 		// --- TAB SWITCHER ---
 		var tabs = [
 			{ id: 'home', label: '🏠 1. Главная и Сценарии', node: tab1Content },
 			{ id: 'sites', label: '🌍 2. Сайты и Приложения', node: tab2Content },
 			{ id: 'shield', label: '🛡️ 3. Связь и Защита', node: tab3Content },
-			{ id: 'diag', label: '📊 4. Проверка и Журнал', node: tab4Content }
+			{ id: 'diag', label: '📊 4. Проверка и Журнал', node: tab4Content },
+			{ id: 'analytics', label: '📈 5. Аналитика и Устройства', node: tab5Content }
 		];
 
 		var tabButtons = {};
@@ -1970,6 +2133,9 @@ return view.extend({
 			}
 			if (activeId === 'diag') {
 				refreshInlineLogs();
+			}
+			if (activeId === 'analytics') {
+				refreshAnalyticsAndDevices();
 			}
 		}
 
@@ -2022,6 +2188,7 @@ return view.extend({
 			tab2Content,
 			tab3Content,
 			tab4Content,
+			tab5Content,
 
 			// Unified Sticky Bottom Save Bar
 			saveBanner
