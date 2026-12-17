@@ -42,7 +42,7 @@ type HealthWatchdog struct {
 	cfg           *Config
 	tunnelReady   *atomic.Bool
 	getAntiDPI    func() *AntiDPIServer
-	onSwitch      func(reason string)
+	onSwitch      func(reason string, nextParams *ParamsResponse)
 	fetchEscalate func(ctx context.Context, apiBase, key string, excludeRelay int, excludeHost string) (*ParamsResponse, bool, error)
 	probeTarget   func(ctx context.Context, host string, port int, timeout time.Duration) error
 
@@ -53,7 +53,7 @@ type HealthWatchdog struct {
 	lastSwitchTime   string
 }
 
-func NewHealthWatchdog(cfg *Config, tunnelReady *atomic.Bool, getAntiDPI func() *AntiDPIServer, onSwitch func(reason string)) *HealthWatchdog {
+func NewHealthWatchdog(cfg *Config, tunnelReady *atomic.Bool, getAntiDPI func() *AntiDPIServer, onSwitch func(reason string, nextParams *ParamsResponse)) *HealthWatchdog {
 	return &HealthWatchdog{
 		cfg:           cfg,
 		tunnelReady:   tunnelReady,
@@ -203,9 +203,9 @@ func (w *HealthWatchdog) EvaluateAndMaybeSwitch(ctx context.Context, st desktop.
 	w.mu.Unlock()
 
 	writeRuntimeState(w.BuildRuntimeSnapshot("switching"))
-	log.Printf("[watchdog] Плавный переход на %s (%s:%d): %s", next.RelayName, next.Host, next.Port, why)
+	log.Printf("[watchdog] Make-Before-Break переход на %s (%s:%d): %s", next.RelayName, next.Host, next.Port, why)
 	if w.onSwitch != nil {
-		w.onSwitch(switchReason)
+		w.onSwitch(switchReason, resp)
 	}
 	return true, switchReason
 }

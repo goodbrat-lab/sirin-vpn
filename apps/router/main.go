@@ -13,10 +13,11 @@ import (
 	"syscall"
 	"time"
 
+	"sirin/engine"
 	"sirin/engine/desktop"
 )
 
-var Version = "2.3.14"
+var Version = "2.3.15"
 
 func main() {
 	configPath := flag.String("config", "/etc/sirin/client.toml", "путь к конфигурационному файлу TOML")
@@ -133,36 +134,65 @@ func main() {
 	// Проверка на потенциальный конфликт с sing-box / xray TPROXY
 	checkTproxyConflict(serverHosts)
 
-	// 4. Подготовка контекста и сетевого протектора
+	// 4. Подготовка контекста, HotSwapTun (Make-Before-Break) и сетевого протектора
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	hotTun := NewHotSwapTun(tun, 256)
+	defer hotTun.Close()
 
 	protector := newProtector(wan.iface, wan.gw)
 
 	var usedStream atomic.Bool
-	desktopCfg := desktop.Config{
-		Gateway:   gateway,
-		Password:  cfg.Password,
-		DeviceID:  cfg.DeviceID,
-		Ladder:    ladder,
-		Protector: protector,
-		TunnelDNS: desktop.DefaultTunnelDNS,
-		ClampMSS:  true,
-		LogFunc: func(line string) {
-			low := strings.ToLower(line)
-			if strings.Contains(low, "vless+reality поднят") || strings.Contains(low, "xhttp") && strings.Contains(low, "поднят") {
-				usedStream.Store(true)
-			}
-			log.Printf("[engine] %s", line)
-		},
+	makeDesktopCfg := func(gw string, lad *engine.Ladder) desktop.Config {
+		return desktop.Config{
+			Gateway:   gw,
+			Password:  cfg.Password,
+			DeviceID:  cfg.DeviceID,
+			Ladder:    lad,
+			Protector: protector,
+			TunnelDNS: desktop.DefaultTunnelDNS,
+			ClampMSS:  true,
+			LogFunc: func(line string) {
+				low := strings.ToLower(line)
+				if strings.Contains(low, "vless+reality поднят") || (strings.Contains(low, "xhttp") && strings.Contains(low, "поднят")) {
+					usedStream.Store(true)
+				}
+				log.Printf("[engine] %s", line)
+			},
+		}
 	}
 
-	// 5. Запуск движка через универсальный фасад
-	handle, events, err := desktop.Start(ctx, desktopCfg, tun)
+	// 5. Запуск первой сессии движка поверх HotSwapTun
+	initialFlow := hotTun.NewSessionFlow()
+	handle, events, err := desktop.Start(ctx, makeDesktopCfg(gateway, ladder), initialFlow)
 	if err != nil {
 		log.Fatalf("Ошибка запуска сессии движка: %v", err)
 	}
-	defer handle.Stop()
+
+	var sessMu sync.Mutex
+	activeHandle := handle
+	activeFlow := initialFlow
+	activeEvents := events
+	activeLadder := ladder
+	activeGateway := gateway
+	activeServerHosts := serverHosts
+	var swapping atomic.Bool
+	var dnsExtInitialized atomic.Bool
+	var doneOnce sync.Once
+
+	defer func() {
+		sessMu.Lock()
+		h := activeHandle
+		f := activeFlow
+		sessMu.Unlock()
+		if f != nil {
+			f.Detach()
+		}
+		if h != nil {
+			h.Stop()
+		}
+	}()
 
 	// 6. Перехват системных сигналов для корректного отключения и hotplug-восстановления маршрутов (SIGHUP)
 	sigCh := make(chan os.Signal, 1)
@@ -175,15 +205,22 @@ func main() {
 	curWan := wan
 
 	runReconcile := func() {
-		if !tunnelReady.Load() {
+		if !tunnelReady.Load() || swapping.Load() {
 			return
 		}
 		routeMu.Lock()
 		defer routeMu.Unlock()
-		if !tunnelReady.Load() {
+		if !tunnelReady.Load() || swapping.Load() {
 			return
 		}
-		nextWan, changed, rerr := reconcileRouting(cfg, tun, handle.Info(), serverHosts, curWan)
+		sessMu.Lock()
+		curH := activeHandle
+		curHosts := activeServerHosts
+		sessMu.Unlock()
+		if curH == nil {
+			return
+		}
+		nextWan, changed, rerr := reconcileRouting(cfg, tun, curH.Info(), curHosts, curWan)
 		if rerr != nil {
 			log.Printf("[route] Предупреждение сверки маршрутов: %v", rerr)
 			return
@@ -224,6 +261,102 @@ func main() {
 	var directWANActive bool
 	var dohCanaryActive bool
 
+	var startEventLoop func(curH *desktop.Handle, curEv <-chan desktop.Event, curHosts []string)
+
+	performHotSwap := func(reason string, nextParams *ParamsResponse) {
+		if nextParams == nil || len(nextParams.Entries) == 0 {
+			log.Printf("[hot-swap] Нет параметров нового сервера — отмена переключения")
+			return
+		}
+		if !swapping.CompareAndSwap(false, true) {
+			log.Printf("[hot-swap] Переключение уже выполняется — пропуск")
+			return
+		}
+		defer swapping.Store(false)
+
+		// 1. MAKE: собираем новую лестницу ДО остановки текущего туннеля
+		wlCfg := cfg.GetWhitelistFallbackConfig()
+		newLadder, newGw, newHosts, err := buildFromParams(nextParams, cfg.Gateway, wlCfg)
+		if err != nil {
+			log.Printf("[hot-swap] Ошибка сборки новой лестницы (%v) — остаёмся на текущем сервере без разрыва", err)
+			return
+		}
+		newLadder.SetLazyZapret(false)
+
+		sessMu.Lock()
+		oldH := activeHandle
+		oldF := activeFlow
+		oldEv := activeEvents
+		prevLadder := activeLadder
+		prevGw := activeGateway
+		prevHosts := activeServerHosts
+		sessMu.Unlock()
+
+		// 2. HOT-SWAP: мягко отсоединяем старую сессию (sirin0, nftables, RuDirect и dnsmasq остаются живыми!)
+		swapStart := time.Now()
+		log.Printf("[hot-swap] Начинаем бесшовный переход на %s (%s)...", newGw, reason)
+		if oldF != nil {
+			oldF.Detach()
+		}
+		if oldH != nil {
+			oldH.Stop()
+		}
+		if oldEv != nil {
+			waitTimer := time.NewTimer(3 * time.Second)
+			for draining := true; draining; {
+				select {
+				case _, ok := <-oldEv:
+					if !ok {
+						draining = false
+					}
+				case <-waitTimer.C:
+					draining = false
+				}
+			}
+			waitTimer.Stop()
+		}
+
+		// 3. Поднимаем новую сессию поверх того же живого HotSwapTun
+		usedStream.Store(false)
+		newFlow := hotTun.NewSessionFlow()
+		newH, newEv, serr := desktop.Start(ctx, makeDesktopCfg(newGw, newLadder), newFlow)
+		if serr != nil {
+			log.Printf("[hot-swap] Ошибка старта новой сессии (%v) — автоматический откат на прежний сервер %s!", serr, prevGw)
+			newFlow.Detach()
+			_ = os.Remove(escalatedParamsPath)
+			rbFlow := hotTun.NewSessionFlow()
+			rbH, rbEv, rerr := desktop.Start(ctx, makeDesktopCfg(prevGw, prevLadder), rbFlow)
+			if rerr != nil {
+				log.Printf("[hot-swap] КРИТИЧНО: откат не удался (%v) — завершение процесса для рестарта procd", rerr)
+				doneOnce.Do(func() { close(doneCh) })
+				return
+			}
+			sessMu.Lock()
+			activeHandle = rbH
+			activeFlow = rbFlow
+			activeEvents = rbEv
+			activeLadder = prevLadder
+			activeGateway = prevGw
+			activeServerHosts = prevHosts
+			sessMu.Unlock()
+			go startEventLoop(rbH, rbEv, prevHosts)
+			return
+		}
+
+		sessMu.Lock()
+		activeHandle = newH
+		activeFlow = newFlow
+		activeEvents = newEv
+		activeLadder = newLadder
+		activeGateway = newGw
+		activeServerHosts = newHosts
+		sessMu.Unlock()
+
+		log.Printf("[hot-swap] Бесшовный переход на %s выполнен за %v (sirin0/nftables/dnsmasq не перезапускались)",
+			newGw, time.Since(swapStart).Round(time.Millisecond))
+		go startEventLoop(newH, newEv, newHosts)
+	}
+
 	watchdog := NewHealthWatchdog(
 		cfg,
 		&tunnelReady,
@@ -232,9 +365,8 @@ func main() {
 			defer extMu.Unlock()
 			return antiDPIServer
 		},
-		func(reason string) {
-			log.Printf("[watchdog] Инициирован плавный перезапуск сессии для перехода на лучший сервер: %s", reason)
-			handle.Stop()
+		func(reason string, nextParams *ParamsResponse) {
+			go performHotSwap(reason, nextParams)
 		},
 	)
 
@@ -292,19 +424,31 @@ func main() {
 		}
 	}
 
-	go func() {
-		for ev := range events {
+	startEventLoop = func(curH *desktop.Handle, curEv <-chan desktop.Event, curHosts []string) {
+		for ev := range curEv {
 			switch ev.Kind {
 			case "ready":
 				log.Printf("[engine] Туннель готов: %s", ev.Reason)
 				routeMu.Lock()
 				curWan = resolveEffectiveWan(cfg)
 				protector.UpdateWAN(curWan.iface, curWan.gw)
-				if err := setupRouting(cfg, tun, handle.Info(), serverHosts, curWan); err != nil {
+				if dnsExtInitialized.Load() {
+					// После Hot-Swap: обновляем только host-маршрут к новому серверу без сноса nftables/RuDirect/dnsmasq!
+					if _, _, rerr := reconcileRouting(cfg, tun, curH.Info(), curHosts, curWan); rerr != nil {
+						log.Printf("[hot-swap] Предупреждение сверки маршрутов после переключения: %v", rerr)
+					}
+					tunnelReady.Store(true)
+					routeMu.Unlock()
+					ConfirmPendingUpdate()
+					writeRuntimeState(watchdog.BuildRuntimeSnapshot("connected"))
+					continue
+				}
+				if err := setupRouting(cfg, tun, curH.Info(), curHosts, curWan); err != nil {
 					log.Printf("[route] Ошибка настройки маршрутов: %v", err)
 				}
 				tunnelReady.Store(true)
 				routeMu.Unlock()
+				dnsExtInitialized.Store(true)
 
 				extMu.Lock()
 				needDnsmasqRestart := false
@@ -481,19 +625,24 @@ func main() {
 			case "stopped":
 				tunnelReady.Store(false)
 				log.Printf("[engine] Завершено: %s", ev.Reason)
+				if swapping.Load() {
+					// Штатное завершение старой сессии при Hot-Swap — НЕ чистим маршруты/dnsmasq и НЕ закрываем процесс!
+					return
+				}
 				lowReason := strings.ToLower(ev.Reason)
 				if !usedStream.Load() && (strings.Contains(lowReason, "канал молчит") || strings.Contains(lowReason, "silence")) {
 					markUDPDemoted(ev.Reason)
 				}
 				stopDnsExtensions()
 				routeMu.Lock()
-				cleanupRouting(cfg, tun, serverHosts, curWan)
+				cleanupRouting(cfg, tun, curHosts, curWan)
 				routeMu.Unlock()
-				close(doneCh)
+				doneOnce.Do(func() { close(doneCh) })
 				return
 			}
 		}
-	}()
+	}
+	go startEventLoop(handle, events, serverHosts)
 
 	go RunAutoUpdateLoop(ctx, cfg, *configPath)
 	go watchdog.Run(ctx)
@@ -513,12 +662,23 @@ func main() {
 		tunnelReady.Store(false)
 		log.Printf("Получен сигнал %s, завершение работы...", sig)
 		stopDnsExtensions()
+		sessMu.Lock()
+		curH := activeHandle
+		curF := activeFlow
+		curHosts := activeServerHosts
+		sessMu.Unlock()
 		routeMu.Lock()
-		cleanupRouting(cfg, tun, serverHosts, curWan)
+		cleanupRouting(cfg, tun, curHosts, curWan)
 		cleanupKillSwitch()
 		routeMu.Unlock()
-		handle.Stop()
+		if curF != nil {
+			curF.Detach()
+		}
+		if curH != nil {
+			curH.Stop()
+		}
 		cancel()
+		hotTun.Close()
 		tun.Close()
 	case <-doneCh:
 		log.Println("Сессия туннеля завершена.")

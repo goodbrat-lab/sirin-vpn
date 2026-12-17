@@ -87,8 +87,12 @@ func TestHealthWatchdogEscalationAndCooldown(t *testing.T) {
 	var switchedCount atomic.Int32
 
 	cfg := &Config{Password: "11111111-2222-4333-8444-555555555555", APIURL: "https://crp.guseynovia.ru"}
-	w := NewHealthWatchdog(cfg, &ready, nil, func(reason string) {
+	var gotNextHost string
+	w := NewHealthWatchdog(cfg, &ready, nil, func(reason string, nextParams *ParamsResponse) {
 		switchedCount.Add(1)
+		if nextParams != nil && len(nextParams.Entries) > 0 {
+			gotNextHost = nextParams.Entries[0].Host
+		}
 	})
 	w.fetchEscalate = func(ctx context.Context, apiBase, key string, excludeRelay int, excludeHost string) (*ParamsResponse, bool, error) {
 		return &ParamsResponse{
@@ -119,8 +123,8 @@ func TestHealthWatchdogEscalationAndCooldown(t *testing.T) {
 	if sw, _ := w.EvaluateAndMaybeSwitch(context.Background(), badStatus, now.Add(30*time.Second)); !sw {
 		t.Fatalf("expected switch on confirmed degradation with reachable alternative")
 	}
-	if switchedCount.Load() != 1 {
-		t.Fatalf("expected switchedCount=1, got %d", switchedCount.Load())
+	if switchedCount.Load() != 1 || gotNextHost != "198.51.100.2" {
+		t.Fatalf("expected switchedCount=1 host=198.51.100.2, got count=%d host=%q", switchedCount.Load(), gotNextHost)
 	}
 
 	// 4. Сразу после переключения активен cooldown (3 мин) — даже 2 плохих замера не триггерят шторм
@@ -234,5 +238,78 @@ func TestZapretAutoTuneSelectionAndPersistence(t *testing.T) {
 		})
 	if profFail.Strategy != "vpn-only" || profFail.YouTubeOK || profFail.DiscordOK {
 		t.Fatalf("expected vpn-only fallback profile, got %+v", profFail)
+	}
+}
+
+type mockPacketFlow struct {
+	inCh  chan []byte
+	outCh chan []byte
+}
+
+func (m *mockPacketFlow) ReadBatch() []byte {
+	pkt, ok := <-m.inCh
+	if !ok {
+		return nil
+	}
+	return pkt
+}
+
+func (m *mockPacketFlow) WriteBatch(b []byte) bool {
+	cp := append([]byte(nil), b...)
+	m.outCh <- cp
+	return true
+}
+
+func TestHotSwapTunSeamlessSwitchAndBuffering(t *testing.T) {
+	mock := &mockPacketFlow{
+		inCh:  make(chan []byte, 16),
+		outCh: make(chan []byte, 16),
+	}
+	hot := NewHotSwapTun(mock, 32)
+	defer func() {
+		close(mock.inCh)
+		hot.Close()
+	}()
+
+	// 1. Первая сессия получает пакет pkt1 и пишет ответ resp1
+	s1 := hot.NewSessionFlow()
+	mock.inCh <- []byte("pkt1")
+	if got := string(s1.ReadBatch()); got != "pkt1" {
+		t.Fatalf("session1 expected pkt1, got %q", got)
+	}
+	if !s1.WriteBatch([]byte("resp1")) {
+		t.Fatalf("session1 WriteBatch failed")
+	}
+	if got := string(<-mock.outCh); got != "resp1" {
+		t.Fatalf("expected resp1, got %q", got)
+	}
+
+	// 2. Отсоединяем старую сессию (как при Make-Before-Break Hot-Swap)
+	s1.Detach()
+	if got := s1.ReadBatch(); got != nil {
+		t.Fatalf("detached session1 ReadBatch must return nil, got %q", string(got))
+	}
+	if s1.WriteBatch([]byte("stale")) {
+		t.Fatalf("detached session1 WriteBatch must return false")
+	}
+
+	// 3. Во время паузы переключения из LAN приходят пакеты pkt2 и pkt3 — они буферизуются в HotSwapTun
+	mock.inCh <- []byte("pkt2")
+	mock.inCh <- []byte("pkt3")
+	time.Sleep(20 * time.Millisecond)
+
+	// 4. Новая сессия s2 мгновенно подхватывает буферизованные пакеты без потери и пишет resp2
+	s2 := hot.NewSessionFlow()
+	if got := string(s2.ReadBatch()); got != "pkt2" {
+		t.Fatalf("session2 expected pkt2, got %q", got)
+	}
+	if got := string(s2.ReadBatch()); got != "pkt3" {
+		t.Fatalf("session2 expected pkt3, got %q", got)
+	}
+	if !s2.WriteBatch([]byte("resp2")) {
+		t.Fatalf("session2 WriteBatch failed")
+	}
+	if got := string(<-mock.outCh); got != "resp2" {
+		t.Fatalf("expected resp2, got %q", got)
 	}
 }
