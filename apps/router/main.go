@@ -17,7 +17,7 @@ import (
 	"sirin/engine/desktop"
 )
 
-var Version = "2.3.17"
+var Version = "2.3.18"
 
 func main() {
 	configPath := flag.String("config", "/etc/sirin/client.toml", "путь к конфигурационному файлу TOML")
@@ -587,6 +587,14 @@ func main() {
 	go watchdog.Run(ctx)
 	if cfg.IsAntiDPIEnabled() {
 		go RunZapretAutoTuneLoop(ctx, cfg.GetAntiDPIConfig().SplitPos)
+	}
+	webUI := NewWebUIServer(*configPath, DefaultWebUIPort, func() *SmartDNSServer {
+		extMu.Lock()
+		defer extMu.Unlock()
+		return smartDNSServer
+	})
+	if err := webUI.Start(ctx); err != nil {
+		log.Printf("[webui] Внимание: не удалось запустить встроенный Web UI (:%d): %v", DefaultWebUIPort, err)
 	}
 	// Если работает отдельный Out-of-Band сервис /etc/init.d/sirin-assist, не дублируем поллинг внутри VPN-демона.
 	// Встроенный цикл запускается только как страховка на старых/нестандартных установках без sirin-assist.

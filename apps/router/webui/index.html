@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sirin VPN — Панель управления роутером</title>
+<style>
+:root{
+  --bg:#0b1120; --surface:#111827; --card:#162033; --border:#24324a;
+  --text:#f1f5f9; --muted:#94a3b8; --accent:#6366f1; --accent2:#818cf8;
+  --green:#10b981; --amber:#f59e0b; --red:#ef4444; --cyan:#06b6d4;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.45;min-height:100vh}
+.wrap{max-width:1120px;margin:0 auto;padding:18px 16px 64px}
+header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:14px;padding:16px 20px;background:linear-gradient(135deg,#131d33,#0f172a);border:1px solid var(--border);border-radius:16px;margin-bottom:18px;box-shadow:0 10px 30px rgba(0,0,0,.35)}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--cyan));display:flex;align-items:center;justify-content:center;font-weight:800;font-size:20px;color:#fff;box-shadow:0 4px 14px rgba(99,102,241,.4)}
+.brand h1{font-size:19px;font-weight:700;letter-spacing:-.01em}
+.brand small{display:block;color:var(--muted);font-size:12px}
+.hdr-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;font-size:12px;font-weight:600;background:#1e293b;border:1px solid var(--border)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.dot.on{background:var(--green);box-shadow:0 0 10px var(--green)}
+.dot.warn{background:var(--amber)}
+.dot.err{background:var(--red)}
+.btn{border:1px solid var(--border);background:#1e293b;color:var(--text);padding:8px 14px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;transition:.15s}
+.btn:hover{background:#293548;border-color:#3b4d6b}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{background:#4f46e5}
+.btn.danger{background:rgba(239,68,68,.15);border-color:rgba(239,68,68,.4);color:#fca5a5}
+.btn.sm{padding:4px 9px;font-size:11.5px;border-radius:7px}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:18px;background:var(--surface);padding:6px;border-radius:14px;border:1px solid var(--border)}
+.tab{flex:1;min-width:130px;text-align:center;padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;color:var(--muted);cursor:pointer;transition:.15s;border:none;background:transparent}
+.tab:hover{color:var(--text);background:rgba(255,255,255,.04)}
+.tab.active{background:var(--accent);color:#fff;box-shadow:0 4px 12px rgba(99,102,241,.35)}
+.panel{display:none}
+.panel.active{display:block;animation:fade .18s ease}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.grid4{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px 18px;margin-bottom:14px}
+.kpi{position:relative;overflow:hidden}
+.kpi .lbl{font-size:11.5px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+.kpi .val{font-size:24px;font-weight:800;margin:4px 0}
+.kpi .sub{font-size:12px;color:var(--muted)}
+.kpi.g{border-top:3px solid var(--green)} .kpi.b{border-top:3px solid var(--cyan)}
+.kpi.a{border-top:3px solid var(--amber)} .kpi.p{border-top:3px solid var(--accent)}
+.card h2{font-size:15px;font-weight:700;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.svc-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
+.svc{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;font-size:13px}
+.badge{padding:3px 8px;border-radius:6px;font-size:11px;font-weight:700}
+.b-vpn{background:rgba(99,102,241,.2);color:#a5b4fc}
+.b-zapret2{background:rgba(16,185,129,.2);color:#6ee7b7}
+.b-direct{background:rgba(6,182,212,.2);color:#67e8f9}
+.b-blocked{background:rgba(239,68,68,.2);color:#fca5a5}
+.b-psn_proxy{background:rgba(245,158,11,.2);color:#fcd34d}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--border)}
+th{color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.03em}
+tr:hover td{background:rgba(255,255,255,.02)}
+input[type=text],input[type=password]{width:100%;background:var(--surface);border:1px solid var(--border);color:var(--text);padding:9px 12px;border-radius:10px;font-size:13.5px;outline:none}
+input:focus{border-color:var(--accent)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid rgba(36,50,74,.6)}
+.row:last-child{border-bottom:none}
+.switch{position:relative;display:inline-block;width:44px;height:24px;flex-shrink:0}
+.switch input{opacity:0;width:0;height:0}
+.slider{position:absolute;cursor:pointer;inset:0;background:#334155;border-radius:24px;transition:.2s}
+.slider:before{content:"";position:absolute;height:18px;width:18px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.2s}
+input:checked+.slider{background:var(--green)}
+input:checked+.slider:before{transform:translateX(20px)}
+pre{background:#090d16;border:1px solid var(--border);border-radius:10px;padding:12px;font-size:12px;color:#cbd5e1;max-height:420px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.toast{position:fixed;right:18px;bottom:18px;background:#1e293b;border:1px solid var(--accent);color:#fff;padding:11px 16px;border-radius:12px;font-size:13px;font-weight:600;box-shadow:0 10px 25px rgba(0,0,0,.45);opacity:0;transform:translateY(10px);transition:.2s;pointer-events:none;z-index:99}
+.toast.show{opacity:1;transform:none}
+.pol-btn.active-default{background:var(--accent);border-color:var(--accent);color:#fff}
+.pol-btn.active-vpn{background:var(--green);border-color:var(--green);color:#fff}
+.pol-btn.active-direct{background:var(--amber);border-color:var(--amber);color:#111}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo">S</div>
+      <div>
+        <h1>Sirin VPN <span id="ver" style="font-size:12px;color:var(--accent2);font-weight:600"></span></h1>
+        <small id="modeLine">Загрузка состояния роутера...</small>
+      </div>
+    </div>
+    <div class="hdr-right">
+      <span class="pill" id="vpnPill"><span class="dot" id="vpnDot"></span><span id="vpnTxt">Проверка...</span></span>
+      <span class="pill" id="assistPill"><span class="dot" id="assistDot"></span><span id="assistTxt">Assist...</span></span>
+      <button class="btn" onclick="svc('restart')">↻ Перезапуск</button>
+      <button class="btn danger" onclick="svc('stop')">■ Стоп</button>
+    </div>
+  </header>
+
+  <div class="tabs">
+    <button class="tab active" onclick="openTab('dash',this)">📊 Дашборд</button>
+    <button class="tab" onclick="openTab('live',this)">⚡ Живые соединения</button>
+    <button class="tab" onclick="openTab('devs',this)">🖥️ Устройства сети</button>
+    <button class="tab" onclick="openTab('cfg',this)">⚙️ Настройки</button>
+    <button class="tab" onclick="openTab('logs',this)">📜 Журнал</button>
+  </div>
+
+  <!-- DASHBOARD -->
+  <section id="tab-dash" class="panel active">
+    <div class="grid4">
+      <div class="card kpi g"><div class="lbl">Скорость туннеля</div><div class="val" id="kSpeed">—</div><div class="sub" id="kRelay">Ожидание замера</div></div>
+      <div class="card kpi b"><div class="lbl">Отклик (RTT)</div><div class="val" id="kRtt">—</div><div class="sub" id="kLoss">Потери: —</div></div>
+      <div class="card kpi a"><div class="lbl">Экономия Zapret 2</div><div class="val" id="kZap">—</div><div class="sub" id="kZapSub">Прямых: 0 • В VPN: 0</div></div>
+      <div class="card kpi p"><div class="lbl">SmartDNS Кэш</div><div class="val" id="kDns">—</div><div class="sub" id="kDnsSub">Запросов: 0 • Блок: 0</div></div>
+    </div>
+
+    <div class="card">
+      <h2><span>📈 Канал за 24 часа (Скорость и RTT)</span><span style="font-size:12px;color:var(--muted)" id="chartInfo"></span></h2>
+      <div id="chartBox" style="min-height:150px"></div>
+    </div>
+
+    <div class="card">
+      <h2><span>🧠 Персональный обход Zapret 2 по сервисам</span><span style="font-size:12px;color:var(--muted)">Автоподбор под вашего провайдера</span></h2>
+      <div class="svc-grid" id="svcGrid"></div>
+    </div>
+  </section>
+
+  <!-- LIVE FEED -->
+  <section id="tab-live" class="panel">
+    <div class="card">
+      <h2>
+        <span>⚡ Живой монитор доменов и маршрутов</span>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input type="text" id="liveFilter" placeholder="Поиск домена..." style="width:220px;padding:6px 10px" oninput="renderLive()">
+          <button class="btn sm" onclick="loadLive()">↻ Обновить</button>
+        </div>
+      </h2>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Время</th><th>Домен</th><th>Маршрут</th><th>Детали</th><th>Действие в 1 клик</th></tr></thead>
+          <tbody id="liveBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- DEVICES -->
+  <section id="tab-devs" class="panel">
+    <div class="card">
+      <h2><span>🖥️ Устройства домашней сети</span><button class="btn sm" onclick="loadDevices()">↻ Обновить</button></h2>
+      <p style="font-size:12.5px;color:var(--muted);margin-bottom:12px">Индивидуальная политика по MAC-адресу применяется мгновенно через nftables без перезапуска VPN.</p>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Устройство</th><th>IP / MAC</th><th>Политика маршрутизации</th></tr></thead>
+          <tbody id="devsBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- CONFIG -->
+  <section id="tab-cfg" class="panel">
+    <div class="card">
+      <h2><span>⚙️ Основные настройки Sirin</span><button class="btn primary" onclick="saveConfig()">💾 Сохранить</button></h2>
+      <div class="row">
+        <div style="flex:1"><strong>Ключ доступа (UUID из @sirin_crp_bot)</strong><div style="font-size:12px;color:var(--muted)">Оставьте пустым, если ключ ещё не выдан</div></div>
+        <div style="display:flex;gap:6px;width:360px;max-width:100%">
+          <input type="password" id="cPass" placeholder="xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx">
+          <button class="btn sm" onclick="togglePass()">👁</button>
+        </div>
+      </div>
+      <div class="row"><div><strong>RuDirect (Российские сайты напрямую)</strong><div style="font-size:12px;color:var(--muted)">8641 подсеть РФ + nftables Flow Offload на гигабите</div></div><label class="switch"><input type="checkbox" id="cRu"><span class="slider"></span></label></div>
+      <div class="row"><div><strong>Anti-DPI (Zapret 2)</strong><div style="font-size:12px;color:var(--muted)">Автоподбор стратегии под провайдера + экономия трафика VPS</div></div><label class="switch"><input type="checkbox" id="cAd"><span class="slider"></span></label></div>
+      <div class="row"><div><strong>Kill Switch</strong><div style="font-size:12px;color:var(--muted)">Защита от утечки трафика мимо туннеля при обрыве</div></div><label class="switch"><input type="checkbox" id="cKs"><span class="slider"></span></label></div>
+      <div class="row"><div><strong>Подавление браузерного DoH</strong><div style="font-size:12px;color:var(--muted)">Не даёт Chrome/Firefox обходить правила маршрутизации роутера</div></div><label class="switch"><input type="checkbox" id="cDoh"><span class="slider"></span></label></div>
+      <div class="row"><div><strong>Блокировка рекламы и трекеров (SmartDNS)</strong><div style="font-size:12px;color:var(--muted)">Мгновенный NXDOMAIN на уровне роутера</div></div><label class="switch"><input type="checkbox" id="cDnsF"><span class="slider"></span></label></div>
+      <div class="row"><div><strong>Принудительный VPN для ИИ / зарубежных сервисов</strong><div style="font-size:12px;color:var(--muted)">ChatGPT, Claude, Gemini, Autodesk, PlayStation</div></div><label class="switch"><input type="checkbox" id="cFv"><span class="slider"></span></label></div>
+    </div>
+  </section>
+
+  <!-- LOGS -->
+  <section id="tab-logs" class="panel">
+    <div class="card">
+      <h2>
+        <span>📜 Системный журнал (logread)</span>
+        <div style="display:flex;gap:8px">
+          <button class="btn sm" onclick="loadLogs()">↻ Обновить</button>
+          <button class="btn sm primary" onclick="downloadDiag()">⬇ Скачать отчёт диагностики</button>
+        </div>
+      </h2>
+      <pre id="logsPre">Загрузка...</pre>
+    </div>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+let liveCache = [];
+let activeTab = 'dash';
+
+function toast(msg){
+  const t=document.getElementById('toast');
+  t.textContent=msg; t.classList.add('show');
+  setTimeout(()=>t.classList.remove('show'),3000);
+}
+function fmtBytes(b){
+  b=Number(b)||0;
+  if(b>=1073741824) return (b/1073741824).toFixed(1)+' ГБ';
+  if(b>=1048576) return (b/1048576).toFixed(1)+' МБ';
+  if(b>=1024) return Math.round(b/1024)+' КБ';
+  return b+' Б';
+}
+function openTab(id,btn){
+  activeTab=id;
+  document.querySelectorAll('.panel').forEach(p=>p.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));
+  document.getElementById('tab-'+id).classList.add('active');
+  if(btn) btn.classList.add('active');
+  if(id==='live') loadLive();
+  if(id==='devs') loadDevices();
+  if(id==='cfg') loadConfig();
+  if(id==='logs') loadLogs();
+}
+function togglePass(){
+  const el=document.getElementById('cPass');
+  el.type = el.type==='password'?'text':'password';
+}
+
+async function api(url, opts){
+  const r = await fetch(url, opts);
+  return r.json();
+}
+
+async function loadStatusAndMetrics(){
+  try{
+    const [st, met] = await Promise.all([api('/api/status'), api('/api/metrics')]);
+    document.getElementById('ver').textContent = 'v'+(st.version||'');
+    const rt = st.runtime || {};
+    const run = !!st.running;
+    document.getElementById('vpnDot').className = 'dot '+(run?'on':'err');
+    document.getElementById('vpnTxt').textContent = run ? ('VPN активен') : 'Остановлен';
+
+    const ra = st.remote_assist || {};
+    document.getElementById('assistDot').className = 'dot '+(ra.connected?'on':'warn');
+    document.getElementById('assistTxt').textContent = ra.connected ? '🔐 Assist онлайн' : 'Assist ожидание';
+
+    let mode = run ? ((rt.transport||'Подключение...') + (rt.relay_label ? ' • '+rt.relay_label : '')) : 'Защита остановлена';
+    if(run && rt.antidpi_enabled) mode += ' + Zapret 2';
+    document.getElementById('modeLine').textContent = mode;
+
+    document.getElementById('kSpeed').textContent = rt.speed_kbps>0 ? (rt.speed_kbps/1000).toFixed(1)+' Мбит/с' : '—';
+    document.getElementById('kRelay').textContent = rt.relay_label || 'Туннель';
+    document.getElementById('kRtt').textContent = rt.speed_rtt_ms>0 ? rt.speed_rtt_ms+' мс' : '—';
+    document.getElementById('kLoss').textContent = 'Потери: '+(rt.speed_loss_pct||0)+'%';
+    document.getElementById('kZap').textContent = fmtBytes(rt.antidpi_direct_bytes||0);
+    document.getElementById('kZapSub').textContent = 'Прямых: '+(rt.antidpi_direct_conns||0)+' • В VPN: '+(rt.antidpi_fallback_conns||0);
+    const q = rt.dns_queries||0, h = rt.dns_cache_hits||0;
+    document.getElementById('kDns').textContent = q>0 ? Math.round(h*100/q)+'%' : '—';
+    document.getElementById('kDnsSub').textContent = 'Запросов: '+q+' • Блок: '+(rt.dns_blocked||0);
+
+    renderServices(rt.antidpi_services || {});
+    renderChart((met && met.points) || []);
+  }catch(e){}
+}
+
+function renderServices(svcs){
+  const names = {youtube:'YouTube', discord:'Discord', instagram:'Instagram', rutracker:'Rutracker'};
+  const grid = document.getElementById('svcGrid');
+  const keys = Object.keys(names);
+  grid.innerHTML = keys.map(k=>{
+    const v = svcs[k] || 'ожидание';
+    const isVpn = v==='vpn-only';
+    const cls = isVpn ? 'b-vpn' : (v==='ожидание' ? 'b-psn_proxy' : 'b-zapret2');
+    const lbl = isVpn ? '🔒 VPN fast-path' : (v==='ожидание' ? '⏳ Тест...' : '⚡ '+v);
+    return `<div class="svc"><strong>${names[k]}</strong><span class="badge ${cls}">${lbl}</span></div>`;
+  }).join('');
+}
+
+function renderChart(pts){
+  document.getElementById('chartInfo').textContent = 'Точек: '+pts.length+' / 288';
+  const box = document.getElementById('chartBox');
+  if(pts.length<2){
+    box.innerHTML = '<div style="color:var(--muted);font-size:13px;padding:14px">Накапливаются данные (замер каждые 5 минут)...</div>';
+    return;
+  }
+  const W=760,H=180,pL=44,pR=44,pT=14,pB=24,pW=W-pL-pR,pH=H-pT-pB;
+  let maxM=10,maxR=100;
+  pts.forEach(p=>{maxM=Math.max(maxM,Math.ceil(((p.speed_kbps||0)/1000)/10)*10);maxR=Math.max(maxR,Math.ceil((p.rtt_ms||0)/50)*50);});
+  const sp=[],rt=[];
+  pts.forEach((p,i)=>{
+    const x=pL+(pW*i)/(pts.length-1);
+    const ys=pT+pH-(((p.speed_kbps||0)/1000)/maxM)*pH;
+    const yr=pT+pH-((p.rtt_ms||0)/maxR)*pH;
+    sp.push(x.toFixed(1)+','+ys.toFixed(1));
+    rt.push(x.toFixed(1)+','+yr.toFixed(1));
+  });
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block">
+    <line x1="${pL}" y1="${pT}" x2="${pL}" y2="${pT+pH}" stroke="#24324a"/>
+    <line x1="${pL}" y1="${pT+pH}" x2="${W-pR}" y2="${pT+pH}" stroke="#24324a"/>
+    <text x="4" y="${pT+8}" font-size="10" fill="#10b981">${maxM} Мбит</text>
+    <text x="${W-pR+4}" y="${pT+8}" font-size="10" fill="#06b6d4">${maxR} мс</text>
+    <polyline fill="none" stroke="#10b981" stroke-width="2.5" points="${sp.join(' ')}"/>
+    <polyline fill="none" stroke="#06b6d4" stroke-width="1.8" stroke-dasharray="4,3" points="${rt.join(' ')}"/>
+    <text x="${pL}" y="${H-4}" font-size="10" fill="#10b981">━━ Скорость (Мбит/с)</text>
+    <text x="${pL+160}" y="${H-4}" font-size="10" fill="#06b6d4">┅┅ Пинг RTT (мс)</text>
+  </svg>`;
+}
+
+async function loadLive(){
+  try{
+    const res = await api('/api/live');
+    liveCache = (res && res.events) || [];
+    renderLive();
+  }catch(e){}
+}
+function renderLive(){
+  const f = (document.getElementById('liveFilter').value||'').trim().toLowerCase();
+  const rows = liveCache.filter(ev=>!f || ev.domain.toLowerCase().includes(f));
+  const tb = document.getElementById('liveBody');
+  if(!rows.length){
+    tb.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">Событий пока нет (откройте любой сайт на телефоне или ПК)</td></tr>';
+    return;
+  }
+  const rLbl = {vpn:'🔒 VPN',zapret2:'⚡ Zapret 2',direct:'🌐 Прямой',blocked:'🚫 Блок',psn_proxy:'🎮 Прокси'};
+  tb.innerHTML = rows.slice(0,100).map(ev=>`<tr>
+    <td style="color:var(--muted);font-family:monospace">${ev.time}</td>
+    <td><strong>${ev.domain}</strong></td>
+    <td><span class="badge b-${ev.route}">${rLbl[ev.route]||ev.route}</span></td>
+    <td style="color:var(--muted);font-size:12px">${ev.detail||''}</td>
+    <td style="white-space:nowrap">
+      <button class="btn sm" onclick="overrideDom('${ev.domain}','vpn')">🔒 В VPN</button>
+      <button class="btn sm" onclick="overrideDom('${ev.domain}','direct')">⚡ Напрямую</button>
+      <button class="btn sm danger" onclick="overrideDom('${ev.domain}','block')">🚫</button>
+    </td>
+  </tr>`).join('');
+}
+async function overrideDom(domain, action){
+  const res = await api('/api/domain-override',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({domain,action})});
+  if(res.ok){ toast('Правило для '+domain+' ('+action+') применено мгновенно!'); loadLive(); }
+  else toast('Ошибка: '+(res.error||''));
+}
+
+async function loadDevices(){
+  const res = await api('/api/devices');
+  const devs = (res && res.devices) || [];
+  const tb = document.getElementById('devsBody');
+  tb.innerHTML = devs.map(d=>{
+    const p = d.policy||'default';
+    return `<tr>
+      <td>${d.online?'🟢':'⚪'} <strong>${d.name||d.ip}</strong></td>
+      <td style="font-family:monospace;color:var(--muted);font-size:12px">${d.ip} • ${d.mac}</td>
+      <td style="white-space:nowrap">
+        <button class="btn sm pol-btn ${p==='default'?'active-default':''}" onclick="setDevPol('${d.mac}','${(d.name||'').replace(/'/g,'')}','default')">Стандарт</button>
+        <button class="btn sm pol-btn ${p==='vpn'?'active-vpn':''}" onclick="setDevPol('${d.mac}','${(d.name||'').replace(/'/g,'')}','vpn')">🔒 Всегда VPN</button>
+        <button class="btn sm pol-btn ${p==='direct'?'active-direct':''}" onclick="setDevPol('${d.mac}','${(d.name||'').replace(/'/g,'')}','direct')">⚡ Напрямую WAN</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+async function setDevPol(mac,name,policy){
+  const res = await api('/api/devices/policy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mac,name,policy})});
+  if(res.ok){ toast('Политика устройства применена без перезапуска VPN'); loadDevices(); }
+  else toast('Ошибка: '+(res.error||''));
+}
+
+async function loadConfig(){
+  const c = await api('/api/config');
+  document.getElementById('cPass').value = c.password||'';
+  document.getElementById('cRu').checked = !!c.ru_direct;
+  document.getElementById('cAd').checked = !!c.antidpi_enabled;
+  document.getElementById('cKs').checked = !!c.kill_switch;
+  document.getElementById('cDoh').checked = !!c.block_doh;
+  document.getElementById('cDnsF').checked = !!c.dns_filter_enabled;
+  document.getElementById('cFv').checked = !!c.force_vpn_enabled;
+}
+async function saveConfig(){
+  const body = {
+    password: document.getElementById('cPass').value.trim(),
+    ru_direct: document.getElementById('cRu').checked,
+    antidpi_enabled: document.getElementById('cAd').checked,
+    kill_switch: document.getElementById('cKs').checked,
+    block_doh: document.getElementById('cDoh').checked,
+    dns_filter_enabled: document.getElementById('cDnsF').checked,
+    force_vpn_enabled: document.getElementById('cFv').checked
+  };
+  const res = await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(res.ok) toast('Настройки сохранены! Нажмите «↻ Перезапуск» для применения.');
+  else toast('Ошибка: '+(res.error||''));
+}
+
+async function loadLogs(){
+  const res = await api('/api/logs');
+  document.getElementById('logsPre').textContent = (res && res.logs) || 'Журнал пуст';
+}
+async function downloadDiag(){
+  toast('Сбор полного отчёта...');
+  const res = await api('/api/diag');
+  const blob = new Blob([res.report||''],{type:'text/plain;charset=utf-8'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = res.filename || 'sirin-diag.txt';
+  a.click();
+}
+async function svc(action){
+  await api('/api/service/'+action,{method:'POST'});
+  toast('Команда «'+action+'» отправлена службе Sirin');
+  setTimeout(loadStatusAndMetrics, 2500);
+}
+
+loadStatusAndMetrics();
+setInterval(()=>{
+  loadStatusAndMetrics();
+  if(activeTab==='live') loadLive();
+}, 3000);
+</script>
+</body>
+</html>

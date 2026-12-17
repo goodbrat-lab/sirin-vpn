@@ -21,9 +21,10 @@ type RuntimeState struct {
 	ServerHost         string `json:"server_host,omitempty"`          // активный хост/IP сервера
 	RelayID            int    `json:"relay_id"`                       // 0 = Direct NL, >0 = Relay ID
 	RelayLabel         string `json:"relay_label,omitempty"`          // например: "Москва (Relay 1)" / "Германия (Relay 2)" / "Нидерланды (Direct)"
-	AntiDPIEnabled     bool   `json:"antidpi_enabled"`                // реально ли включён и работает Anti-DPI (Zapret 2)
-	AntiDPIStrategy    string `json:"antidpi_strategy,omitempty"`     // подобранная под провайдера стратегия Zapret 2
-	AntiDPIDirectConns int64  `json:"antidpi_direct_conns"`           // сколько соединений прошло напрямую через Zapret 2
+	AntiDPIEnabled     bool              `json:"antidpi_enabled"`                // реально ли включён и работает Anti-DPI (Zapret 2)
+	AntiDPIStrategy    string            `json:"antidpi_strategy,omitempty"`     // подобранная под провайдера стратегия Zapret 2
+	AntiDPIServices    map[string]string `json:"antidpi_services,omitempty"`     // персональные стратегии по сервисам (youtube/discord/instagram/rutracker)
+	AntiDPIDirectConns int64             `json:"antidpi_direct_conns"`           // сколько соединений прошло напрямую через Zapret 2
 	AntiDPIDirectBytes int64  `json:"antidpi_direct_bytes"`           // сколько байт сэкономлено на VPS через Zapret 2
 	AntiDPIFallback    int64  `json:"antidpi_fallback_conns"`         // сколько соединений переведено в VPN (RST/block)
 	AntiDPIThrottled   int64  `json:"antidpi_throttled_conns"`        // сколько потоков переведено в VPN из-за throttling ТСПУ

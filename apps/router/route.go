@@ -514,6 +514,9 @@ func setupRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serverHo
 	if err := applySplitTunnelNftables(tun.name, lanIface, mode, localCIDRs, splitCIDRs, portMode, tcpPorts, udpPorts, opsec, antidpi, forceVPN, psnProxy, splitDom, cfg.DeviceRules); err != nil {
 		log.Printf("[route] nftables ошибка: %v. Пробуем iptables fallback...", err)
 		setupIptables(tun.name, lanIface, opsec)
+	} else if wan.iface != "" {
+		// 8b. Аппаратный/программный nftables Flow Offload для прямого WAN/RuDirect трафика (AX3000T / AX3600)
+		applyFlowOffloadNftables(lanIface, wan.iface, tun.name)
 	}
 
 	// 9. Настройка Kill Switch (inet sirin_killswitch)
@@ -1176,6 +1179,7 @@ func cleanupRouting(cfg *Config, tun *tunDevice, serverHosts []string, wan wanIn
 
 	// 1. Удалить nftables таблицы (ip sirin и inet sirin_opsec)
 	_ = exec.Command("nft", "delete", "table", "ip", "sirin").Run()
+	_ = exec.Command("nft", "delete", "table", "ip", "sirin_offload").Run()
 	_ = exec.Command("nft", "delete", "table", "inet", "sirin_opsec").Run()
 
 	// 2. Удалить ip rule для таблиц 100 и 200
@@ -1371,4 +1375,46 @@ func runCmd(name string, args ...string) {
 			log.Printf("[cmd] %s %s: %v (%s)", name, strings.Join(args, " "), err, msg)
 		}
 	}
+}
+
+// generateFlowOffloadRules строит таблицу ip sirin_offload для ускорения прямого трафика (RuDirect / WAN)
+// на роутерах класса Xiaomi AX3000T / AX3600 (не затрагивая VPN-туннель sirin0 и mark 0x1).
+func generateFlowOffloadRules(lanIface, wanIface, tunName string, hwOffload bool) string {
+	var b strings.Builder
+	b.WriteString("table ip sirin_offload {}\n")
+	b.WriteString("flush table ip sirin_offload\n")
+	b.WriteString("table ip sirin_offload {\n")
+	b.WriteString("    flowtable ft {\n")
+	b.WriteString("        hook ingress priority 0\n")
+	b.WriteString(fmt.Sprintf("        devices = { \"%s\", \"%s\" }\n", lanIface, wanIface))
+	if hwOffload {
+		b.WriteString("        flags offload\n")
+	}
+	b.WriteString("    }\n")
+	b.WriteString("    chain forward {\n")
+	b.WriteString("        type filter hook forward priority -5; policy accept;\n")
+	b.WriteString(fmt.Sprintf("        iifname \"%s\" oifname \"%s\" meta mark != 0x00000001 oifname != \"%s\" ip protocol { tcp, udp } flow add @ft\n", lanIface, wanIface, tunName))
+	b.WriteString("    }\n")
+	b.WriteString("}\n")
+	return b.String()
+}
+
+func applyFlowOffloadNftables(lanIface, wanIface, tunName string) {
+	if lanIface == "" || wanIface == "" || lanIface == wanIface {
+		return
+	}
+	for _, hw := range []bool{true, false} {
+		rules := generateFlowOffloadRules(lanIface, wanIface, tunName, hw)
+		cmd := exec.Command("nft", "-f", "-")
+		cmd.Stdin = strings.NewReader(rules)
+		if err := cmd.Run(); err == nil {
+			mode := "software"
+			if hw {
+				mode = "hardware"
+			}
+			log.Printf("[route] Активирован nftables Flow Offload (%s) для прямого WAN-трафика (%s <-> %s)", mode, lanIface, wanIface)
+			return
+		}
+	}
+	_ = exec.Command("nft", "delete", "table", "ip", "sirin_offload").Run()
 }

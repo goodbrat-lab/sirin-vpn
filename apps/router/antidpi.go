@@ -671,6 +671,9 @@ func (s *AntiDPIServer) handleConn(ctx context.Context, clientConn net.Conn) {
 		)
 		if desyncErr == nil && remoteConn != nil {
 			s.statDirectConns.Add(1)
+			if sni != "" {
+				GlobalLiveFeed.Record("", sni, "zapret2", "Прямой обход WAN")
+			}
 			if len(firstReply) > 0 {
 				s.statDirectBytes.Add(int64(len(firstReply)))
 				if _, werr := clientConn.Write(firstReply); werr != nil {
@@ -727,6 +730,9 @@ func (s *AntiDPIServer) handleConn(ctx context.Context, clientConn net.Conn) {
 
 	// 2. Fallback через защищённый VPN-туннель (SO_MARK = 0x1), если провайдер глушит IP/соединение
 	s.statFallbackConns.Add(1)
+	if sni != "" {
+		GlobalLiveFeed.Record("", sni, "vpn", "VPN fallback (ТСПУ)")
+	}
 	vpnConn, verr := s.vpnDialer.DialContext(ctx, "tcp", targetAddr.String())
 	if verr != nil {
 		log.Printf("[antidpi] Ошибка подключения к %s (WAN и VPN fallback): %v", targetAddr, verr)

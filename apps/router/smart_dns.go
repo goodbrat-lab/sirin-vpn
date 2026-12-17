@@ -83,6 +83,7 @@ type SmartDNSServer struct {
 	forceVPNSet map[string]bool
 	antiDPISet  map[string]bool
 	splitSet    map[string]bool
+	setsMu      sync.RWMutex
 
 	cacheMu sync.RWMutex
 	cache   map[string]dnsCacheEntry
@@ -176,6 +177,8 @@ func (s *SmartDNSServer) SnapshotStats() SmartDNSStats {
 
 func (s *SmartDNSServer) classifyDomain(qname string) smartDNSRouteKind {
 	q := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(qname), "."))
+	s.setsMu.RLock()
+	defer s.setsMu.RUnlock()
 	if matchDomainSet(q, s.blockSet) {
 		return dnsRouteBlock
 	}
@@ -195,6 +198,35 @@ func (s *SmartDNSServer) classifyDomain(qname string) smartDNSRouteKind {
 		return dnsRouteSplit
 	}
 	return dnsRouteDefault
+}
+
+// AddDynamicRule мгновенно применяет правило для домена из Web UI (vpn | direct | block)
+// и сбрасывает его запись из кэша, не требуя перезапуска VPN.
+func (s *SmartDNSServer) AddDynamicRule(domain, action string) {
+	if s == nil {
+		return
+	}
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if d == "" {
+		return
+	}
+	s.setsMu.Lock()
+	delete(s.blockSet, d)
+	delete(s.forceVPNSet, d)
+	delete(s.directSet, d)
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "vpn":
+		s.forceVPNSet[d] = true
+	case "direct":
+		s.directSet[d] = true
+	case "block":
+		s.blockSet[d] = true
+	}
+	s.setsMu.Unlock()
+
+	s.cacheMu.Lock()
+	delete(s.cache, "1|"+d)
+	s.cacheMu.Unlock()
 }
 
 func (s *SmartDNSServer) Start(ctx context.Context) error {
@@ -260,6 +292,7 @@ func (s *SmartDNSServer) handleQuery(ctx context.Context, req []byte, clientAddr
 	// 1. Мгновенная блокировка рекламы / DoH Canary (NXDOMAIN)
 	if route == dnsRouteBlock {
 		s.statBlocked.Add(1)
+		GlobalLiveFeed.Record("", qname, "blocked", "DNS-фильтр / DoH")
 		if resp := buildDNSReplyHeader(req, 3); len(resp) > 0 {
 			_, _ = s.conn.WriteToUDP(resp, clientAddr)
 		}
@@ -292,25 +325,32 @@ func (s *SmartDNSServer) handleQuery(ctx context.Context, req []byte, clientAddr
 	case dnsRoutePSNProxy:
 		targetSet = "psn_proxy_cidrs"
 		timeoutStr = "30m"
+		GlobalLiveFeed.Record("", qname, "psn_proxy", "Региональный прокси")
 	case dnsRouteDirectWAN:
 		upstream = s.cfg.DirectWANDNS + ":53"
 		useWAN = true
 		targetSet = "direct_wan_cidrs"
 		timeoutStr = "30m"
+		GlobalLiveFeed.Record("", qname, "direct", "Прямой WAN")
 	case dnsRouteForceVPN:
 		targetSet = "force_vpn_cidrs"
 		timeoutStr = "30m"
+		GlobalLiveFeed.Record("", qname, "vpn", "Force VPN")
 	case dnsRouteAntiDPI:
 		upstream = s.cfg.DirectWANDNS + ":53"
 		useWAN = true
 		targetSet = "antidpi_cidrs"
 		timeoutStr = "5m"
+		GlobalLiveFeed.Record("", qname, "zapret2", "Zapret 2 / Anti-DPI")
 	case dnsRouteSplit:
 		targetSet = "split_domain_cidrs"
 		timeoutStr = "30m"
 		if strings.ToLower(s.cfg.SplitMode) == "bypass" {
 			upstream = s.cfg.DirectWANDNS + ":53"
 			useWAN = true
+			GlobalLiveFeed.Record("", qname, "direct", "Split bypass")
+		} else {
+			GlobalLiveFeed.Record("", qname, "vpn", "Split VPN")
 		}
 	}
 

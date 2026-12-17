@@ -109,8 +109,15 @@ func (w *HealthWatchdog) BuildRuntimeSnapshot(stateOverride string) RuntimeState
 	}
 
 	var adStrategy string
+	var adServices map[string]string
 	if prof := CurrentZapretProfile(); prof != nil {
 		adStrategy = prof.Strategy
+		if len(prof.Services) > 0 {
+			adServices = make(map[string]string, len(prof.Services))
+			for k, v := range prof.Services {
+				adServices[k] = v.Strategy
+			}
+		}
 	}
 
 	var dnsStats SmartDNSStats
@@ -129,6 +136,7 @@ func (w *HealthWatchdog) BuildRuntimeSnapshot(stateOverride string) RuntimeState
 		RelayLabel:         meta.RelayName,
 		AntiDPIEnabled:     adEnabled,
 		AntiDPIStrategy:    adStrategy,
+		AntiDPIServices:    adServices,
 		AntiDPIDirectConns: adStats.DirectConns,
 		AntiDPIDirectBytes: adStats.DirectBytes,
 		AntiDPIFallback:    adStats.FallbackConns,

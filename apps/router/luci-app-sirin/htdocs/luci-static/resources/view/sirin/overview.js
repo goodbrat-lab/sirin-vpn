@@ -2158,7 +2158,15 @@ return view.extend({
 					E('div', { style: 'color: #6c757d; font-size: 13px; margin-top: 2px;' },
 						'Умный обход блокировок: Zapret 2 (YouTube / Instagram / Discord без нагрузки на VPS) + Авто-VPN для ИИ и зарубежных сервисов.')
 				]),
-				btnModeToggle
+				E('div', { style: 'display: flex; align-items: center; gap: 8px; flex-wrap: wrap;' }, [
+					E('a', {
+						href: 'http://' + window.location.hostname + ':8090',
+						target: '_blank',
+						class: 'btn cbi-button cbi-button-action',
+						style: 'text-decoration: none; background: linear-gradient(135deg,#6366f1,#06b6d4); border: none; color: #fff; font-weight: bold;'
+					}, '✨ Открыть новый Sirin Web UI (:8090)'),
+					btnModeToggle
+				])
 			]),
 
 			// Compact Sticky Header Card

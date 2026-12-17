@@ -14,21 +14,29 @@ import (
 )
 
 const (
-	zapretProfileTTL      = 6 * time.Hour
-	zapretProbeTimeout    = 1200 * time.Millisecond
-	zapretRetuneInterval  = 6 * time.Hour
+	zapretProfileTTL     = 6 * time.Hour
+	zapretProbeTimeout   = 1200 * time.Millisecond
+	zapretRetuneInterval = 6 * time.Hour
 )
 
 var zapretProfilePath = "/etc/sirin/zapret_profile.json"
 
-// ZapretProviderProfile хранит подобранную под провайдера роутера стратегию Zapret 2.
+// ZapretServiceResult хранит подобранную рабочую стратегию Zapret 2 для конкретного сервиса.
+type ZapretServiceResult struct {
+	Strategy string `json:"strategy"` // "fake_lowttl_multisplit" | "oob_tlsrec_split" | "vpn-only"
+	OK       bool   `json:"ok"`
+	RTTMs    int64  `json:"rtt_ms"`
+}
+
+// ZapretProviderProfile хранит персональные стратегии Zapret 2 по сервисам для провайдера роутера.
 type ZapretProviderProfile struct {
-	Strategy   string `json:"strategy"`            // например: "fake_lowttl_multisplit" | "oob_tlsrec_split" | "vpn-only"
-	YouTubeOK  bool   `json:"youtube_ok"`          // пробивает ли стратегия www.youtube.com напрямую через WAN
-	DiscordOK  bool   `json:"discord_ok"`          // пробивает ли стратегия discord.com напрямую через WAN
-	RTTMs      int64  `json:"rtt_ms"`              // время получения валидного ServerHello (мс)
-	TestedAt   int64  `json:"tested_at"`           // unix timestamp
-	TestedAtRF string `json:"tested_at_rfc3339"`   // человекочитаемое время
+	Strategy   string                         `json:"strategy"`            // лучшая общая стратегия (или "vpn-only")
+	YouTubeOK  bool                           `json:"youtube_ok"`          // пробивает ли YouTube напрямую
+	DiscordOK  bool                           `json:"discord_ok"`          // пробивает ли Discord напрямую
+	RTTMs      int64                          `json:"rtt_ms"`              // средний RTT (мс)
+	Services   map[string]ZapretServiceResult `json:"services,omitempty"`  // персональные стратегии: youtube, discord, instagram, rutracker
+	TestedAt   int64                          `json:"tested_at"`           // unix timestamp
+	TestedAtRF string                         `json:"tested_at_rfc3339"`   // RFC3339
 }
 
 var (
@@ -43,6 +51,12 @@ func CurrentZapretProfile() *ZapretProviderProfile {
 		return nil
 	}
 	cp := *curZapretProfile
+	if curZapretProfile.Services != nil {
+		cp.Services = make(map[string]ZapretServiceResult, len(curZapretProfile.Services))
+		for k, v := range curZapretProfile.Services {
+			cp.Services[k] = v
+		}
+	}
 	return &cp
 }
 
@@ -50,6 +64,12 @@ func setZapretProfile(p *ZapretProviderProfile) {
 	zapretProfileMu.Lock()
 	if p != nil {
 		cp := *p
+		if p.Services != nil {
+			cp.Services = make(map[string]ZapretServiceResult, len(p.Services))
+			for k, v := range p.Services {
+				cp.Services[k] = v
+			}
+		}
 		curZapretProfile = &cp
 	} else {
 		curZapretProfile = nil
@@ -87,6 +107,13 @@ func saveZapretProfileToDisk(p *ZapretProviderProfile) {
 	}
 }
 
+var serviceDomainGroups = map[string][]string{
+	"youtube":   {"youtube.com", "googlevideo.com", "ytimg.com", "ggpht.com", "youtu.be"},
+	"discord":   {"discord.com", "discordapp.com", "discord.gg", "discordapp.net", "discord.media"},
+	"instagram": {"instagram.com", "cdninstagram.com", "fbcdn.net"},
+	"rutracker": {"rutracker.org", "rutracker.net"},
+}
+
 func applyZapretProfile(p *ZapretProviderProfile) {
 	if p == nil {
 		return
@@ -94,100 +121,114 @@ func applyZapretProfile(p *ZapretProviderProfile) {
 	setZapretProfile(p)
 	if strat, ok := zapret.ParseStrategyID(p.Strategy); ok {
 		zapret.GlobalEngine.SetDefaultStrategy(strat)
+	}
+	zapret.GlobalEngine.SetAllowForceVPNDomainsDirect(p.YouTubeOK)
+
+	// Применяем персональную стратегию для каждого сервиса отдельно!
+	if len(p.Services) > 0 {
+		for svc, res := range p.Services {
+			if !res.OK {
+				continue
+			}
+			if strat, ok := zapret.ParseStrategyID(res.Strategy); ok {
+				for _, dom := range serviceDomainGroups[svc] {
+					zapret.GlobalEngine.RecordSuccess(dom, strat)
+				}
+			}
+		}
+		return
+	}
+	// Совместимость со старым форматом без Services
+	if strat, ok := zapret.ParseStrategyID(p.Strategy); ok {
 		if p.YouTubeOK {
-			zapret.GlobalEngine.SetAllowForceVPNDomainsDirect(true)
-			zapret.GlobalEngine.RecordSuccess("youtube.com", strat)
-			zapret.GlobalEngine.RecordSuccess("googlevideo.com", strat)
-		} else {
-			zapret.GlobalEngine.SetAllowForceVPNDomainsDirect(false)
+			for _, dom := range serviceDomainGroups["youtube"] {
+				zapret.GlobalEngine.RecordSuccess(dom, strat)
+			}
 		}
 		if p.DiscordOK {
-			zapret.GlobalEngine.RecordSuccess("discord.com", strat)
+			for _, dom := range serviceDomainGroups["discord"] {
+				zapret.GlobalEngine.RecordSuccess(dom, strat)
+			}
 		}
-	} else {
-		zapret.GlobalEngine.SetAllowForceVPNDomainsDirect(false)
 	}
 }
 
 type probeStrategyFn func(ctx context.Context, targetAddr, sni string, strat zapret.StrategyID) (time.Duration, bool)
 
-// selectBestProviderStrategy прогоняет все 4 стратегии Zapret 2 против YouTube и Discord
-// и выбирает стратегию с наилучшим покрытием (YouTube+Discord) и минимальным RTT.
-func selectBestProviderStrategy(ctx context.Context, ytAddr, dcAddr string, probe probeStrategyFn) *ZapretProviderProfile {
-	bestScore := -1
+func probeBestStrategyForService(ctx context.Context, targetAddr, sni string, probe probeStrategyFn) ZapretServiceResult {
+	if targetAddr == "" {
+		return ZapretServiceResult{Strategy: "vpn-only", OK: false}
+	}
 	bestRTT := time.Hour
-	var bestProfile *ZapretProviderProfile
-
+	var bestStrat string
+	found := false
 	for _, strat := range zapret.AllStrategies() {
 		if ctx.Err() != nil {
 			break
 		}
-		var ytOK, dcOK bool
-		var rttSum time.Duration
-		var rttCnt int64
-
-		if ytAddr != "" {
-			if rtt, ok := probe(ctx, ytAddr, "www.youtube.com", strat); ok {
-				ytOK = true
-				rttSum += rtt
-				rttCnt++
-			}
-		}
-		if dcAddr != "" {
-			if rtt, ok := probe(ctx, dcAddr, "discord.com", strat); ok {
-				dcOK = true
-				rttSum += rtt
-				rttCnt++
-			}
-		}
-
-		score := 0
-		if ytOK {
-			score += 2 // YouTube имеет наибольший вес (максимальная экономия трафика VPS)
-		}
-		if dcOK {
-			score += 1
-		}
-		if score == 0 {
-			continue
-		}
-		avgRTT := rttSum / time.Duration(rttCnt)
-		if score > bestScore || (score == bestScore && avgRTT < bestRTT) {
-			bestScore = score
-			bestRTT = avgRTT
-			now := time.Now()
-			bestProfile = &ZapretProviderProfile{
-				Strategy:   strat.String(),
-				YouTubeOK:  ytOK,
-				DiscordOK:  dcOK,
-				RTTMs:      avgRTT.Milliseconds(),
-				TestedAt:   now.Unix(),
-				TestedAtRF: now.UTC().Format(time.RFC3339),
+		if rtt, ok := probe(ctx, targetAddr, sni, strat); ok {
+			if !found || rtt < bestRTT {
+				found = true
+				bestRTT = rtt
+				bestStrat = strat.String()
 			}
 		}
 	}
+	if !found {
+		return ZapretServiceResult{Strategy: "vpn-only", OK: false}
+	}
+	return ZapretServiceResult{
+		Strategy: bestStrat,
+		OK:       true,
+		RTTMs:    bestRTT.Milliseconds(),
+	}
+}
 
-	if bestProfile == nil {
-		now := time.Now()
-		return &ZapretProviderProfile{
-			Strategy:   "vpn-only",
-			YouTubeOK:  false,
-			DiscordOK:  false,
-			RTTMs:      0,
-			TestedAt:   now.Unix(),
-			TestedAtRF: now.UTC().Format(time.RFC3339),
+// selectBestProviderStrategy подбирает персональные стратегии по каждому сервису и общую стратегию провайдера.
+func selectBestProviderStrategy(ctx context.Context, ytAddr, dcAddr string, probe probeStrategyFn) *ZapretProviderProfile {
+	return selectPerServiceStrategies(ctx, map[string][2]string{
+		"youtube": {ytAddr, "www.youtube.com"},
+		"discord": {dcAddr, "discord.com"},
+	}, probe)
+}
+
+func selectPerServiceStrategies(ctx context.Context, targets map[string][2]string, probe probeStrategyFn) *ZapretProviderProfile {
+	services := make(map[string]ZapretServiceResult, len(targets))
+	var bestOverall string
+	var bestRTT int64 = 1<<62 - 1
+
+	for svc, pair := range targets {
+		res := probeBestStrategyForService(ctx, pair[0], pair[1], probe)
+		services[svc] = res
+		if res.OK && res.RTTMs < bestRTT {
+			bestRTT = res.RTTMs
+			bestOverall = res.Strategy
 		}
 	}
-	return bestProfile
+	if bestOverall == "" {
+		bestOverall = "vpn-only"
+		bestRTT = 0
+	}
+	now := time.Now()
+	return &ZapretProviderProfile{
+		Strategy:   bestOverall,
+		YouTubeOK:  services["youtube"].OK,
+		DiscordOK:  services["discord"].OK,
+		RTTMs:      bestRTT,
+		Services:   services,
+		TestedAt:   now.Unix(),
+		TestedAtRF: now.UTC().Format(time.RFC3339),
+	}
 }
 
 // RunZapretAutoTuneLoop при старте применяет сохранённый профиль провайдера (если свежий < 6ч)
-// или запускает фоновый автоподбор лучшей стратегии Zapret 2 через физический WAN (SO_MARK = 0x2).
+// или запускает фоновый персональный автоподбор стратегий Zapret 2 по сервисам через WAN (SO_MARK = 0x2).
 func RunZapretAutoTuneLoop(ctx context.Context, splitPos int) {
-	if cached := loadZapretProfileFromDisk(); cached != nil {
+	if cached := loadZapretProfileFromDisk(); cached != nil && len(cached.Services) > 0 {
 		applyZapretProfile(cached)
-		log.Printf("[zapret-autotune] Загружен профиль провайдера: strategy=%s (YouTube=%v, Discord=%v, RTT=%d мс)",
-			cached.Strategy, cached.YouTubeOK, cached.DiscordOK, cached.RTTMs)
+		log.Printf("[zapret-autotune] Загружен персональный профиль провайдера: overall=%s (YT=%v, DC=%v, IG=%v, RT=%v)",
+			cached.Strategy, cached.Services["youtube"].Strategy, cached.Services["discord"].Strategy,
+			cached.Services["instagram"].Strategy, cached.Services["rutracker"].Strategy)
 	} else {
 		runOneZapretAutoTune(ctx, splitPos)
 	}
@@ -205,7 +246,7 @@ func RunZapretAutoTuneLoop(ctx context.Context, splitPos int) {
 }
 
 func runOneZapretAutoTune(ctx context.Context, splitPos int) {
-	log.Printf("[zapret-autotune] Запуск фонового автоподбора стратегии Zapret 2 под вашего провайдера...")
+	log.Printf("[zapret-autotune] Запуск персонального автоподбора Zapret 2 по сервисам (YouTube/Discord/Instagram/Rutracker)...")
 	wanDialer := &net.Dialer{
 		Timeout: zapretProbeTimeout,
 		Control: markWanSocket,
@@ -227,20 +268,24 @@ func runOneZapretAutoTune(ctx context.Context, splitPos int) {
 		return ""
 	}
 
-	ytAddr := resolveHost("www.youtube.com")
-	dcAddr := resolveHost("discord.com")
-	if ytAddr == "" && dcAddr == "" {
-		log.Printf("[zapret-autotune] Не удалось разрезолвить тестовые домены через WAN — пропуск автоподбора")
-		return
+	targets := map[string][2]string{
+		"youtube":   {resolveHost("www.youtube.com"), "www.youtube.com"},
+		"discord":   {resolveHost("discord.com"), "discord.com"},
+		"instagram": {resolveHost("instagram.com"), "instagram.com"},
+		"rutracker": {resolveHost("rutracker.org"), "rutracker.org"},
 	}
 
 	probe := func(pCtx context.Context, targetAddr, sni string, strat zapret.StrategyID) (time.Duration, bool) {
 		return zapret.GlobalEngine.ProbeStrategy(pCtx, wanDialer.DialContext, targetAddr, sni, strat, splitPos, zapretProbeTimeout)
 	}
 
-	profile := selectBestProviderStrategy(ctx, ytAddr, dcAddr, probe)
+	profile := selectPerServiceStrategies(ctx, targets, probe)
 	applyZapretProfile(profile)
 	saveZapretProfileToDisk(profile)
-	log.Printf("[zapret-autotune] Подобрана стратегия для провайдера: strategy=%s (YouTube=%v, Discord=%v, RTT=%d мс)",
-		profile.Strategy, profile.YouTubeOK, profile.DiscordOK, profile.RTTMs)
+	log.Printf("[zapret-autotune] Персональный профиль готов: overall=%s | YT=%s | DC=%s | IG=%s | RT=%s",
+		profile.Strategy,
+		profile.Services["youtube"].Strategy,
+		profile.Services["discord"].Strategy,
+		profile.Services["instagram"].Strategy,
+		profile.Services["rutracker"].Strategy)
 }
