@@ -1165,6 +1165,55 @@ func (tz *tunZapret) handleOutboundDNS(srcIP [4]byte, srcPort uint16, dstIP [4]b
 	}
 }
 
+// readInitialClientPayload читает первый прикладной пакет клиента (TLS ClientHello или HTTP).
+// Для Post-Quantum TLS ClientHello (X25519MLKEM768 > MTU), приходящего в нескольких TCP-сегментах,
+// дочитывает оставшиеся байты TLS-записи до полного размера 5 + recordLen (не более len(buf))
+// в пределах короткого assembleTimeout (250 мс), чтобы SNI и запись были собраны целиком до DialAndDesync.
+func readInitialClientPayload(conn net.Conn, buf []byte, firstTimeout, assembleTimeout time.Duration) (int, error) {
+	_ = conn.SetReadDeadline(time.Now().Add(firstTimeout))
+	n, err := conn.Read(buf)
+	_ = conn.SetReadDeadline(time.Time{})
+	if err != nil && n == 0 {
+		return 0, err
+	}
+	if n > 0 && buf[0] == 0x16 {
+		assembleDeadline := time.Now().Add(assembleTimeout)
+		if n < 5 {
+			_ = conn.SetReadDeadline(assembleDeadline)
+			for n < 5 {
+				m, rerr := conn.Read(buf[n:5])
+				if m > 0 {
+					n += m
+				}
+				if rerr != nil {
+					break
+				}
+			}
+			_ = conn.SetReadDeadline(time.Time{})
+		}
+		if n >= 5 {
+			want := 5 + int(binary.BigEndian.Uint16(buf[3:5]))
+			if want > len(buf) {
+				want = len(buf)
+			}
+			if n < want {
+				_ = conn.SetReadDeadline(assembleDeadline)
+				for n < want {
+					m, rerr := conn.Read(buf[n:want])
+					if m > 0 {
+						n += m
+					}
+					if rerr != nil {
+						break
+					}
+				}
+				_ = conn.SetReadDeadline(time.Time{})
+			}
+		}
+	}
+	return n, nil
+}
+
 func (tz *tunZapret) serveInterceptedTCP(clientConn *tunTCPConn) {
 	defer func() {
 		_ = clientConn.Close()
@@ -1176,11 +1225,9 @@ func (tz *tunZapret) serveInterceptedTCP(clientConn *tunTCPConn) {
 	targetIPStr := net.IP(clientConn.key.targetIP[:]).String()
 	targetAddr := net.JoinHostPort(targetIPStr, strconv.Itoa(int(clientConn.key.targetPort)))
 
-	// Ждём первый пакет данных от приложения (TLS ClientHello или HTTP запрос)
+	// Ждём первый пакет данных от приложения (TLS ClientHello, включая многосегментный PQ, или HTTP запрос)
 	initBuf := make([]byte, 16*1024)
-	_ = clientConn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	n, err := clientConn.Read(initBuf)
-	_ = clientConn.SetReadDeadline(time.Time{})
+	n, err := readInitialClientPayload(clientConn, initBuf, 5*time.Second, 250*time.Millisecond)
 	if err != nil && n == 0 {
 		return
 	}

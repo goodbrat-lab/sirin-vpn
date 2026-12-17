@@ -3,16 +3,20 @@ package vless
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 type dummyConn struct {
 	net.Conn
-	closed bool
+	closed          bool
+	deadlineTouched atomic.Bool
 }
 
 func (d *dummyConn) Close() error {
@@ -28,9 +32,18 @@ func (d *dummyConn) RemoteAddr() net.Addr {
 	return &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8443}
 }
 
-func (d *dummyConn) SetDeadline(t time.Time) error      { return nil }
-func (d *dummyConn) SetReadDeadline(t time.Time) error  { return nil }
-func (d *dummyConn) SetWriteDeadline(t time.Time) error { return nil }
+func (d *dummyConn) SetDeadline(t time.Time) error {
+	d.deadlineTouched.Store(true)
+	return nil
+}
+func (d *dummyConn) SetReadDeadline(t time.Time) error {
+	d.deadlineTouched.Store(true)
+	return nil
+}
+func (d *dummyConn) SetWriteDeadline(t time.Time) error {
+	d.deadlineTouched.Store(true)
+	return nil
+}
 
 func TestXHTTPConnReadHeaderStripping(t *testing.T) {
 	// Simulated server response: [version=0][addon_len=0] + payload "hello xhttp"
@@ -199,5 +212,82 @@ func TestXHTTPPacketUpLimitsAndRandomPadding(t *testing.T) {
 	conc2, _, _ := normalizedPacketUpLimits(&XHTTPConfig{MaxConcurrency: 100})
 	if conc2 != 16 {
 		t.Fatalf("expected MaxConcurrency capped at 16, got %d", conc2)
+	}
+}
+
+func TestXHTTPConn_SetReadDeadlineDoesNotPoisonUConn(t *testing.T) {
+	bodyR, bodyW := io.Pipe()
+	defer bodyR.Close()
+	defer bodyW.Close()
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	dConn := &dummyConn{}
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	conn := &XHTTPConn{
+		uConn:        dConn,
+		pr:           pr,
+		pw:           pw,
+		respBody:     bodyR,
+		streamCancel: streamCancel,
+	}
+	defer conn.Close()
+
+	// Write VLESS response header + first payload
+	go func() {
+		_, _ = bodyW.Write([]byte{0x00, 0x00})
+		_, _ = bodyW.Write([]byte("ping"))
+	}()
+
+	buf := make([]byte, 32)
+	n, err := conn.Read(buf)
+	if err != nil || string(buf[:n]) != "ping" {
+		t.Fatalf("initial Read failed: n=%d data=%q err=%v", n, string(buf[:n]), err)
+	}
+
+	// Set a short read deadline while server is silent: must return ErrDeadlineExceeded
+	// WITHOUT touching uConn.SetReadDeadline (which would kill http2.ClientConn).
+	_ = conn.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+	_, err = conn.Read(buf)
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected os.ErrDeadlineExceeded, got %v", err)
+	}
+	if dConn.deadlineTouched.Load() {
+		t.Fatalf("XHTTPConn.SetReadDeadline must not call SetReadDeadline on underlying uConn")
+	}
+
+	// Clear deadline and verify the stream is still alive and receives subsequent data.
+	_ = conn.SetReadDeadline(time.Time{})
+	go func() {
+		_, _ = bodyW.Write([]byte("pong"))
+	}()
+	n, err = conn.Read(buf)
+	if err != nil || string(buf[:n]) != "pong" {
+		t.Fatalf("Read after clearing deadline failed: n=%d data=%q err=%v", n, string(buf[:n]), err)
+	}
+
+	// Closing conn must cancel streamCtx.
+	_ = conn.Close()
+	if streamCtx.Err() == nil {
+		t.Fatalf("expected Close() to cancel streamCtx")
+	}
+}
+
+func TestXHTTPDialCtxDetachAfterRoundTrip(t *testing.T) {
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+
+	// Bind dialCtx to streamCancel during handshake, then detach on success
+	stop := context.AfterFunc(dialCtx, streamCancel)
+	if !stop() {
+		t.Fatalf("expected stop() to succeed before dialCtx cancellation")
+	}
+	// Cancelling dialCtx (like raceCtx after winning race) must NOT cancel streamCtx
+	dialCancel()
+	if streamCtx.Err() != nil {
+		t.Fatalf("cancelling dialCtx after detach must not cancel streamCtx: %v", streamCtx.Err())
 	}
 }

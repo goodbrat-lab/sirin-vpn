@@ -15,7 +15,8 @@ import (
 type VisionConn struct {
 	net.Conn
 
-	uuid [16]byte
+	uuid          [16]byte
+	visionEnabled bool
 
 	wmu        sync.Mutex
 	headerSent bool
@@ -28,12 +29,25 @@ type VisionConn struct {
 	readBuf         []byte
 }
 
-// NewVisionConn создаёт VisionConn с подготовленным заголовком VLESS и UUID клиента.
+// NewVisionConn создаёт VisionConn с подготовленным заголовком VLESS и UUID клиента (flow="xtls-rprx-vision").
 func NewVisionConn(conn net.Conn, header []byte, uuid [16]byte) *VisionConn {
 	return &VisionConn{
-		Conn:   conn,
-		header: header,
-		uuid:   uuid,
+		Conn:          conn,
+		header:        header,
+		uuid:          uuid,
+		visionEnabled: true,
+	}
+}
+
+// NewPlainConn создаёт VLESS-соединение без XTLS Vision padding (например, для DialUDP с Flow==""):
+// при первой записи отправляет заголовок VLESS, при первом чтении снимает 2-байтный ответный
+// заголовок VLESS (+ addon), после чего читает сырой поток напрямую без Vision-распаковки.
+func NewPlainConn(conn net.Conn, header []byte) *VisionConn {
+	return &VisionConn{
+		Conn:          conn,
+		header:        header,
+		visionEnabled: false,
+		paddingDone:   true,
 	}
 }
 
@@ -93,8 +107,8 @@ func (v *VisionConn) Read(b []byte) (int, error) {
 		return n, nil
 	}
 
-	// Если padding завершён, читаем напрямую из underlying conn
-	if v.paddingDone {
+	// Если Vision отключён или padding завершён, читаем напрямую из underlying conn
+	if !v.visionEnabled || v.paddingDone {
 		return v.Conn.Read(b)
 	}
 

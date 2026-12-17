@@ -2,7 +2,7 @@
 ; Компиляция: ISCC.exe installer.iss
 
 #define MyAppName "Sirin VPN"
-#define MyAppVersion "2.3.10"
+#define MyAppVersion "2.3.20"
 #define MyAppPublisher "Sirin Project"
 #define MyAppURL "https://github.com/goodbrat-lab/sirin-vpn"
 #define MyAppExeName "sirin.exe"
@@ -52,18 +52,20 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
-[Registry]
-; Автозапуск (если выбран)
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
-    ValueType: string; ValueName: "SirinVPN"; \
-    ValueData: """{app}\{#MyAppExeName}"""; \
-    Flags: uninsdeletevalue; Tasks: autostart
-
 [Run]
+; Автозапуск через планировщик задач с повышенными правами (если выбран)
+Filename: "schtasks.exe"; \
+    Parameters: "/Create /TN ""SirinVPN"" /TR ""\""{app}\{#MyAppExeName}\"" --minimized"" /SC ONLOGON /RL HIGHEST /F"; \
+    Flags: runhidden; Tasks: autostart
 ; Запустить после установки
 Filename: "{app}\{#MyAppExeName}"; \
     Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; \
     Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "schtasks.exe"; \
+    Parameters: "/Delete /TN ""SirinVPN"" /F"; \
+    Flags: runhidden; RunOnceId: "DeleteSirinVPNTask"
 
 [UninstallDelete]
 ; Удалить конфиг пользователя при деинсталляции (опционально)

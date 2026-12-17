@@ -503,7 +503,7 @@ object ApiClient {
      * готовый наблюдатель уже есть — NetworkWatch, его и подключим.
      */
     @Suppress("DEPRECATION") // allNetworks, см. ниже
-    private fun underlying(): Network? = try {
+    internal fun underlying(): Network? = try {
         val cm = appCtx?.getSystemService(ConnectivityManager::class.java)
         var fallback: Network? = null
         var best: Network? = null

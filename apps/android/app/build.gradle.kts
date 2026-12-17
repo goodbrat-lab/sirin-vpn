@@ -67,7 +67,7 @@ android {
         // есть ровно то, что мы отлаживаем. С растущим versionCode APK
         // ставится поверх, и накопленное переживает установку.
         versionCode = 33
-        versionName = "2.3.10"
+        versionName = "2.3.20"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

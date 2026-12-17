@@ -18,6 +18,7 @@ log_err()   { echo -e "${COLOR_RED}[ERROR]${COLOR_RESET} $1" >&2; }
 
 # 1. Parse arguments (check help first before root check)
 DOMAIN=""
+HAS_DOMAIN=false
 BOT_TOKEN=""
 ADMIN_ID="0"
 REALITY_DEST="sun8-21.userapi.com:443"
@@ -49,6 +50,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --domain)
       DOMAIN="$2"
+      [ -n "$DOMAIN" ] && HAS_DOMAIN=true
       shift 2
       ;;
     --bot-token)
@@ -227,7 +229,13 @@ else
 fi
 
 # 10.5 Reality Short ID (8 bytes hex)
-SHORT_ID=$(openssl rand -hex 8)
+if [ ! -f /etc/sirin/short_id.txt ]; then
+  SHORT_ID=$(openssl rand -hex 8)
+  echo "$SHORT_ID" > /etc/sirin/short_id.txt
+  chmod 600 /etc/sirin/short_id.txt
+else
+  SHORT_ID=$(cat /etc/sirin/short_id.txt)
+fi
 
 # 10.6 Xray Reality X25519 Keypair
 if [ ! -f /etc/sirin/reality_keys.txt ]; then
@@ -582,7 +590,7 @@ cd /opt/sirin/server
 if [ -f docker-compose.yml ]; then
   log_info "Запуск контейнеров (docker compose up -d --build)..."
   COMPOSE_PROFILES=""
-  if [ -n "$DOMAIN" ] || ls /etc/nginx/sites-enabled/* >/dev/null 2>&1; then
+  if [ "$HAS_DOMAIN" = true ] || ls /etc/nginx/sites-enabled/* >/dev/null 2>&1; then
     COMPOSE_PROFILES="--profile nginx"
   fi
   docker compose $COMPOSE_PROFILES build --pull || docker compose $COMPOSE_PROFILES build
@@ -617,7 +625,7 @@ echo -e "  🌐 Сервер IP:        ${COLOR_CYAN}${SERVER_IP}${COLOR_RESET}"
 echo -e "  🛡️ VLESS UUID:       ${COLOR_CYAN}${VLESS_UUID}${COLOR_RESET}"
 echo -e "  🔑 Reality Public:   ${COLOR_CYAN}${REALITY_PUB}${COLOR_RESET}"
 echo -e "  🏷️ Short ID:         ${COLOR_CYAN}${SHORT_ID}${COLOR_RESET}"
-echo -e "  🔒 Admin API Token:  ${COLOR_CYAN}${ADMIN_TOKEN}${COLOR_RESET}"
+echo -e "  🔒 Admin API Token:  ${COLOR_CYAN}сохранён в /etc/sirin/admin_token.txt (chmod 600)${COLOR_RESET}"
 echo ""
 echo -e "  🔗 ${COLOR_YELLOW}VLESS Reality Ссылка для подключения:${COLOR_RESET}"
 echo -e "  ${VLESS_LINK}"

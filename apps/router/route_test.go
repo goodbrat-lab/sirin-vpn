@@ -693,8 +693,11 @@ func TestGenerateNftablesRules_AntiDPI(t *testing.T) {
 		Enabled: false,
 	}
 	rulesOff := generateNftablesRules(tunName, lanIface, "bypass", localCIDRs, splitCIDRs, "", nil, nil, adDisabled)
-	if strings.Contains(rulesOff, "set antidpi_cidrs {") {
-		t.Fatalf("При enabled=false не должно быть set antidpi_cidrs")
+	if !strings.Contains(rulesOff, "set antidpi_cidrs {") {
+		t.Fatalf("Пустой set antidpi_cidrs должен объявляться всегда (защита атомарных батчей nft -f -)")
+	}
+	if strings.Contains(rulesOff, "ip daddr @antidpi_cidrs") {
+		t.Fatalf("При enabled=false не должно быть правил маршрутизации/редиректа по @antidpi_cidrs")
 	}
 	if strings.Contains(rulesOff, "redirect to :56100") {
 		t.Fatalf("При enabled=false не должно быть редиректа на 56100")

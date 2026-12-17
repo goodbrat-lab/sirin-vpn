@@ -3,6 +3,8 @@ package engine
 import (
 	"bytes"
 	"encoding/binary"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -428,5 +430,73 @@ func TestGeoTelemetryDomainAndNXDomainResponse(t *testing.T) {
 	resp := buildDNSRCodeResponse(query, 3)
 	if len(resp) < 12 || resp[3]&0x0F != 3 {
 		t.Fatalf("expected NXDOMAIN (RCODE=3), got resp=%x", resp)
+	}
+}
+
+func TestReadInitialClientPayload_MultiSegmentPQClientHello(t *testing.T) {
+	cClient, cServer := net.Pipe()
+	defer cClient.Close()
+	defer cServer.Close()
+
+	// Имитируем Post-Quantum TLS ClientHello > MTU (1800 байт), приходящий двумя TCP-сегментами.
+	payloadLen := 1795
+	fullRecord := make([]byte, 5+payloadLen)
+	fullRecord[0] = 0x16 // TLS Handshake
+	fullRecord[1] = 0x03
+	fullRecord[2] = 0x01
+	binary.BigEndian.PutUint16(fullRecord[3:5], uint16(payloadLen))
+	for i := 5; i < len(fullRecord); i++ {
+		fullRecord[i] = byte(i % 251)
+	}
+
+	go func() {
+		_, _ = cClient.Write(fullRecord[:1240])
+		time.Sleep(10 * time.Millisecond)
+		_, _ = cClient.Write(fullRecord[1240:])
+	}()
+
+	buf := make([]byte, 16*1024)
+	n, err := readInitialClientPayload(cServer, buf, time.Second, 250*time.Millisecond)
+	if err != nil {
+		t.Fatalf("readInitialClientPayload failed: %v", err)
+	}
+	if n != len(fullRecord) {
+		t.Fatalf("expected %d assembled bytes, got %d", len(fullRecord), n)
+	}
+	if !bytes.Equal(buf[:n], fullRecord) {
+		t.Fatalf("assembled PQ ClientHello payload mismatch")
+	}
+}
+
+type trackingFlow struct {
+	closed atomic.Bool
+}
+
+func (f *trackingFlow) ReadBatch() []byte      { return nil }
+func (f *trackingFlow) WriteBatch([]byte) bool { return false }
+func (f *trackingFlow) Close()                 { f.closed.Store(true) }
+
+func TestSessionStartFlowAfterStopClosesFlowAndNoPanic(t *testing.T) {
+	s := newSession(nil)
+	s.stop("test stop")
+	<-s.done
+
+	flow := &trackingFlow{}
+	if err := s.startFlow(flow); err == nil {
+		t.Fatalf("expected startFlow on stopped session to return error")
+	}
+	if !flow.closed.Load() {
+		t.Fatalf("expected flow.Close() to be called when startFlow rejects stopped session")
+	}
+}
+
+func TestSessionProbeNowAfterStopNoPanic(t *testing.T) {
+	s := newSession(nil)
+	s.echoConf = true
+	s.stop("test stop")
+	<-s.done
+
+	if s.probeNow("test") {
+		t.Fatalf("expected probeNow on stopped session to return false")
 	}
 }

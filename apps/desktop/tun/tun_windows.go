@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -26,6 +27,8 @@ type Interface struct {
 	readWait  windows.Handle
 	closeCh   chan struct{}
 	closeOnce sync.Once
+	closeMu   sync.RWMutex
+	closed    atomic.Bool
 	writeMu   sync.Mutex
 }
 
@@ -94,12 +97,20 @@ func DeleteAdapter(name string) error {
 // кадр [2 байта длины BE][пакет IP]. Возврат nil означает закрытие.
 func (i *Interface) ReadBatch() []byte {
 	for {
+		if i.closed.Load() {
+			return nil
+		}
 		select {
 		case <-i.closeCh:
 			return nil
 		default:
 		}
 
+		i.closeMu.RLock()
+		if i.closed.Load() {
+			i.closeMu.RUnlock()
+			return nil
+		}
 		packet, err := i.session.ReceivePacket()
 		if err == nil {
 			pktLen := len(packet)
@@ -107,11 +118,14 @@ func (i *Interface) ReadBatch() []byte {
 			binary.BigEndian.PutUint16(frame[:2], uint16(pktLen))
 			copy(frame[2:], packet)
 			i.session.ReleaseReceivePacket(packet)
+			i.closeMu.RUnlock()
 			return frame
 		}
+		readWait := i.readWait
+		i.closeMu.RUnlock()
 
 		// Ждём пакета или таймаута проверки закрытия
-		s, _ := windows.WaitForSingleObject(i.readWait, 250)
+		s, _ := windows.WaitForSingleObject(readWait, 250)
 		if s == windows.WAIT_FAILED {
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -121,7 +135,7 @@ func (i *Interface) ReadBatch() []byte {
 // WriteBatch записывает один или несколько кадров формата [2 байта длины BE][пакет IP].
 // Возвращает false, если поток закрыт или произошла ошибка.
 func (i *Interface) WriteBatch(b []byte) bool {
-	if len(b) < 2 {
+	if len(b) < 2 || i.closed.Load() {
 		return false
 	}
 
@@ -129,6 +143,12 @@ func (i *Interface) WriteBatch(b []byte) bool {
 	case <-i.closeCh:
 		return false
 	default:
+	}
+
+	i.closeMu.RLock()
+	defer i.closeMu.RUnlock()
+	if i.closed.Load() {
+		return false
 	}
 
 	i.writeMu.Lock()
@@ -158,7 +178,10 @@ func (i *Interface) WriteBatch(b []byte) bool {
 
 func (i *Interface) Close() {
 	i.closeOnce.Do(func() {
+		i.closed.Store(true)
 		close(i.closeCh)
+		i.closeMu.Lock()
+		defer i.closeMu.Unlock()
 		i.session.End()
 		i.adapter.Close()
 	})

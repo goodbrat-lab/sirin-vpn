@@ -246,14 +246,7 @@ func (b *Bot) handleNewKey(c tele.Context) error {
 		return c.Send(fmt.Sprintf("❌ Ошибка API: %v", err))
 	}
 
-	_ = b.storage.Set(UserKey{
-		TelegramID: userID,
-		UUID:       resp.Key,
-		Name:       name,
-		CreatedAt:  time.Now().Unix(),
-	})
-
-	b.logAdminAction(userID, "newkey", resp.Key[:8], true)
+	b.logAdminAction(userID, "newkey", safePrefix(resp.Key, 8), true)
 
 	openURL := fmt.Sprintf("https://crp.guseynovia.ru/key?uuid=%s", resp.Key)
 	btn := &tele.ReplyMarkup{}
@@ -501,7 +494,7 @@ func (b *Bot) renderAmbiguousSelection(c tele.Context, clients []*Client, action
 
 	for _, cl := range clients {
 		sb.WriteString(fmt.Sprintf("• %s (%s)\n", cl.Name, maskUUID(cl.UUID)))
-		btn := markup.Data(fmt.Sprintf("%s (%s)", cl.Name, cl.UUID[:8]), fmt.Sprintf("%s:%s", action, cl.UUID))
+		btn := markup.Data(fmt.Sprintf("%s (%s)", cl.Name, safePrefix(cl.UUID, 8)), fmt.Sprintf("%s:%s", action, cl.UUID))
 		rows = append(rows, markup.Row(btn))
 	}
 
@@ -547,7 +540,7 @@ func (b *Bot) handleRename(c tele.Context) error {
 		return c.Send(fmt.Sprintf("❌ Ошибка при переименовании: %v", err))
 	}
 
-	b.logAdminAction(userID, "rename", client.UUID[:8], true)
+	b.logAdminAction(userID, "rename", safePrefix(client.UUID, 8), true)
 	return c.Send(fmt.Sprintf("✅ Переименован: *%s* → *%s*%s", escapeMarkdown(client.Name), escapeMarkdown(newName), duplicateWarning), tele.ModeMarkdown)
 }
 
@@ -608,7 +601,7 @@ func (b *Bot) processExtend(c tele.Context, isShorten bool) error {
 		return c.Send(fmt.Sprintf("❌ Ошибка продления: %v", err))
 	}
 
-	b.logAdminAction(userID, "extend", client.UUID[:8], true)
+	b.logAdminAction(userID, "extend", safePrefix(client.UUID, 8), true)
 
 	expStr := "бессрочно"
 	if updated.ExpiresAt != nil {
@@ -643,7 +636,7 @@ func (b *Bot) handleDisable(c tele.Context) error {
 		return c.Send(fmt.Sprintf("❌ Ошибка: %v", err))
 	}
 
-	b.logAdminAction(userID, "disable", client.UUID[:8], true)
+	b.logAdminAction(userID, "disable", safePrefix(client.UUID, 8), true)
 	return c.Send(fmt.Sprintf("⛔ *%s* отключён. Сессии будут прерваны при следующей синхронизации (до 30 сек).", escapeMarkdown(client.Name)), tele.ModeMarkdown)
 }
 
@@ -668,7 +661,7 @@ func (b *Bot) handleEnable(c tele.Context) error {
 		return c.Send(fmt.Sprintf("❌ Ошибка: %v", err))
 	}
 
-	b.logAdminAction(userID, "enable", client.UUID[:8], true)
+	b.logAdminAction(userID, "enable", safePrefix(client.UUID, 8), true)
 
 	// Проверка: если истёк срок
 	if updated.ExpiresAt != nil && updated.ExpiresAt.Before(time.Now()) {
@@ -718,7 +711,7 @@ func (b *Bot) handleDelete(c tele.Context) error {
 		if _, err := b.clientsStorage.Delete(client.UUID); err != nil {
 			return c.Send(fmt.Sprintf("❌ Ошибка удаления: %v", err))
 		}
-		b.logAdminAction(userID, "delete_force", client.UUID[:8], true)
+		b.logAdminAction(userID, "delete_force", safePrefix(client.UUID, 8), true)
 		return c.Send(fmt.Sprintf("🗑 Клиент *%s* удалён. Активные сессии будут прерваны при следующей синхронизации.", escapeMarkdown(client.Name)), tele.ModeMarkdown)
 	}
 
@@ -796,7 +789,7 @@ func (b *Bot) handleUnbind(c tele.Context) error {
 		return c.Send(fmt.Sprintf("❌ Ошибка отвязки: %v", err))
 	}
 
-	b.logAdminAction(userID, "unbind", client.UUID[:8], true)
+	b.logAdminAction(userID, "unbind", safePrefix(client.UUID, 8), true)
 	return c.Send(fmt.Sprintf("✅ Все устройства клиента *%s* отвязаны.", escapeMarkdown(updated.Name)), tele.ModeMarkdown)
 }
 
@@ -833,7 +826,7 @@ func (b *Bot) handleMaxDevices(c tele.Context) error {
 		return c.Send(fmt.Sprintf("❌ Ошибка установки лимита: %v", err))
 	}
 
-	b.logAdminAction(userID, "max_devices", fmt.Sprintf("%s:%d", client.UUID[:8], limit), true)
+	b.logAdminAction(userID, "max_devices", fmt.Sprintf("%s:%d", safePrefix(client.UUID, 8), limit), true)
 	return c.Send(fmt.Sprintf("✅ Для *%s* установлен лимит: *%d* устройств.", escapeMarkdown(updated.Name), updated.MaxDevices), tele.ModeMarkdown)
 }
 
@@ -1073,8 +1066,7 @@ func (b *Bot) handleCallback(c tele.Context) error {
 	// 14. Продление через Stars my_stars:<uuid>
 	if strings.HasPrefix(data, "my_stars:") {
 		uuidKey := strings.TrimPrefix(data, "my_stars:")
-		uk, hasUK := b.storage.Get(userID)
-		if (!hasUK || uk.UUID != uuidKey) && !b.isAdmin(userID) {
+		if !b.userOwnsUUID(userID, uuidKey) {
 			return c.Respond(&tele.CallbackResponse{Text: "⛔ Доступ запрещён", ShowAlert: true})
 		}
 		text := "⭐ *Продление подписки Sirin VPN через Telegram Stars*\n\n" +
@@ -1105,6 +1097,9 @@ func (b *Bot) handleCallback(c tele.Context) error {
 		if len(parts) >= 2 {
 			tariffID := parts[0]
 			uuidKey := parts[1]
+			if uuidKey != "new" && !b.userOwnsUUID(userID, uuidKey) {
+				return c.Respond(&tele.CallbackResponse{Text: "⛔ Доступ запрещён", ShowAlert: true})
+			}
 			if tariff, ok := FindTariff(tariffID); ok {
 				_ = c.Respond()
 				return b.SendStarsInvoice(c.Recipient(), tariff, uuidKey)
@@ -1176,6 +1171,15 @@ func (b *Bot) handleCheckout(c tele.Context) error {
 			return c.Accept("Несоответствие суммы или валюты оплаты")
 		}
 		if clientUUID != "" && clientUUID != "new" {
+			var senderID int64
+			if c.Sender() != nil {
+				senderID = c.Sender().ID
+			} else if pcq.Sender != nil {
+				senderID = pcq.Sender.ID
+			}
+			if !b.userOwnsUUID(senderID, clientUUID) {
+				return c.Accept("Доступ к указанному ключу запрещён")
+			}
 			cl, exists := b.clientsStorage.Get(clientUUID)
 			if !exists {
 				return c.Accept("Ключ не найден")
@@ -1220,6 +1224,11 @@ func (b *Bot) handlePayment(c tele.Context) error {
 		userName = fmt.Sprintf("User_%d", userID)
 	}
 
+	if payment.TelegramChargeID != "" && b.storage != nil && b.storage.HasCharge(payment.TelegramChargeID) {
+		log.Printf("[SirinBot] duplicate stars payment ignored: charge_id=%s user=%d", payment.TelegramChargeID, userID)
+		return nil
+	}
+
 	notifyAdminPaymentError := func(opErr error) {
 		for _, adminID := range b.cfg.AdminIDs() {
 			alert := fmt.Sprintf(
@@ -1257,6 +1266,13 @@ func (b *Bot) handlePayment(c tele.Context) error {
 			log.Printf("[SirinBot] failed to extend client %s: %v", clientUUID, err)
 			notifyAdminPaymentError(err)
 			return c.Send(fmt.Sprintf("⚠️ Оплата (%d ⭐) получена, но произошла ошибка продления ключа: %v. Администратор оповещён.", payment.Total, err))
+		}
+	}
+
+	// Сохраняем обработанный charge_id для защиты от повторного зачисления при redelivery
+	if payment.TelegramChargeID != "" && b.storage != nil {
+		if recErr := b.storage.RecordCharge(payment.TelegramChargeID); recErr != nil {
+			log.Printf("[SirinBot] failed to record stars charge %s: %v", payment.TelegramChargeID, recErr)
 		}
 	}
 
@@ -1316,4 +1332,32 @@ func escapeMarkdown(s string) string {
 		"[", "\\[",
 	)
 	return replacer.Replace(s)
+}
+
+func safePrefix(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+func (b *Bot) userOwnsUUID(userID int64, uuidKey string) bool {
+	if b.isAdmin(userID) {
+		return true
+	}
+	if b.storage == nil {
+		return false
+	}
+	uk, ok := b.storage.Get(userID)
+	if !ok || uk == nil {
+		return false
+	}
+	if uk.UUID == uuidKey {
+		return true
+	}
+	_, hasDev := uk.GetDevice(uuidKey)
+	return hasDev
 }

@@ -1,6 +1,7 @@
 package menu
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"sirin/server/internal/bot"
+	"sirin/server/internal/bot/ai"
 	"sirin/server/internal/bot/tickets"
 	"sirin/server/internal/relays"
 	tele "gopkg.in/telebot.v3"
@@ -796,6 +798,9 @@ func (m *Manager) handleText(c tele.Context) error {
 			}
 			return c.Send(answer, markup, tele.ModeMarkdown)
 		}
+		if errors.Is(err, ai.ErrRateLimited) {
+			return c.Send("⏳ Слишком много запросов к ИИ-ассистенту. Пожалуйста, подождите минуту и попробуйте снова.")
+		}
 		log.Printf("[SirinBot] Gemini AI ask error for user %d: %v", c.Sender().ID, err)
 	}
 
@@ -1229,6 +1234,9 @@ func (m *Manager) handleAICommand(c tele.Context) error {
 	_ = c.Notify(tele.Typing)
 	answer, err := m.bot.AI().Ask(c.Sender().ID, query)
 	if err != nil {
+		if errors.Is(err, ai.ErrRateLimited) {
+			return c.Send("⏳ Слишком много запросов к ИИ-ассистенту. Пожалуйста, подождите минуту и попробуйте снова.")
+		}
 		return c.Send("❌ Ошибка при обращении к Gemini: " + err.Error())
 	}
 	return c.Send(answer, tele.ModeMarkdown)

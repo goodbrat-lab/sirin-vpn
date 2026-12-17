@@ -1959,8 +1959,11 @@ func (s *session) start(fd int) error {
 	if f == nil {
 		return errors.New("неверный дескриптор TUN")
 	}
-	s.tun = f
-	return s.startPumps()
+	if err := s.startPumps(f); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return nil
 }
 
 // startFlow — то же, но для платформы без дескриптора TUN.
@@ -1968,20 +1971,29 @@ func (s *session) startFlow(flow PacketFlow) error {
 	if flow == nil {
 		return errors.New("поток пакетов не передан")
 	}
-	s.tun = newFlowConn(flow, s.logf)
-	return s.startPumps()
+	conn := newFlowConn(flow, s.logf)
+	if err := s.startPumps(conn); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	return nil
 }
 
 // startPumps — общая часть обоих входов. Всё, что ниже, к источнику
 // пакетов отношения не имеет и о нём не знает.
-func (s *session) startPumps() error {
+//
+// Проверка s.stopped, присвоение s.tun / s.tz и s.wg.Add(...) выполняются
+// атомарно под s.mu — это исключает гонку с stop() -> reap() -> s.wg.Wait()
+// (панику WaitGroup и утечку дескриптора TUN при остановке во время старта).
+func (s *session) startPumps(tun io.ReadWriteCloser) error {
+	list := s.slotList()
 
-	// Насосы под счётчиком: сессия не считается остановленной, пока не
-	// вышел последний. Закрытый сокет ещё не значит завершённую горутину.
-	//
-	// Насос чтения — СВОЙ НА КАЖДЫЙ слот: слоты читаются одновременно,
-	// а пишутся в один TUN. Насосы слотов, поднятых позже, добавляются
-	// в ту же группу из addSlot.
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return errSessionStopped
+	}
+	s.tun = tun
 	s.upAt = time.Now()
 	if speedProbeOn.Load() {
 		s.probe = &speedProbe{}
@@ -1989,23 +2001,24 @@ func (s *session) startPumps() error {
 	if s.lazyMode {
 		s.tz = newTunZapret(s)
 	}
-
-	list := s.slotList()
 	if s.lazyMode && len(list) == 0 {
 		s.wg.Add(1)
+		s.mu.Unlock()
 		go func() { defer s.wg.Done(); s.tunToNet() }()
 		return nil
 	}
+	s.wg.Add(2 + len(list))
+	probe := s.probe
+	s.mu.Unlock()
 
 	s.armStun()
-	s.wg.Add(2 + len(list))
 	go func() { defer s.wg.Done(); s.tunToNet() }()
 	go func() { defer s.wg.Done(); s.keepalive() }()
 	// Сторож немого туннеля. В группу насосов НЕ входит: он только
 	// смотрит и спит, держать из-за него остановку незачем.
 	go s.muteWatch()
-	if s.probe != nil {
-		go s.runSpeedProbe(s.probe)
+	if probe != nil {
+		go s.runSpeedProbe(probe)
 	}
 	// Первый отпечаток — сразу после подъёма. С ним будет сравниваться
 	// тот, что снимет сторож немоты.
@@ -2424,7 +2437,7 @@ func (s *session) tunToNet() {
 		}
 
 		// Гибридный перехватчик Zapret 2: сначала пробуем прямой выход в WAN с десинхронизацией DPI.
-		if s.tz != nil && (s.probe == nil || !s.probe.active.Load()) && s.tz.handleOutbound(buf[:n]) {
+		if s.tz != nil && s.tz.handleOutbound(buf[:n]) {
 			s.txBytes.Add(uint64(n))
 			s.txCount.Add(1)
 			continue
@@ -2811,7 +2824,7 @@ func (s *session) probeAuthNow(c candidate) {
 //
 // Возвращает true, если проверка началась.
 func (s *session) probeNow(why string) bool {
-	if !s.echoConf {
+	if !s.echoConf || s.ctx == nil {
 		return false
 	}
 	select {
@@ -2841,7 +2854,14 @@ func (s *session) probeNow(why string) bool {
 
 	// Повтор на случай одиночной потери. Срок НЕ продлеваем: он и
 	// отсчитывается от первой метки, а повтор лишь закрывает дыру.
+	// Проверка s.stopped и s.wg.Add(1) строго под s.mu — иначе гонка с stop() -> reap() -> wg.Wait().
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return false
+	}
 	s.wg.Add(1)
+	s.mu.Unlock()
 	go func() {
 		defer s.wg.Done()
 		t := time.NewTimer(probeRepeatGap)
@@ -2911,6 +2931,8 @@ func (s *session) stop(reason string) {
 	}
 	s.stopped = true
 	cancel := s.cancel
+	tz := s.tz
+	tun := s.tun
 	s.mu.Unlock()
 	defer s.releaseDion()
 
@@ -2932,14 +2954,14 @@ func (s *session) stop(reason string) {
 	if cancel != nil {
 		cancel()
 	}
-	if s.tz != nil {
-		s.tz.closeAll()
+	if tz != nil {
+		tz.closeAll()
 	}
 	for _, r := range s.slotList() {
 		r.close()
 	}
-	if s.tun != nil {
-		_ = s.tun.Close()
+	if tun != nil {
+		_ = tun.Close()
 	}
 
 	s.mu.Lock()

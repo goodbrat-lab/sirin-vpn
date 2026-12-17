@@ -3,9 +3,12 @@
 package route
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -29,7 +32,95 @@ var (
 	activeRoutes   []RouteEntry
 	lastCfg        Config
 	hasActiveSetup bool
+
+	routeStatePath = func() string {
+		appData := os.Getenv("APPDATA")
+		if appData == "" {
+			appData = os.Getenv("USERPROFILE")
+		}
+		if appData == "" {
+			appData = "."
+		}
+		return filepath.Join(appData, "Sirin", "routes_state.json")
+	}()
 )
+
+type persistedRouteEntry struct {
+	IfIndex   uint32 `json:"if_index"`
+	Dst       string `json:"dst"`
+	PrefixLen int    `json:"prefix_len"`
+	NextHop   string `json:"next_hop"`
+	Metric    uint32 `json:"metric"`
+}
+
+type persistedRouteState struct {
+	IfIndex int                   `json:"if_index"`
+	Routes  []persistedRouteEntry `json:"routes"`
+}
+
+func saveRouteState(ifIndex int, routes []RouteEntry) error {
+	if routeStatePath == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(routeStatePath), 0700); err != nil {
+		return err
+	}
+	st := persistedRouteState{
+		IfIndex: ifIndex,
+		Routes:  make([]persistedRouteEntry, 0, len(routes)),
+	}
+	for _, r := range routes {
+		dstStr := ""
+		if r.Dst != nil {
+			dstStr = r.Dst.String()
+		}
+		nhStr := ""
+		if r.NextHop != nil {
+			nhStr = r.NextHop.String()
+		}
+		st.Routes = append(st.Routes, persistedRouteEntry{
+			IfIndex:   r.IfIndex,
+			Dst:       dstStr,
+			PrefixLen: r.PrefixLen,
+			NextHop:   nhStr,
+			Metric:    r.Metric,
+		})
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	tmpPath := routeStatePath + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, routeStatePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return os.WriteFile(routeStatePath, data, 0600)
+	}
+	return nil
+}
+
+func loadRouteState() (*persistedRouteState, error) {
+	if routeStatePath == "" {
+		return nil, os.ErrNotExist
+	}
+	data, err := os.ReadFile(routeStatePath)
+	if err != nil {
+		return nil, err
+	}
+	var st persistedRouteState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+func removeRouteState() {
+	if routeStatePath != "" {
+		_ = os.Remove(routeStatePath)
+	}
+}
 
 const (
 	errObjectAlreadyExists = windows.Errno(5010)
@@ -233,6 +324,7 @@ func Setup(cfg Config) error {
 	}
 	lastCfg = cfg
 	hasActiveSetup = true
+	_ = saveRouteState(cfg.IfIndex, activeRoutes)
 
 	return nil
 }
@@ -320,10 +412,12 @@ func Reconcile() (added int, removed int, physIf uint32, err error) {
 		}
 	}
 	activeRoutes = nextActive
+	_ = saveRouteState(cfg.IfIndex, activeRoutes)
 	return added, removed, detectedIf, nil
 }
 
-// Cleanup удаляет все установленные маршруты туннеля и исключений.
+// Cleanup удаляет все установленные маршруты туннеля и исключений, включая
+// сохранённые на диске после аварийного завершения процесса.
 func Cleanup() error {
 	routeMu.Lock()
 	defer routeMu.Unlock()
@@ -332,19 +426,55 @@ func Cleanup() error {
 	hasActiveSetup = false
 	lastCfg = Config{}
 
+	persisted, _ := loadRouteState()
+
 	// Удаляем маршруты /1 (IPv4 и IPv6)
 	_, _ = runHiddenCmd("route", "delete", "0.0.0.0", "mask", "128.0.0.0")
 	_, _ = runHiddenCmd("route", "delete", "128.0.0.0", "mask", "128.0.0.0")
+
+	ifIndices := make(map[int]bool)
 	if prevIf > 0 {
-		_, _ = runHiddenCmd("netsh", "interface", "ipv6", "delete", "route", "prefix=::/1", "interface="+fmt.Sprint(prevIf))
-		_, _ = runHiddenCmd("netsh", "interface", "ipv6", "delete", "route", "prefix=8000::/1", "interface="+fmt.Sprint(prevIf))
+		ifIndices[prevIf] = true
+	}
+	if persisted != nil && persisted.IfIndex > 0 {
+		ifIndices[persisted.IfIndex] = true
+	}
+	for ifIdx := range ifIndices {
+		_, _ = runHiddenCmd("netsh", "interface", "ipv6", "delete", "route", "prefix=::/1", "interface="+fmt.Sprint(ifIdx))
+		_, _ = runHiddenCmd("netsh", "interface", "ipv6", "delete", "route", "prefix=8000::/1", "interface="+fmt.Sprint(ifIdx))
 	}
 
-	// Удаляем все добавленные специфичные маршруты
+	deleted := make(map[string]bool, len(activeRoutes))
+	// Удаляем все добавленные специфичные маршруты из памяти
 	for i := len(activeRoutes) - 1; i >= 0; i-- {
-		_ = deleteRoute(activeRoutes[i])
+		r := activeRoutes[i]
+		_ = deleteRoute(r)
+		deleted[RouteKey(r)] = true
 	}
 	activeRoutes = nil
+
+	// Удаляем маршруты из персистентного состояния (на случай краша/force-kill)
+	if persisted != nil {
+		for i := len(persisted.Routes) - 1; i >= 0; i-- {
+			pr := persisted.Routes[i]
+			entry := RouteEntry{
+				IfIndex:   pr.IfIndex,
+				Dst:       net.ParseIP(pr.Dst),
+				PrefixLen: pr.PrefixLen,
+				NextHop:   net.ParseIP(pr.NextHop),
+				Metric:    pr.Metric,
+			}
+			if entry.Dst == nil {
+				continue
+			}
+			k := RouteKey(entry)
+			if !deleted[k] {
+				_ = deleteRoute(entry)
+				deleted[k] = true
+			}
+		}
+	}
+	removeRouteState()
 
 	return nil
 }

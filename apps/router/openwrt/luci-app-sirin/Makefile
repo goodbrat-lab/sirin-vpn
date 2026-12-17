@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-sirin
-PKG_VERSION:=2.3.6
+PKG_VERSION:=2.3.20
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=Sirin VPN Team <support@sirin.io>

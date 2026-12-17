@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.bouncycastle.openpgp.PGPObjectFactory
 import org.bouncycastle.openpgp.PGPPublicKeyRingCollection
@@ -14,7 +16,6 @@ import org.bouncycastle.openpgp.operator.jcajce.JcaPGPContentVerifierBuilderProv
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.security.MessageDigest
-import java.security.Security
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.FileProvider
@@ -38,7 +39,7 @@ import kotlin.concurrent.thread
 object UpdateChecker {
 
     private const val GITHUB_API_URL =
-        "https://api.github.com/repos/goodbrat-lab/sirin-vpn/releases?per_page=20"
+        "https://api.github.com/repos/goodbrat-lab/sirin-vpn/releases?per_page=100"
     private const val PREFS_NAME = "sirin_update_checker"
     private const val KEY_LAST_CHECK = "last_check_timestamp"
     private const val KEY_DISMISSED_VERSION = "dismissed_version"
@@ -77,15 +78,26 @@ object UpdateChecker {
     @Volatile
     private var activeDownloadConn: HttpURLConnection? = null
 
+    private fun runOnMain(block: () -> Unit) {
+        val mainLooper = try { Looper.getMainLooper() } catch (_: Throwable) { null }
+        if (mainLooper == null || Looper.myLooper() === mainLooper) {
+            block()
+        } else {
+            Handler(mainLooper).post(block)
+        }
+    }
+
     fun cancelDownload() {
         downloadCancelled = true
         try {
             activeDownloadConn?.disconnect()
         } catch (_: Throwable) {}
         activeDownloadConn = null
-        isDownloading.value = false
-        downloadProgress.floatValue = 0f
-        status.value = CheckStatus.Idle
+        runOnMain {
+            isDownloading.value = false
+            downloadProgress.floatValue = 0f
+            status.value = CheckStatus.Idle
+        }
         TunnelLog.add("UpdateChecker: загрузка обновления отменена пользователем")
     }
 
@@ -134,8 +146,10 @@ object UpdateChecker {
                 if (release != null && isNewer(release.versionName, BuildConfig.VERSION_NAME)) {
                     val dismissed = prefs.getString(KEY_DISMISSED_VERSION, "")
                     if (dismissed != release.versionName) {
-                        status.value = CheckStatus.Available(release)
-                        pendingDialogRelease.value = release
+                        runOnMain {
+                            status.value = CheckStatus.Available(release)
+                            pendingDialogRelease.value = release
+                        }
                     }
                 }
             } catch (e: Throwable) {
@@ -149,7 +163,7 @@ object UpdateChecker {
      * Принудительная проверка обновлений (вызывается пользователем в настройках).
      */
     fun checkManually(context: Context) {
-        status.value = CheckStatus.Checking
+        runOnMain { status.value = CheckStatus.Checking }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
         thread(name = "sirin-update-check-manual") {
@@ -158,16 +172,16 @@ object UpdateChecker {
                 prefs.edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
 
                 if (release == null) {
-                    status.value = CheckStatus.Error("Релиз или APK не найден на GitHub")
+                    runOnMain { status.value = CheckStatus.Error("Релиз или APK не найден на GitHub") }
                 } else if (isNewer(release.versionName, BuildConfig.VERSION_NAME)) {
-                    status.value = CheckStatus.Available(release)
+                    runOnMain { status.value = CheckStatus.Available(release) }
                 } else {
-                    status.value = CheckStatus.UpToDate
+                    runOnMain { status.value = CheckStatus.UpToDate }
                 }
             } catch (e: Throwable) {
                 TunnelLog.add("UpdateChecker (ручной): ${e.message}")
                 val err = e.message ?: "Ошибка сети"
-                status.value = CheckStatus.Error(err)
+                runOnMain { status.value = CheckStatus.Error(err) }
             }
         }
     }
@@ -317,8 +331,10 @@ object UpdateChecker {
     fun startDownloadAndInstall(context: Context, release: ReleaseInfo) {
         if (isDownloading.value) return
         downloadCancelled = false
-        isDownloading.value = true
-        downloadProgress.floatValue = 0f
+        runOnMain {
+            isDownloading.value = true
+            downloadProgress.floatValue = 0f
+        }
 
         val appCtx = context.applicationContext
 
@@ -392,10 +408,12 @@ object UpdateChecker {
                                 totalRead += bytesRead
                                 if (totalLength > 0) {
                                     val progress = totalRead.toFloat() / totalLength.toFloat()
-                                    downloadProgress.floatValue = progress
                                     val currMb = totalRead / (1024f * 1024f)
                                     val allMb = totalLength / (1024f * 1024f)
-                                    status.value = CheckStatus.Downloading(progress, currMb, allMb)
+                                    runOnMain {
+                                        downloadProgress.floatValue = progress
+                                        status.value = CheckStatus.Downloading(progress, currMb, allMb)
+                                    }
                                 }
                             }
                         }
@@ -417,8 +435,10 @@ object UpdateChecker {
                     targetFile.delete()
                     val err = "Ошибка безопасности: checksums.txt не подписан GPG-ключом или файл подписи (.asc) отсутствует в релизе"
                     TunnelLog.add("UpdateChecker: $err")
-                    status.value = CheckStatus.Error(err)
-                    isDownloading.value = false
+                    runOnMain {
+                        status.value = CheckStatus.Error(err)
+                        isDownloading.value = false
+                    }
                     return@thread
                 }
 
@@ -428,8 +448,10 @@ object UpdateChecker {
                     targetFile.delete()
                     val err = "Ошибка безопасности: встроенный GPG-ключ приложения (sirin_pubkey.asc) не найден (${e.message})"
                     TunnelLog.add("UpdateChecker: $err")
-                    status.value = CheckStatus.Error(err)
-                    isDownloading.value = false
+                    runOnMain {
+                        status.value = CheckStatus.Error(err)
+                        isDownloading.value = false
+                    }
                     return@thread
                 }
 
@@ -441,8 +463,10 @@ object UpdateChecker {
                     targetFile.delete()
                     val err = "Ошибка безопасности: GPG-подпись checksums.txt недействительна"
                     TunnelLog.add("UpdateChecker: $err")
-                    status.value = CheckStatus.Error(err)
-                    isDownloading.value = false
+                    runOnMain {
+                        status.value = CheckStatus.Error(err)
+                        isDownloading.value = false
+                    }
                     return@thread
                 }
                 TunnelLog.add("UpdateChecker: GPG-подпись checksums.txt успешно подтверждена ключом автора")
@@ -454,8 +478,10 @@ object UpdateChecker {
                         targetFile.delete()
                         val err = "Ошибка проверки целостности: SHA-256 скачанного APK не совпадает (ожидался ${release.expectedSha256}, вычислен $actualSha)"
                         TunnelLog.add("UpdateChecker: $err")
-                        status.value = CheckStatus.Error(err)
-                        isDownloading.value = false
+                        runOnMain {
+                            status.value = CheckStatus.Error(err)
+                            isDownloading.value = false
+                        }
                         return@thread
                     }
                     TunnelLog.add("UpdateChecker: SHA-256 успешно подтверждён ($actualSha)")
@@ -463,8 +489,10 @@ object UpdateChecker {
                     targetFile.delete()
                     val err = "Ошибка целостности: контрольная сумма для ${release.fileName} не найдена в подписанном checksums.txt"
                     TunnelLog.add("UpdateChecker: $err")
-                    status.value = CheckStatus.Error(err)
-                    isDownloading.value = false
+                    runOnMain {
+                        status.value = CheckStatus.Error(err)
+                        isDownloading.value = false
+                    }
                     return@thread
                 }
 
@@ -474,14 +502,18 @@ object UpdateChecker {
                     targetFile.delete()
                     val err = "Ошибка безопасности: сертификат подписи скачанного APK не совпадает с установленным приложением"
                     TunnelLog.add("UpdateChecker: $err")
-                    status.value = CheckStatus.Error(err)
-                    isDownloading.value = false
+                    runOnMain {
+                        status.value = CheckStatus.Error(err)
+                        isDownloading.value = false
+                    }
                     return@thread
                 }
                 TunnelLog.add("UpdateChecker: цифровая подпись APK успешно подтверждена")
 
-                status.value = CheckStatus.ReadyToInstall(targetFile)
-                isDownloading.value = false
+                runOnMain {
+                    status.value = CheckStatus.ReadyToInstall(targetFile)
+                    isDownloading.value = false
+                }
 
                 // Запуск системного PackageInstaller через FileProvider
                 installApk(appCtx, targetFile)
@@ -489,10 +521,15 @@ object UpdateChecker {
             } catch (e: Throwable) {
                 activeDownloadConn = null
                 targetFile.delete()
-                isDownloading.value = false
                 if (!downloadCancelled) {
                     TunnelLog.add("Ошибка скачивания APK: ${e.message}")
-                    status.value = CheckStatus.Error("Сбой загрузки: ${e.message}")
+                    val errMsg = "Сбой загрузки: ${e.message}"
+                    runOnMain {
+                        isDownloading.value = false
+                        status.value = CheckStatus.Error(errMsg)
+                    }
+                } else {
+                    runOnMain { isDownloading.value = false }
                 }
             }
         }
@@ -515,7 +552,8 @@ object UpdateChecker {
             TunnelLog.add("Запущен системный установщик APK")
         } catch (e: Throwable) {
             TunnelLog.add("Ошибка запуска установщика: ${e.message}")
-            status.value = CheckStatus.Error("Не удалось запустить установку: ${e.message}")
+            val errMsg = "Не удалось запустить установку: ${e.message}"
+            runOnMain { status.value = CheckStatus.Error(errMsg) }
         }
     }
 
@@ -551,14 +589,6 @@ object UpdateChecker {
     ): Boolean {
         return try {
             val bcProvider = BouncyCastleProvider()
-            try {
-                if (Security.getProvider("BC") == null) {
-                    Security.addProvider(bcProvider)
-                } else if (Security.getProvider("BC") !is BouncyCastleProvider) {
-                    Security.removeProvider("BC")
-                    Security.insertProviderAt(bcProvider, 1)
-                }
-            } catch (_: Throwable) {}
 
             val sigIn = PGPUtil.getDecoderStream(ByteArrayInputStream(signatureBytes))
             val keyCalc = JcaKeyFingerprintCalculator().setProvider(bcProvider)

@@ -21,7 +21,12 @@ const (
 	smartDNSCacheMaxEntries = 4096
 	smartDNSCacheTTL        = 120 * time.Second
 	smartDNSNftBatchTick    = 50 * time.Millisecond
+	smartDNSNftSweepTick    = 2 * time.Minute
+	smartDNSNftSyncTimeout  = 500 * time.Millisecond
+	smartDNSMaxConcurrency  = 64
 )
+
+var activeSmartDNS atomic.Pointer[SmartDNSServer]
 
 type smartDNSRouteKind int
 
@@ -76,6 +81,7 @@ type SmartDNSServer struct {
 	conn     *net.UDPConn
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
+	sem      chan struct{}
 
 	blockSet    map[string]bool
 	psnSet      map[string]bool
@@ -88,6 +94,7 @@ type SmartDNSServer struct {
 	cacheMu sync.RWMutex
 	cache   map[string]dnsCacheEntry
 
+	nftExecMu    sync.Mutex
 	nftMu        sync.Mutex
 	nftKnown     map[string]time.Time // "setName|ip" -> expires
 	nftPending   []nftBatchItem
@@ -146,6 +153,7 @@ func NewSmartDNSServer(cfg SmartDNSConfig) *SmartDNSServer {
 
 	s := &SmartDNSServer{
 		cfg:         cfg,
+		sem:         make(chan struct{}, smartDNSMaxConcurrency),
 		blockSet:    normalizeDomainSet(blockList),
 		psnSet:      normalizeDomainSet(cfg.PSNProxyDomains),
 		directSet:   normalizeDomainSet(cfg.DirectWANDomains),
@@ -156,9 +164,14 @@ func NewSmartDNSServer(cfg SmartDNSConfig) *SmartDNSServer {
 		nftKnown:    make(map[string]time.Time, 512),
 	}
 	s.nftApplyFunc = func(script string) error {
-		cmd := exec.Command("nft", "-f", "-")
+		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(cctx, "nft", "-f", "-")
 		cmd.Stdin = strings.NewReader(script)
-		return cmd.Run()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
 	}
 	return s
 }
@@ -207,6 +220,7 @@ func (s *SmartDNSServer) AddDynamicRule(domain, action string) {
 		return
 	}
 	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	d = strings.TrimPrefix(d, "*.")
 	if d == "" {
 		return
 	}
@@ -225,7 +239,15 @@ func (s *SmartDNSServer) AddDynamicRule(domain, action string) {
 	s.setsMu.Unlock()
 
 	s.cacheMu.Lock()
-	delete(s.cache, "1|"+d)
+	suffix := "." + d
+	for k := range s.cache {
+		if idx := strings.IndexByte(k, '|'); idx >= 0 {
+			host := k[idx+1:]
+			if host == d || strings.HasSuffix(host, suffix) {
+				delete(s.cache, k)
+			}
+		}
+	}
 	s.cacheMu.Unlock()
 }
 
@@ -239,8 +261,12 @@ func (s *SmartDNSServer) Start(ctx context.Context) error {
 		return err
 	}
 	s.conn = conn
+	if s.sem == nil {
+		s.sem = make(chan struct{}, smartDNSMaxConcurrency)
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
+	activeSmartDNS.Store(s)
 
 	s.wg.Add(2)
 	go s.serveLoop(runCtx)
@@ -252,6 +278,7 @@ func (s *SmartDNSServer) Start(ctx context.Context) error {
 }
 
 func (s *SmartDNSServer) Stop() {
+	activeSmartDNS.CompareAndSwap(s, nil)
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -263,6 +290,9 @@ func (s *SmartDNSServer) Stop() {
 
 func (s *SmartDNSServer) serveLoop(ctx context.Context) {
 	defer s.wg.Done()
+	if s.sem == nil {
+		s.sem = make(chan struct{}, smartDNSMaxConcurrency)
+	}
 	buf := make([]byte, 4096)
 	for {
 		if ctx.Err() != nil {
@@ -277,7 +307,21 @@ func (s *SmartDNSServer) serveLoop(ctx context.Context) {
 		}
 		req := make([]byte, n)
 		copy(req, buf[:n])
-		go s.handleQuery(ctx, req, clientAddr)
+		select {
+		case s.sem <- struct{}{}:
+			s.wg.Add(1)
+			go func(r []byte, addr *net.UDPAddr) {
+				defer func() {
+					<-s.sem
+					s.wg.Done()
+				}()
+				s.handleQuery(ctx, r, addr)
+			}(req, clientAddr)
+		default:
+			if sf := buildDNSReplyHeader(req, 2); len(sf) > 0 {
+				_, _ = s.conn.WriteToUDP(sf, clientAddr)
+			}
+		}
 	}
 }
 
@@ -330,7 +374,7 @@ func (s *SmartDNSServer) handleQuery(ctx context.Context, req []byte, clientAddr
 		upstream = s.cfg.DirectWANDNS + ":53"
 		useWAN = true
 		targetSet = "direct_wan_cidrs"
-		timeoutStr = "30m"
+		timeoutStr = "12h"
 		GlobalLiveFeed.Record("", qname, "direct", "Прямой WAN")
 	case dnsRouteForceVPN:
 		targetSet = "force_vpn_cidrs"
@@ -354,18 +398,71 @@ func (s *SmartDNSServer) handleQuery(ctx context.Context, req []byte, clientAddr
 		}
 	}
 
-	reply, err := s.forwardUDP(ctx, req, upstream, useWAN)
+	reply, err := s.forwardWithFallback(ctx, req, upstream, useWAN)
 	if err != nil || len(reply) < 12 {
+		if sf := buildDNSReplyHeader(req, 2); len(sf) > 0 {
+			_, _ = s.conn.WriteToUDP(sf, clientAddr)
+		}
 		return
 	}
 
 	s.cachePut(cacheKey, reply)
 	if targetSet != "" && qtype == 1 {
 		if ips := ParseDNSAnswerIPv4(reply); len(ips) > 0 {
-			s.enqueueNftIPs(targetSet, ips, timeoutStr)
+			if s.enqueueNftIPs(targetSet, ips, timeoutStr) {
+				s.flushNftBatchSync(smartDNSNftSyncTimeout)
+			}
 		}
 	}
 	_, _ = s.conn.WriteToUDP(reply, clientAddr)
+}
+
+func ensurePort53(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return addr
+	}
+	return net.JoinHostPort(addr, "53")
+}
+
+func (s *SmartDNSServer) forwardWithFallback(ctx context.Context, req []byte, primary string, useWAN bool) ([]byte, error) {
+	p := ensurePort53(primary)
+	var fallback string
+	if useWAN {
+		if p != "77.88.8.1:53" {
+			fallback = "77.88.8.1:53"
+		} else {
+			fallback = "77.88.8.8:53"
+		}
+	} else {
+		if p != "8.8.8.8:53" {
+			fallback = "8.8.8.8:53"
+		} else {
+			fallback = "1.1.1.1:53"
+		}
+	}
+
+	var lastReply []byte
+	var lastErr error
+	for _, up := range []string{p, fallback} {
+		if up == "" {
+			continue
+		}
+		reply, err := s.forwardUDP(ctx, req, up, useWAN)
+		if err == nil && len(reply) >= 12 {
+			if reply[3]&0x0f != 2 {
+				return reply, nil
+			}
+			lastReply = reply
+			lastErr = nil
+			continue
+		}
+		lastErr = err
+	}
+	if len(lastReply) >= 12 {
+		return lastReply, nil
+	}
+	return nil, lastErr
 }
 
 func (s *SmartDNSServer) forwardUDP(ctx context.Context, req []byte, upstream string, useWAN bool) ([]byte, error) {
@@ -435,8 +532,30 @@ func (s *SmartDNSServer) cachePut(key string, reply []byte) {
 	s.cacheMu.Unlock()
 }
 
-func (s *SmartDNSServer) enqueueNftIPs(setName string, ips []net.IP, timeoutStr string) {
+// ClearNftKnown сбрасывает кэш известных IP в nftables (вызывается после пересборки table ip sirin).
+func (s *SmartDNSServer) ClearNftKnown() {
+	if s == nil {
+		return
+	}
+	s.nftMu.Lock()
+	clear(s.nftKnown)
+	s.nftMu.Unlock()
+}
+
+func (s *SmartDNSServer) sweepNftKnown() {
 	now := time.Now()
+	s.nftMu.Lock()
+	for k, exp := range s.nftKnown {
+		if now.After(exp) {
+			delete(s.nftKnown, k)
+		}
+	}
+	s.nftMu.Unlock()
+}
+
+func (s *SmartDNSServer) enqueueNftIPs(setName string, ips []net.IP, timeoutStr string) bool {
+	now := time.Now()
+	added := false
 	s.nftMu.Lock()
 	for _, ip := range ips {
 		ip4 := ip.To4()
@@ -448,13 +567,33 @@ func (s *SmartDNSServer) enqueueNftIPs(setName string, ips []net.IP, timeoutStr 
 		if exp, ok := s.nftKnown[k]; ok && exp.Sub(now) > time.Minute {
 			continue
 		}
-		s.nftKnown[k] = now.Add(5 * time.Minute)
 		s.nftPending = append(s.nftPending, nftBatchItem{setName: setName, ip: ipStr, timeout: timeoutStr})
+		added = true
 	}
 	s.nftMu.Unlock()
+	return added
+}
+
+func (s *SmartDNSServer) flushNftBatchSync(timeout time.Duration) {
+	if timeout <= 0 {
+		s.flushNftBatch()
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.flushNftBatch()
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
 }
 
 func (s *SmartDNSServer) flushNftBatch() {
+	s.nftExecMu.Lock()
+	defer s.nftExecMu.Unlock()
+
 	s.nftMu.Lock()
 	if len(s.nftPending) == 0 {
 		s.nftMu.Unlock()
@@ -465,7 +604,15 @@ func (s *SmartDNSServer) flushNftBatch() {
 	s.nftMu.Unlock()
 
 	grouped := make(map[string][]string)
+	seen := make(map[string]bool, len(items))
+	appliedKeys := make([]string, 0, len(items))
 	for _, it := range items {
+		k := it.setName + "|" + it.ip
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		appliedKeys = append(appliedKeys, k)
 		elem := it.ip
 		if it.timeout != "" {
 			elem += " timeout " + it.timeout
@@ -488,9 +635,17 @@ func (s *SmartDNSServer) flushNftBatch() {
 		return
 	}
 	if s.nftApplyFunc != nil {
-		if err := s.nftApplyFunc(b.String()); err == nil {
-			s.statNftBatches.Add(1)
+		if err := s.nftApplyFunc(b.String()); err != nil {
+			log.Printf("[smartdns] Ошибка применения nft batch: %v", err)
+			return
 		}
+		exp := time.Now().Add(5 * time.Minute)
+		s.nftMu.Lock()
+		for _, k := range appliedKeys {
+			s.nftKnown[k] = exp
+		}
+		s.nftMu.Unlock()
+		s.statNftBatches.Add(1)
 	}
 }
 
@@ -498,6 +653,8 @@ func (s *SmartDNSServer) nftBatchLoop(ctx context.Context) {
 	defer s.wg.Done()
 	t := time.NewTicker(smartDNSNftBatchTick)
 	defer t.Stop()
+	sweep := time.NewTicker(smartDNSNftSweepTick)
+	defer sweep.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -505,6 +662,8 @@ func (s *SmartDNSServer) nftBatchLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			s.flushNftBatch()
+		case <-sweep.C:
+			s.sweepNftKnown()
 		}
 	}
 }

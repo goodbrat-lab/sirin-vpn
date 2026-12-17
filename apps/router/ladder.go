@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"sirin/engine"
@@ -38,7 +39,26 @@ type LadderMeta struct {
 	PrimaryPort int
 }
 
-var currentLadderMeta LadderMeta
+var (
+	currentLadderMetaMu sync.RWMutex
+	currentLadderMeta   LadderMeta
+)
+
+func getCurrentLadderMeta() LadderMeta {
+	currentLadderMetaMu.RLock()
+	defer currentLadderMetaMu.RUnlock()
+	return currentLadderMeta
+}
+
+func setCurrentLadderMeta(m LadderMeta) {
+	currentLadderMetaMu.Lock()
+	currentLadderMeta = m
+	currentLadderMetaMu.Unlock()
+}
+
+func clearEscalatedParams() {
+	_ = os.Remove(escalatedParamsPath)
+}
 
 func resolveVLESSUUID(entryUUID string) string {
 	if u := strings.TrimSpace(entryUUID); u != "" {
@@ -422,12 +442,12 @@ func buildFromParams(resp *ParamsResponse, fallbackGw string, wlCfg WhitelistFal
 				label = fmt.Sprintf("Relay %d", resp.Entries[0].RelayID)
 			}
 		}
-		currentLadderMeta = LadderMeta{
+		setCurrentLadderMeta(LadderMeta{
 			RelayID:     resp.Entries[0].RelayID,
 			RelayName:   label,
 			PrimaryHost: resp.Entries[0].Host,
 			PrimaryPort: resp.Entries[0].Port,
-		}
+		})
 	}
 
 	hasEntries := false

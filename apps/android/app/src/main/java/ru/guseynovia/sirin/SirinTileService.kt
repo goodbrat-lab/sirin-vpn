@@ -45,10 +45,15 @@ class SirinTileService : TileService() {
         if (TunnelState.busy.value) return
 
         if (TunnelState.connected.value) {
-            startService(
-                Intent(this, SirinVpnService::class.java)
-                    .setAction(SirinVpnService.ACTION_DISCONNECT)
-            )
+            try {
+                startService(
+                    Intent(this, SirinVpnService::class.java)
+                        .setAction(SirinVpnService.ACTION_DISCONNECT)
+                )
+            } catch (_: IllegalStateException) {
+                TunnelState.setConnected(false)
+                render()
+            }
             return
         }
 

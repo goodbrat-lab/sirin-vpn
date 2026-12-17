@@ -8,6 +8,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -226,5 +228,48 @@ func TestParseUUID(t *testing.T) {
 	// Невалидный hex
 	if _, err := ParseUUID("zz26ebc3-6eb0-45fb-a490-c8c92b86b644"); err == nil {
 		t.Errorf("expected error on invalid hex characters")
+	}
+}
+
+func TestNewPlainConnSkipsVisionUnpadding(t *testing.T) {
+	cClient, cServer := net.Pipe()
+	defer cClient.Close()
+	defer cServer.Close()
+
+	var uuid [16]byte
+	copy(uuid[:], []byte("1234567890123456"))
+	req := &Request{
+		UUID:   uuid,
+		Cmd:    CmdUDP,
+		Target: "1.1.1.1:53",
+		Flow:   "",
+	}
+	hdr, err := req.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+
+	plain := NewPlainConn(cClient, hdr)
+
+	// Server receives VLESS header + UDP payload, replies with 2-byte VLESS response header + raw payload (NO Vision UUID/padding)
+	wantReply := []byte{0x00, 0x05, 'h', 'e', 'l', 'l', 'o'}
+	go func() {
+		defer cServer.Close()
+		buf := make([]byte, len(hdr)+4)
+		_, _ = io.ReadFull(cServer, buf)
+		// Send VLESS response header [version=0][addonLen=0] + raw UDP response
+		_, _ = cServer.Write(append([]byte{0x00, 0x00}, wantReply...))
+	}()
+
+	if _, err := plain.Write([]byte("ping")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	got := make([]byte, 32)
+	n, err := plain.Read(got)
+	if err != nil {
+		t.Fatalf("Read failed (Vision unpadding should be skipped for plain/UDP conn): %v", err)
+	}
+	if !bytes.Equal(got[:n], wantReply) {
+		t.Fatalf("got %x, want %x", got[:n], wantReply)
 	}
 }

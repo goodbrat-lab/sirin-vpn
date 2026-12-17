@@ -359,7 +359,7 @@ func (m *Manager) HandleSetRelay(c tele.Context, clientUUID string, targetRelayI
 		return nil
 	}
 
-	m.LogRelayChange(c.Sender().ID, "assign", targetRelayID, fmt.Sprintf("client=%s to relay=%d", clientUUID[:8], targetRelayID))
+	m.LogRelayChange(c.Sender().ID, "assign", targetRelayID, fmt.Sprintf("client=%s to relay=%d", safePrefix(clientUUID, 8), targetRelayID))
 	m.bot.LogAdminAction(c.Sender().ID, "set_relay", clientUUID, true)
 
 	// Уведомление клиенту в Telegram, если он привязан к боту
@@ -792,4 +792,14 @@ func (m *Manager) LogRelayChange(adminID int64, action string, relayID int, deta
 		"details":  details,
 	})
 	log.Println(string(payload))
+}
+
+func safePrefix(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
 }

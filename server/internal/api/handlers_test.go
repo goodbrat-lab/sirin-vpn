@@ -161,9 +161,14 @@ func TestHandleParamsWithVLESS(t *testing.T) {
 }
 
 func TestHandleAdminCreate(t *testing.T) {
-	srv, _ := testServer(t)
+	srv, storage := testServer(t)
 
-	body, _ := json.Marshal(AdminCreateRequest{Name: "NewUser", DaysValid: 30})
+	body, _ := json.Marshal(AdminCreateRequest{
+		Name:       "NewUser",
+		DaysValid:  30,
+		MaxDevices: 3,
+		Comment:    "VIP family plan",
+	})
 	req := httptest.NewRequest(http.MethodPost, "/v1/admin/clients", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer test-admin-token")
 	w := httptest.NewRecorder()
@@ -171,6 +176,22 @@ func TestHandleAdminCreate(t *testing.T) {
 	srv.requireAdmin(srv.HandleAdminCreate)(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("code = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	var resp AdminCreateResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.Client == nil || resp.Client.Comment != "VIP family plan" || resp.Client.MaxDevices != 3 {
+		t.Fatalf("unexpected response client: %+v", resp.Client)
+	}
+
+	stored, ok := storage.Get(resp.Key)
+	if !ok {
+		t.Fatalf("client %s not found in storage", resp.Key)
+	}
+	if stored.Comment != "VIP family plan" || stored.MaxDevices != 3 {
+		t.Fatalf("storage mismatch: comment=%q max_devices=%d", stored.Comment, stored.MaxDevices)
 	}
 }
 
@@ -705,6 +726,73 @@ func TestHandleParamsEscalateFromRelay(t *testing.T) {
 	srv.HandleParams(w3, req3)
 	if w3.Header().Get("X-Escalate-Available") != "false" {
 		t.Fatalf("expected X-Escalate-Available=false when all alternatives degraded, got %q", w3.Header().Get("X-Escalate-Available"))
+	}
+}
+
+func TestHandleParamsEscalateReturnToHomeRelay(t *testing.T) {
+	srv, storage := testServer(t)
+	dir := t.TempDir()
+	rStorage, err := relays.NewStorage(filepath.Join(dir, "relays.json"))
+	if err != nil {
+		t.Fatalf("relays storage: %v", err)
+	}
+	_ = rStorage.Update(relays.Relay{
+		ID:         1,
+		Name:       "Москва (Relay 1)",
+		Host:       "198.51.100.1",
+		PortVLESS:  443,
+		PortXHTTP:  8443,
+		MaxClients: 100,
+		Enabled:    true,
+	})
+	_, _ = rStorage.Add(relays.Relay{
+		ID:         2,
+		Name:       "Германия (Relay 2)",
+		Host:       "198.51.100.2",
+		PortVLESS:  443,
+		PortXHTTP:  8443,
+		MaxClients: 100,
+		Enabled:    true,
+	})
+	srv.SetRelaysStorage(rStorage)
+	srv.cfg.VLESSEnabled = true
+
+	// Relay 1 (домашний для клиента) здоров, Relay 2 и NL деградированы
+	srv.SetNodeStatusForTest("moscow", "ok", 20.0, 0.0)
+	srv.SetNodeStatusForTest("germany", "degraded", 280.0, 35.0)
+	srv.SetNodeStatusForTest("nl", "degraded", 260.0, 40.0)
+
+	// Клиент исходно привязан к Relay 1, ранее эскалировал на Relay 2 и теперь просит уйти с деградированного Relay 2
+	c, _ := storage.AddWithRelay("RouterReturnHome", 30, 1)
+
+	// 1. По exclude_relay=2 должен вернуться на здоровый Relay 1
+	req := httptest.NewRequest(http.MethodGet, "/v1/params?key="+c.UUID+"&escalate=1&exclude_relay=2", nil)
+	w := httptest.NewRecorder()
+	srv.HandleParams(w, req)
+	if w.Header().Get("X-Escalate-Available") != "true" {
+		t.Fatalf("expected X-Escalate-Available=true when returning from degraded Relay 2 to healthy Relay 1, got %q", w.Header().Get("X-Escalate-Available"))
+	}
+	var p ParamsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil || len(p.Entries) == 0 {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if p.Entries[0].RelayID != 1 || p.Entries[0].Host != "198.51.100.1" {
+		t.Fatalf("expected return to Relay 1 (198.51.100.1), got id=%d host=%q", p.Entries[0].RelayID, p.Entries[0].Host)
+	}
+
+	// 2. По exclude_host=198.51.100.2 также должен вернуться на здоровый Relay 1
+	reqHost := httptest.NewRequest(http.MethodGet, "/v1/params?key="+c.UUID+"&escalate=1&exclude_host=198.51.100.2", nil)
+	wHost := httptest.NewRecorder()
+	srv.HandleParams(wHost, reqHost)
+	if wHost.Header().Get("X-Escalate-Available") != "true" {
+		t.Fatalf("expected X-Escalate-Available=true with exclude_host, got %q", wHost.Header().Get("X-Escalate-Available"))
+	}
+	var pHost ParamsResponse
+	if err := json.Unmarshal(wHost.Body.Bytes(), &pHost); err != nil || len(pHost.Entries) == 0 {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if pHost.Entries[0].RelayID != 1 || pHost.Entries[0].Host != "198.51.100.1" {
+		t.Fatalf("expected return to Relay 1 via exclude_host, got id=%d host=%q", pHost.Entries[0].RelayID, pHost.Entries[0].Host)
 	}
 }
 

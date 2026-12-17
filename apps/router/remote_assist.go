@@ -196,12 +196,31 @@ func lookupHostViaWanDNS(ctx context.Context, host string, dnsServer string) str
 	return ""
 }
 
+var (
+	cachedAssistAPIIPMu  sync.Mutex
+	cachedAssistAPIIPMem string
+)
+
 func saveCachedAssistAPIIP(ipStr string) {
-	if ip := net.ParseIP(strings.TrimSpace(ipStr)); ip == nil || ip.To4() == nil {
+	ipStr = strings.TrimSpace(ipStr)
+	if ip := net.ParseIP(ipStr); ip == nil || ip.To4() == nil {
 		return
 	}
+	cachedAssistAPIIPMu.Lock()
+	defer cachedAssistAPIIPMu.Unlock()
+	if cachedAssistAPIIPMem == ipStr {
+		return
+	}
+	if cachedAssistAPIIPMem == "" {
+		if diskIP := loadCachedAssistAPIIP(); diskIP == ipStr {
+			cachedAssistAPIIPMem = diskIP
+			return
+		}
+	}
 	_ = os.MkdirAll(filepath.Dir(assistAPIIPCachePath), 0755)
-	_ = os.WriteFile(assistAPIIPCachePath, []byte(strings.TrimSpace(ipStr)+"\n"), 0644)
+	if err := os.WriteFile(assistAPIIPCachePath, []byte(ipStr+"\n"), 0644); err == nil {
+		cachedAssistAPIIPMem = ipStr
+	}
 }
 
 func loadCachedAssistAPIIP() string {
@@ -216,7 +235,15 @@ func loadCachedAssistAPIIP() string {
 	return ""
 }
 
+func newWanHTTPClient(timeout time.Duration) *http.Client {
+	return newWanHTTPClientInternal(timeout, false)
+}
+
 func newRemoteAssistHTTPClient(timeout time.Duration) *http.Client {
+	return newWanHTTPClientInternal(timeout, true)
+}
+
+func newWanHTTPClientInternal(timeout time.Duration, useAPICache bool) *http.Client {
 	// Идём через физический WAN (SO_MARK = 0x2), чтобы удалённый доступ работал
 	// даже если сам VPN-туннель sirin0 упал или завис!
 	// Если локальный dnsmasq на роутере сломан, пробуем прямой резолв через WAN DNS (77.88.8.8 / 1.1.1.1)
@@ -229,8 +256,10 @@ func newRemoteAssistHTTPClient(timeout time.Duration) *http.Client {
 	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := d.DialContext(ctx, network, addr)
 		if err == nil {
-			if tcpAddr, ok := conn.RemoteAddr().(*net.TCPAddr); ok && tcpAddr.IP != nil {
-				saveCachedAssistAPIIP(tcpAddr.IP.String())
+			if useAPICache {
+				if tcpAddr, ok := conn.RemoteAddr().(*net.TCPAddr); ok && tcpAddr.IP != nil {
+					saveCachedAssistAPIIP(tcpAddr.IP.String())
+				}
 			}
 			return conn, nil
 		}
@@ -243,12 +272,16 @@ func newRemoteAssistHTTPClient(timeout time.Duration) *http.Client {
 					break
 				}
 			}
-			if cached := loadCachedAssistAPIIP(); cached != "" {
-				candidates = append(candidates, cached)
+			if useAPICache {
+				if cached := loadCachedAssistAPIIP(); cached != "" {
+					candidates = append(candidates, cached)
+				}
 			}
 			for _, ip := range candidates {
 				if fbConn, fbErr := d.DialContext(ctx, network, net.JoinHostPort(ip, port)); fbErr == nil {
-					saveCachedAssistAPIIP(ip)
+					if useAPICache {
+						saveCachedAssistAPIIP(ip)
+					}
 					return fbConn, nil
 				}
 			}
@@ -300,7 +333,7 @@ func isAssistDaemonRunning() bool {
 			continue
 		}
 		cmdStr := strings.ReplaceAll(string(cmdBytes), "\x00", " ")
-		if strings.Contains(cmdStr, "sirin-client") && strings.Contains(cmdStr, "assist-daemon") {
+		if strings.Contains(cmdStr, "sirin-assist") || (strings.Contains(cmdStr, "sirin-client") && strings.Contains(cmdStr, "assist-daemon")) {
 			return true
 		}
 	}
@@ -813,13 +846,18 @@ func atomicInstallFile(srcPath, dstPath string, mode os.FileMode) error {
 	}
 	tmpDst := dstPath + ".new"
 	if err := os.WriteFile(tmpDst, data, mode); err != nil {
+		_ = os.Remove(tmpDst)
 		return err
 	}
 	if err := os.Chmod(tmpDst, mode); err != nil {
 		_ = os.Remove(tmpDst)
 		return err
 	}
-	return os.Rename(tmpDst, dstPath)
+	if err := os.Rename(tmpDst, dstPath); err != nil {
+		_ = os.Remove(tmpDst)
+		return err
+	}
+	return nil
 }
 
 func fetchLatestRouterVersion(ctx context.Context, client *http.Client) (string, error) {
@@ -910,7 +948,7 @@ func handleRemoteAssistUpgrade(ctx context.Context, reportClient *http.Client, a
 	upCtx, cancel := context.WithTimeout(ctx, 85*time.Second)
 	defer cancel()
 
-	dlClient := &http.Client{Timeout: 60 * time.Second}
+	dlClient := newWanHTTPClient(60 * time.Second)
 	arch := assistArchName()
 	ver := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(targetVer), "router-v"), "v")
 	if ver == "" {
@@ -1099,6 +1137,10 @@ func handleRemoteAssistTunnel(ctx context.Context, client *http.Client, apiBase,
 	}
 	defer localConn.Close()
 	defer closeRemoteAssistSession(apiBase, key, sessID, client)
+	stopWatch := context.AfterFunc(sessCtx, func() {
+		_ = localConn.Close()
+	})
+	defer stopWatch()
 
 	log.Printf("[assist] Открыт удалённый туннель к %s (session=%s)", target, shortAssistID(sessID))
 

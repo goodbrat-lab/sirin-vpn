@@ -124,6 +124,20 @@ else
     exit 1
 fi
 
+ASSIST_BIN_SRC=""
+for p in "/tmp/sirin-assist-$ARCH" "/tmp/sirin-assist" "/tmp/dist/sirin-assist-$ARCH"; do
+    if [ -f "$p" ]; then
+        ASSIST_BIN_SRC="$p"
+        break
+    fi
+done
+if [ -n "$ASSIST_BIN_SRC" ]; then
+    rm -f /usr/bin/sirin-assist 2>/dev/null || true
+    cp -f "$ASSIST_BIN_SRC" /usr/bin/sirin-assist
+    chmod +x /usr/bin/sirin-assist
+    echo "Binary: /usr/bin/sirin-assist (из $ASSIST_BIN_SRC)"
+fi
+
 # 3. Конфиг (сохраняем существующий при обновлении)
 if [ ! -f /etc/sirin/client.toml ]; then
     CONF_SRC=""
@@ -164,6 +178,19 @@ if [ -n "$INIT_SRC" ]; then
     echo "Service: /etc/init.d/sirin (из $INIT_SRC)"
 else
     echo "WARNING: init-скрипт sirin не найден"
+fi
+
+ASSIST_INIT_SRC=""
+for p in /tmp/init.d/sirin-assist; do
+    if [ -f "$p" ]; then
+        ASSIST_INIT_SRC="$p"
+        break
+    fi
+done
+if [ -n "$ASSIST_INIT_SRC" ]; then
+    cp "$ASSIST_INIT_SRC" /etc/init.d/sirin-assist
+    chmod +x /etc/init.d/sirin-assist
+    echo "Service: /etc/init.d/sirin-assist (из $ASSIST_INIT_SRC)"
 fi
 
 # 4.5. Hotplug-хук для восстановления PBR при переподключении WAN / PPPoE
@@ -265,10 +292,14 @@ fi
 
 # 8. Включить автозапуск и перезапустить службу (если уже была запущена или настроена)
 /etc/init.d/sirin enable 2>/dev/null || true
+if [ -x /etc/init.d/sirin-assist ] && [ -x /usr/bin/sirin-assist ]; then
+    /etc/init.d/sirin-assist enable 2>/dev/null || true
+    /etc/init.d/sirin-assist restart 2>/dev/null || true
+fi
 if pgrep -f "/usr/bin/sirin-client" >/dev/null 2>&1 || [ -f /etc/sirin/client.toml ]; then
     /etc/init.d/sirin restart 2>/dev/null || true
 fi
-rm -rf /tmp/sirin.tar.gz /tmp/luci-app-sirin "/tmp/sirin-client-$ARCH" 2>/dev/null || true
+rm -rf /tmp/sirin.tar.gz /tmp/luci-app-sirin "/tmp/sirin-client-$ARCH" "/tmp/sirin-assist-$ARCH" 2>/dev/null || true
 
 # 9. Настройка Firewall (OpenWrt fw4 / uci)
 if [ -z "$CONFIG_FIREWALL" ]; then

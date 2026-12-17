@@ -36,18 +36,13 @@ func (s *Server) HandleAdminCreate(w http.ResponseWriter, r *http.Request) {
 	if req.Name == "" {
 		req.Name = "Unnamed"
 	}
-	c, err := s.storage.Add(req.Name, req.DaysValid)
+	c, err := s.storage.AddWithOptions(req.Name, req.DaysValid, 0, req.MaxDevices, req.Comment)
 	if err != nil {
 		writeJSON(w, 500, ErrorResponse{
 			Contract: "v1", Status: "error",
 			Error: err.Error(),
 		})
 		return
-	}
-	if req.MaxDevices > 0 {
-		if err := s.storage.SetMaxDevices(c.UUID, req.MaxDevices); err == nil {
-			c.MaxDevices = req.MaxDevices
-		}
 	}
 	writeJSON(w, 200, AdminCreateResponse{
 		Client: c,

@@ -41,7 +41,7 @@ object LinkWatch {
     private const val PAUSE_MIN_MS = 3000L
     private const val PAUSE_MAX_MS = 6000L
 
-    private const val CHANNEL_ID = "sirin_fail" // тот же канал, что у причины отказа
+    private const val CHANNEL_ID = "sirin_fail_v2" // тот же канал, что у причины отказа
     private const val NOTIFICATION_ID = 5
 
     const val WARN = "Ссылки для обхода белых списков больше не работают — " +

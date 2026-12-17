@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func tempStoragePath(t *testing.T) string {
@@ -193,5 +194,119 @@ func TestStoragePersist(t *testing.T) {
 	}
 	if fetched.Name != "PersistentUser" || fetched.DeviceID != "device-abc" {
 		t.Fatalf("restored client data mismatch: %+v", fetched)
+	}
+}
+
+func TestTouchDeviceThrottlesDiskWrites(t *testing.T) {
+	path := tempStoragePath(t)
+	s, err := NewStorage(path)
+	if err != nil {
+		t.Fatalf("NewStorage: %v", err)
+	}
+
+	c, err := s.Add("ThrottleUser", 30)
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	// Первый TouchDevice с новым устройством должен записать на диск
+	allowed, err := s.TouchDevice(c.UUID, "dev-1")
+	if err != nil || !allowed {
+		t.Fatalf("first TouchDevice: allowed=%v err=%v", allowed, err)
+	}
+
+	// Ставим искусственный mtime в прошлом, чтобы точно заметить любую повторную запись
+	past := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(path, past, past); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+	s.mu.Lock()
+	s.modTime = past
+	s.mu.Unlock()
+
+	// Повторный вызов для того же устройства в пределах 10 минут НЕ должен писать на диск
+	allowed, err = s.TouchDevice(c.UUID, "dev-1")
+	if err != nil || !allowed {
+		t.Fatalf("second TouchDevice: allowed=%v err=%v", allowed, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if !info.ModTime().Equal(past) {
+		t.Fatalf("expected TouchDevice to throttle disk write, but mtime changed from %v to %v", past, info.ModTime())
+	}
+
+	// Новое устройство ДОЛЖНО инициировать запись на диск
+	allowed, err = s.TouchDevice(c.UUID, "dev-2")
+	if err != nil || !allowed {
+		t.Fatalf("new device TouchDevice: allowed=%v err=%v", allowed, err)
+	}
+	info2, _ := os.Stat(path)
+	if info2.ModTime().Equal(past) {
+		t.Fatal("expected TouchDevice to write to disk when binding a new device")
+	}
+
+	// Если LastSeen на диске старше 10 минут — ДОЛЖНО записать на диск
+	oldTS := time.Now().UTC().Add(-15 * time.Minute)
+	s.mu.Lock()
+	s.data.Clients[c.UUID].LastSeen = &oldTS
+	if err := s.saveLocked(); err != nil {
+		s.mu.Unlock()
+		t.Fatalf("saveLocked oldTS: %v", err)
+	}
+	if err := os.Chtimes(path, past, past); err != nil {
+		s.mu.Unlock()
+		t.Fatalf("Chtimes: %v", err)
+	}
+	s.modTime = past
+	s.mu.Unlock()
+
+	allowed, err = s.TouchDevice(c.UUID, "dev-1")
+	if err != nil || !allowed {
+		t.Fatalf("stale LastSeen TouchDevice: allowed=%v err=%v", allowed, err)
+	}
+	info3, _ := os.Stat(path)
+	if info3.ModTime().Equal(past) {
+		t.Fatal("expected TouchDevice to write to disk when LastSeen is older than 10 minutes")
+	}
+}
+
+func TestStorageFileLockConcurrentInstances(t *testing.T) {
+	path := tempStoragePath(t)
+	s1, err := NewStorage(path)
+	if err != nil {
+		t.Fatalf("NewStorage s1: %v", err)
+	}
+	s2, err := NewStorage(path)
+	if err != nil {
+		t.Fatalf("NewStorage s2: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	const perInstance = 15
+	for i := 0; i < perInstance; i++ {
+		wg.Add(2)
+		go func(idx int) {
+			defer wg.Done()
+			if _, err := s1.Add(fmt.Sprintf("api-%d", idx), 30); err != nil {
+				t.Errorf("s1.Add: %v", err)
+			}
+		}(i)
+		go func(idx int) {
+			defer wg.Done()
+			if _, err := s2.Add(fmt.Sprintf("bot-%d", idx), 30); err != nil {
+				t.Errorf("s2.Add: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	sCheck, err := NewStorage(path)
+	if err != nil {
+		t.Fatalf("NewStorage check: %v", err)
+	}
+	if got := sCheck.Count(); got != perInstance*2 {
+		t.Fatalf("expected %d clients preserved across concurrent instances, got %d", perInstance*2, got)
 	}
 }

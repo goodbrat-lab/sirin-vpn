@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"sirin/engine"
 )
@@ -156,15 +157,24 @@ type logFunc func(string)
 
 func (f logFunc) Log(line string) { f(line) }
 
+var desktopSessionGen atomic.Uint64
+
 type stateAdapter struct {
-	sink *eventSink
+	sink   *eventSink
+	onStop func()
 }
 
 func (a stateAdapter) OnStopping(reason string) {
+	if a.onStop != nil {
+		a.onStop()
+	}
 	a.sink.send(Event{Kind: "stopping", Reason: reason})
 }
 
 func (a stateAdapter) OnStopped(reason string) {
+	if a.onStop != nil {
+		a.onStop()
+	}
 	a.sink.send(Event{Kind: "stopped", Reason: reason})
 	a.sink.close()
 }
@@ -246,7 +256,15 @@ func Start(ctx context.Context, cfg Config, tun engine.PacketFlow) (*Handle, <-c
 		}
 		sink.send(Event{Kind: "log", Reason: line})
 	})
-	listener := stateAdapter{sink: sink}
+	runCtx, cancel := context.WithCancel(ctx)
+	myGen := desktopSessionGen.Add(1)
+	var sessionDone atomic.Bool
+	disarmWatchdog := func() {
+		sessionDone.Store(true)
+		cancel()
+	}
+
+	listener := stateAdapter{sink: sink, onStop: disarmWatchdog}
 
 	tunnelDNS := cfg.TunnelDNS
 	if tunnelDNS == nil {
@@ -254,10 +272,11 @@ func Start(ctx context.Context, cfg Config, tun engine.PacketFlow) (*Handle, <-c
 	}
 	prot := newGuardedProtector(cfg.Protector, tunnelDNS)
 
-	runCtx, cancel := context.WithCancel(ctx)
 	go func() {
 		<-runCtx.Done()
-		engine.Stop()
+		if !sessionDone.Load() && desktopSessionGen.Load() == myGen {
+			engine.Stop()
+		}
 	}()
 
 	assigned, err := engine.Connect(
@@ -265,14 +284,15 @@ func Start(ctx context.Context, cfg Config, tun engine.PacketFlow) (*Handle, <-c
 		prot, cfg.Guard, cfg.Captcha, logger, listener,
 	)
 	if err != nil {
-		cancel()
+		disarmWatchdog()
 		sink.close()
 		return nil, sink.ch, err
 	}
 
 	info, err := parseAssigned(assigned)
 	if err != nil {
-		cancel()
+		disarmWatchdog()
+		engine.Stop()
 		return nil, sink.ch, err
 	}
 	info.MTU = engine.MTU()
@@ -281,7 +301,8 @@ func Start(ctx context.Context, cfg Config, tun engine.PacketFlow) (*Handle, <-c
 		tun = clampFlow{inner: tun}
 	}
 	if err := engine.StartFlow(tun); err != nil {
-		cancel()
+		disarmWatchdog()
+		engine.Stop()
 		return nil, sink.ch, err
 	}
 

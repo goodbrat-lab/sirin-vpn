@@ -43,12 +43,17 @@ object KeyLink {
                 val candidate = uri.getQueryParameter("uuid")
                     ?: uri.getQueryParameter("k")
                     ?: uri.lastPathSegment
+                    ?: uri.host?.takeIf {
+                        s.startsWith("sirin://", ignoreCase = true) && !it.equals("key", ignoreCase = true)
+                    }
                 if (!candidate.isNullOrBlank() && candidate.trim().length >= 8) {
                     return candidate.trim()
                 }
             }
+            return null
         }
-        val cleaned = s.removePrefix("sirin://").removePrefix("sirin:").removePrefix("key:").trim()
+        if (s.contains("://")) return null
+        val cleaned = s.removePrefix("sirin:").removePrefix("key:").trim()
         if (cleaned.length >= 8 && !cleaned.contains(' ') && !cleaned.contains('\n') && !cleaned.contains('\r')) {
             return cleaned
         }

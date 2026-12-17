@@ -46,9 +46,10 @@ type Session struct {
 	obfsTx *obfs.State
 	noise  *noise.Responder
 
-	tunIP    net.IP
-	state    State
-	lastSeen time.Time
+	tunIP     net.IP
+	state     State
+	createdAt time.Time
+	lastSeen  time.Time
 }
 
 func (s *Session) RemoteAddr() string {

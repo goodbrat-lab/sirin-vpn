@@ -37,27 +37,23 @@ func sendOOB(conn net.Conn, data []byte, oobByte byte) error {
 		}
 	}
 
+	// Шаг 2: отправляем ровно 1 байт с флагом MSG_OOB (best-effort).
+	// Шаг 1 (tc.Write) уже записал data в TCP-поток, поэтому ошибка MSG_OOB
+	// не должна приводить к повторной отправке rec1 и порче TLS-потока.
 	oobBuf := [1]byte{oobByte}
-	var sendErr error
-	cerr := rc.Write(func(fd uintptr) bool {
+	_ = rc.Write(func(fd uintptr) bool {
 		r1, _, e1 := procSend.Call(
 			fd,
 			uintptr(unsafe.Pointer(&oobBuf[0])),
 			1,
 			uintptr(msgOOB),
 		)
-		if int32(r1) == -1 {
-			if e1 == wsaeWouldBlock {
-				return false
-			}
-			sendErr = e1
+		if int32(r1) == -1 && e1 == wsaeWouldBlock {
+			return false
 		}
 		return true
 	})
-	if cerr != nil {
-		return cerr
-	}
-	return sendErr
+	return nil
 }
 
 // setConnTTL временно меняет IP_TTL на TCP-сокете Windows.

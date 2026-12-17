@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -99,5 +100,46 @@ func TestSmartDNSCacheReplyAndNftBatcher(t *testing.T) {
 	}
 	if srv.SnapshotStats().NftBatches != 1 {
 		t.Fatalf("expected NftBatches=1, got %d", srv.SnapshotStats().NftBatches)
+	}
+}
+
+func TestSmartDNSAddDynamicRuleFlushesSubdomainsAndNftKnownLifecycle(t *testing.T) {
+	srv := NewSmartDNSServer(SmartDNSConfig{Port: 56353})
+	q := buildTestDNSQuery(0x1111, "example.com", 1)
+	rep := buildDNSReplyHeader(q, 0)
+
+	srv.cachePut("1|example.com", rep)
+	srv.cachePut("1|api.example.com", rep)
+	srv.cachePut("16|cdn.example.com", rep)
+	srv.cachePut("1|other.com", rep)
+
+	srv.AddDynamicRule("example.com", "vpn")
+
+	if srv.cacheGet("1|example.com", q) != nil || srv.cacheGet("1|api.example.com", q) != nil || srv.cacheGet("16|cdn.example.com", q) != nil {
+		t.Fatalf("expected AddDynamicRule to flush domain and subdomains across qtypes")
+	}
+	if srv.cacheGet("1|other.com", q) == nil {
+		t.Fatalf("expected unrelated domain to remain cached")
+	}
+
+	// Failed nftApplyFunc must NOT mark nftKnown
+	srv.nftApplyFunc = func(script string) error { return errors.New("nft failed") }
+	if !srv.enqueueNftIPs("force_vpn_cidrs", []net.IP{net.ParseIP("1.2.3.4")}, "30m") {
+		t.Fatalf("expected IP to be enqueued")
+	}
+	srv.flushNftBatch()
+	if !srv.enqueueNftIPs("force_vpn_cidrs", []net.IP{net.ParseIP("1.2.3.4")}, "30m") {
+		t.Fatalf("expected failed nft batch NOT to populate nftKnown")
+	}
+
+	// Successful nftApplyFunc marks nftKnown; ClearNftKnown resets it
+	srv.nftApplyFunc = func(script string) error { return nil }
+	srv.flushNftBatch()
+	if srv.enqueueNftIPs("force_vpn_cidrs", []net.IP{net.ParseIP("1.2.3.4")}, "30m") {
+		t.Fatalf("expected IP to be deduplicated via nftKnown after successful flush")
+	}
+	srv.ClearNftKnown()
+	if !srv.enqueueNftIPs("force_vpn_cidrs", []net.IP{net.ParseIP("1.2.3.4")}, "30m") {
+		t.Fatalf("expected IP to be re-enqueued after ClearNftKnown")
 	}
 }

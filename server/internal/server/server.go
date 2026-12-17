@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,27 @@ import (
 	"sirin/server/internal/obfs"
 	"sirin/server/internal/tun"
 )
+
+const (
+	maxHSRateEntries  = 8192
+	hsGlobalRate      = 100.0
+	hsGlobalBurst     = 100.0
+	handshakeTTL      = 15 * time.Second
+	maxPendingPerUUID = 8
+	ioBackoffInit     = 50 * time.Millisecond
+	ioBackoffMax      = time.Second
+)
+
+type udpJob struct {
+	buf  *[]byte
+	n    int
+	addr *net.UDPAddr
+}
+
+type tunJob struct {
+	buf *[]byte
+	n   int
+}
 
 type keyEntry struct {
 	uuid string
@@ -45,17 +67,25 @@ type Server struct {
 	lastExpiryChk  time.Time           // последняя проверка истечения срока even without mtime change
 	activeExpires  map[string]time.Time // UUID -> ExpiresAt из clients.json
 
-	mu       sync.RWMutex
-	sessions map[string]*Session // key = addr.String()
-	byTunIP  map[string]*Session // key = tunIP.String()
+	mu          sync.RWMutex
+	sessions    map[string]*Session // key = addr.String()
+	byTunIP     map[string]*Session // key = tunIP.String()
+	reservedIPs map[string]*Session // зарезервированные IP на время отправки OK (до регистрации в byTunIP)
 
-	pktSem      chan struct{} // ограничение конкурентных UDP/TUN обработчиков
-	tunSem      chan struct{}
-	hsRateMu    sync.Mutex
-	hsRate      map[string]time.Time // rate-limit новых рукопожатий по IP
-	clientIPSeq atomic.Uint32
-	stopCh      chan struct{}
-	wg          sync.WaitGroup
+	pktPool        sync.Pool
+	udpJobs        chan udpJob
+	tunJobs        chan tunJob
+	hsRateMu       sync.Mutex
+	hsRate         map[string]time.Time // rate-limit новых рукопожатий по IP
+	hsGlobalMu     sync.Mutex
+	hsGlobalTokens float64
+	hsGlobalLast   time.Time
+	unknownLogMu   sync.Mutex
+	unknownLogLast time.Time
+	unknownLogDrop uint64
+	clientIPSeq    atomic.Uint32
+	stopCh         chan struct{}
+	wg             sync.WaitGroup
 }
 
 func New(cfg *config.Config, staticPriv []byte) (*Server, error) {
@@ -89,6 +119,7 @@ func New(cfg *config.Config, staticPriv []byte) (*Server, error) {
 	}
 	log.Printf("[Sirin Server] Загружено %d ключей (clients.json + toml fallback)", len(wrapKeys))
 
+	now := time.Now()
 	s := &Server{
 		cfg:            cfg,
 		staticPriv:     append([]byte{}, staticPriv...),
@@ -96,13 +127,22 @@ func New(cfg *config.Config, staticPriv []byte) (*Server, error) {
 		wrapEntries:    wrapEntries,
 		clientsPath:    clientsPath,
 		clientsModTime: modTime,
-		lastExpiryChk:  time.Now(),
+		lastExpiryChk:  now,
 		activeExpires:  expMap,
 		sessions:       make(map[string]*Session),
 		byTunIP:        make(map[string]*Session),
-		pktSem:         make(chan struct{}, 256),
-		tunSem:         make(chan struct{}, 256),
+		reservedIPs:    make(map[string]*Session),
+		pktPool: sync.Pool{
+			New: func() any {
+				b := make([]byte, 2048)
+				return &b
+			},
+		},
+		udpJobs:        make(chan udpJob, 256),
+		tunJobs:        make(chan tunJob, 256),
 		hsRate:         make(map[string]time.Time),
+		hsGlobalTokens: hsGlobalBurst,
+		hsGlobalLast:   now,
 		stopCh:         make(chan struct{}),
 	}
 	s.clientIPSeq.Store(1) // чтобы первый клиент получил .2 (10.77.77.2)
@@ -163,6 +203,15 @@ func (s *Server) Start() error {
 		go s.tcpAcceptLoop()
 	}
 
+	numWorkers := runtime.NumCPU() * 2
+	if numWorkers < 2 {
+		numWorkers = 2
+	}
+	for i := 0; i < numWorkers; i++ {
+		s.wg.Add(1)
+		go s.udpWorker()
+	}
+
 	s.wg.Add(2)
 	go s.readLoop()
 	go s.sessionCleanupLoop()
@@ -174,6 +223,10 @@ func (s *Server) Start() error {
 	}()
 
 	if s.tunEnabled {
+		for i := 0; i < numWorkers; i++ {
+			s.wg.Add(1)
+			go s.tunWorker()
+		}
 		s.wg.Add(1)
 		go s.tunReadLoop()
 	}
@@ -206,43 +259,90 @@ func (s *Server) Stop() {
 		sess.CloseTCP()
 	}
 	s.byTunIP = make(map[string]*Session)
+	s.reservedIPs = make(map[string]*Session)
 	s.mu.Unlock()
 
 	s.wg.Wait()
 	log.Printf("[Sirin Server] Сервер остановлен")
 }
 
+func nextBackoff(cur time.Duration) time.Duration {
+	if cur <= 0 {
+		return ioBackoffInit
+	}
+	next := cur * 2
+	if next > ioBackoffMax {
+		return ioBackoffMax
+	}
+	return next
+}
+
+func (s *Server) sleepBackoff(d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-s.stopCh:
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (s *Server) udpWorker() {
+	defer s.wg.Done()
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case job := <-s.udpJobs:
+			s.handlePacket((*job.buf)[:job.n], job.addr)
+			s.pktPool.Put(job.buf)
+		}
+	}
+}
+
+func (s *Server) tunWorker() {
+	defer s.wg.Done()
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case job := <-s.tunJobs:
+			s.handleTunPacket((*job.buf)[:job.n])
+			s.pktPool.Put(job.buf)
+		}
+	}
+}
+
 func (s *Server) readLoop() {
 	defer s.wg.Done()
-	buf := make([]byte, 2048)
+	var errBackoff time.Duration
 
 	for {
+		bp := s.pktPool.Get().(*[]byte)
+		buf := *bp
 		n, remoteAddr, err := s.conn.ReadFromUDP(buf)
 		if err != nil {
+			s.pktPool.Put(bp)
 			select {
 			case <-s.stopCh:
 				return
 			default:
-				log.Printf("[Sirin Server] Ошибка чтения UDP: %v", err)
+				errBackoff = nextBackoff(errBackoff)
+				log.Printf("[Sirin Server] Ошибка чтения UDP: %v (backoff %v)", err, errBackoff)
+				if !s.sleepBackoff(errBackoff) {
+					return
+				}
 				continue
 			}
 		}
-
-		pkt := make([]byte, n)
-		copy(pkt, buf[:n])
+		errBackoff = 0
 
 		select {
-		case s.pktSem <- struct{}{}:
-			s.wg.Add(1)
-			go func(data []byte, raddr *net.UDPAddr) {
-				defer func() {
-					<-s.pktSem
-					s.wg.Done()
-				}()
-				s.handlePacket(data, raddr)
-			}(pkt, remoteAddr)
+		case s.udpJobs <- udpJob{buf: bp, n: n, addr: remoteAddr}:
 		default:
-			// Пул перегружен — сбрасываем пакет вместо OOM-бомбы горутин
+			// Очередь воркеров переполнена — сбрасываем пакет и возвращаем буфер в пул
+			s.pktPool.Put(bp)
 		}
 	}
 }
@@ -263,6 +363,11 @@ func (s *Server) handlePacket(pkt []byte, addr *net.UDPAddr) {
 
 // matchHandshakePacket проверяет первый кадр рукопожатия по предвычисленным AEAD-шифрам (без CSPRNG и лишних аллокаций).
 func (s *Server) matchHandshakePacket(pkt []byte) (uuid string, key []byte, msg1 []byte) {
+	// Предварительная валидация RTP-заголовка: min len = 12 (RTP hdr) + 49 (Noise msg1) + 16 (Poly1305 tag) + 1 (pad len), V=2
+	if len(pkt) < obfs.HeaderLen+49+obfs.TagLen+1 || pkt[0]>>6 != 2 {
+		return "", nil, nil
+	}
+
 	s.wrapMu.RLock()
 	entries := s.wrapEntries
 	s.wrapMu.RUnlock()
@@ -284,29 +389,75 @@ func (s *Server) allowHandshakeFrom(ip string) bool {
 	now := time.Now()
 	s.hsRateMu.Lock()
 	defer s.hsRateMu.Unlock()
-	if len(s.hsRate) > 8192 {
+	if prev, ok := s.hsRate[ip]; ok {
+		if now.Sub(prev) < 50*time.Millisecond {
+			return false
+		}
+		s.hsRate[ip] = now
+		return true
+	}
+	if len(s.hsRate) >= maxHSRateEntries {
 		for k, ts := range s.hsRate {
 			if now.Sub(ts) > time.Minute {
 				delete(s.hsRate, k)
 			}
 		}
-	}
-	if prev, ok := s.hsRate[ip]; ok && now.Sub(prev) < 50*time.Millisecond {
-		return false
+		if len(s.hsRate) >= maxHSRateEntries {
+			return false
+		}
 	}
 	s.hsRate[ip] = now
 	return true
 }
 
+func (s *Server) allowGlobalHandshake() bool {
+	now := time.Now()
+	s.hsGlobalMu.Lock()
+	defer s.hsGlobalMu.Unlock()
+
+	elapsed := now.Sub(s.hsGlobalLast).Seconds()
+	if elapsed > 0 {
+		s.hsGlobalTokens += elapsed * hsGlobalRate
+		if s.hsGlobalTokens > hsGlobalBurst {
+			s.hsGlobalTokens = hsGlobalBurst
+		}
+		s.hsGlobalLast = now
+	}
+	if s.hsGlobalTokens < 1 {
+		return false
+	}
+	s.hsGlobalTokens--
+	return true
+}
+
+func (s *Server) logUnknownUUID(addrStr string) {
+	now := time.Now()
+	s.unknownLogMu.Lock()
+	if now.Sub(s.unknownLogLast) >= 5*time.Second {
+		dropped := s.unknownLogDrop
+		s.unknownLogDrop = 0
+		s.unknownLogLast = now
+		s.unknownLogMu.Unlock()
+		if dropped > 0 {
+			log.Printf("[Sirin Server] Пакет от %s отброшен: нет подходящего UUID (+%d отброшено за 5с)", addrStr, dropped)
+		} else {
+			log.Printf("[Sirin Server] Пакет от %s отброшен: нет подходящего UUID", addrStr)
+		}
+		return
+	}
+	s.unknownLogDrop++
+	s.unknownLogMu.Unlock()
+}
+
 // handleNewSession перебирает зарегистрированные UUID для распаковки первого пакета.
 func (s *Server) handleNewSession(addr *net.UDPAddr, pkt []byte) {
-	if !s.allowHandshakeFrom(addr.IP.String()) {
+	if !s.allowHandshakeFrom(addr.IP.String()) || !s.allowGlobalHandshake() {
 		return
 	}
 	matchedUUID, matchedKey, msg1Payload := s.matchHandshakePacket(pkt)
 
 	if matchedUUID == "" {
-		log.Printf("[Sirin Server] Пакет от %s отброшен: нет подходящего UUID", addr.String())
+		s.logUnknownUUID(addr.String())
 		return
 	}
 
@@ -365,6 +516,7 @@ func (s *Server) handleNewSession(addr *net.UDPAddr, pkt []byte) {
 	}
 
 	// 8. Регистрация сессии в состоянии StateHandshakeSent
+	now := time.Now()
 	sess := &Session{
 		addr:       addr,
 		clientUUID: matchedUUID,
@@ -373,12 +525,18 @@ func (s *Server) handleNewSession(addr *net.UDPAddr, pkt []byte) {
 		obfsTx:     obfsTx,
 		noise:      resp,
 		state:      StateHandshakeSent,
-		lastSeen:   time.Now(),
+		createdAt:  now,
+		lastSeen:   now,
 	}
 
+	var evicted *Session
 	s.mu.Lock()
+	evicted = s.evictOldestPendingLocked(matchedUUID, addr.String())
 	s.sessions[addr.String()] = sess
 	s.mu.Unlock()
+	if evicted != nil {
+		evicted.SetState(StateClosed)
+	}
 
 	log.Printf("[Sirin Server] Msg2 отправлен клиенту %s, ожидаю AUTH", addr.String())
 }
@@ -430,75 +588,82 @@ func (s *Server) handleExistingSession(sess *Session, pkt []byte) {
 			log.Printf("[Sirin Server] Несовпадение UUID в AUTH (%s != %s)", clientUUID, sess.clientUUID)
 			return
 		}
+		caps := ""
+		if len(parts) >= 4 {
+			caps = parts[3]
+		}
+		wantFS := strings.Contains(caps, "fs")
+		var c2s, s2c []byte
+		var hasFS bool
+		if wantFS {
+			c2s, s2c, hasFS = sess.noise.TransportKeys()
+		}
 		sess.mu.Unlock()
 
+		var newRx, newTx *obfs.State
+		if wantFS && hasFS {
+			rxKey, txKey := obfs.DeriveFSKeys(c2s, s2c)
+			if r, rErr := obfs.NewState(rxKey); rErr == nil {
+				if t, tErr := obfs.NewState(txKey); tErr == nil {
+					newRx, newTx = r, t
+				}
+			}
+		}
+
 		s.mu.Lock()
-		tunIP, err := s.allocateTunIPLocked(sess)
+		tunIP, err := s.reserveTunIPLocked(sess)
 		s.mu.Unlock()
 		if err != nil {
 			log.Printf("[Sirin Server] Не удалось выделить туннельный IP для %s: %v", sess.addr.String(), err)
 			return
 		}
 
-		sess.mu.Lock()
-		if sess.state == StateClosed {
-			sess.mu.Unlock()
-			s.mu.Lock()
-			if s.byTunIP[tunIP.String()] == sess {
-				delete(s.byTunIP, tunIP.String())
-			}
-			s.mu.Unlock()
-			return
-		}
-		sess.tunIP = tunIP
-		sess.state = StateAuthenticated
-
-		caps := ""
-		if len(parts) >= 4 {
-			caps = parts[3]
-		}
-		wantFS := strings.Contains(caps, "fs")
-
 		// Формирование ответа: OK|<tunIP>|<gatewayIP>|<netmaskHex>|echo[,fs]
 		respCaps := "echo"
-		if wantFS {
+		if wantFS && newRx != nil && newTx != nil {
 			respCaps = "echo,fs"
 		}
 		okResp := fmt.Sprintf("OK|%s|%s|ffffff00|%s", tunIP.String(), s.cfg.TunIP, respCaps)
+
+		// Атомарно под sess.mu: шифруем и упаковываем OK старым (pre-FS) obfsTx,
+		// устанавливаем новые FS-ключи и переводим состояние в StateAuthenticated ДО отправки OK.
+		sess.mu.Lock()
+		if sess.state != StateHandshakeSent {
+			sess.mu.Unlock()
+			s.releaseReservedIP(tunIP, sess)
+			return
+		}
 		encResp, err := sess.noise.EncryptResponse([]byte(okResp))
-		sess.mu.Unlock()
 		if err != nil {
+			sess.mu.Unlock()
+			s.releaseReservedIP(tunIP, sess)
 			log.Printf("[Sirin Server] Ошибка шифрования ответа OK: %v", err)
 			return
 		}
-
 		wireResp, err := sess.obfsTx.Wrap(encResp)
 		if err != nil {
+			sess.mu.Unlock()
+			s.releaseReservedIP(tunIP, sess)
 			log.Printf("[Sirin Server] Ошибка упаковки ответа OK: %v", err)
 			return
 		}
+		if newRx != nil && newTx != nil {
+			sess.obfsRx = newRx
+			sess.obfsTx = newTx
+		}
+		sess.tunIP = tunIP
+		sess.state = StateAuthenticated
+		sess.mu.Unlock()
 
 		if _, err := s.conn.WriteToUDP(wireResp, sess.addr); err != nil {
+			s.releaseReservedIP(tunIP, sess)
 			log.Printf("[Sirin Server] Ошибка отправки OK: %v", err)
 			return
 		}
 
-		// Если клиент поддерживает Forward Secrecy (fs), переключаем data-plane на ключи Noise NK Split()
-		if wantFS {
-			if c2s, s2c, ok := sess.noise.TransportKeys(); ok {
-				rxKey, txKey := obfs.DeriveFSKeys(c2s, s2c)
-				if newRx, rErr := obfs.NewState(rxKey); rErr == nil {
-					if newTx, tErr := obfs.NewState(txKey); tErr == nil {
-						sess.mu.Lock()
-						sess.obfsRx = newRx
-						sess.obfsTx = newTx
-						sess.mu.Unlock()
-					}
-				}
-			}
-		}
+		s.commitTunIP(sess.addr.String(), tunIP, sess)
 
-		log.Printf("[Sirin Server] Клиент %s успешно авторизован! Выделен IP %s (fs=%v)", sess.addr.String(), tunIP.String(), wantFS)
+		log.Printf("[Sirin Server] Клиент %s успешно авторизован! Выделен IP %s (fs=%v)", sess.addr.String(), tunIP.String(), newRx != nil && newTx != nil)
 
 	case StateAuthenticated:
 		// Трафик после авторизации: keepalive (< 20 байт) либо сырой IP-пакет
@@ -541,7 +706,7 @@ func (s *Server) handleExistingSession(sess *Session, pkt []byte) {
 
 func (s *Server) tunReadLoop() {
 	defer s.wg.Done()
-	buf := make([]byte, 2048)
+	var errBackoff time.Duration
 
 	for {
 		select {
@@ -550,34 +715,34 @@ func (s *Server) tunReadLoop() {
 		default:
 		}
 
+		bp := s.pktPool.Get().(*[]byte)
+		buf := *bp
 		n, err := s.tun.Read(buf)
 		if err != nil {
+			s.pktPool.Put(bp)
 			select {
 			case <-s.stopCh:
 				return
 			default:
 			}
-			log.Printf("[Sirin Server] tun read: %v", err)
+			errBackoff = nextBackoff(errBackoff)
+			log.Printf("[Sirin Server] tun read: %v (backoff %v)", err, errBackoff)
+			if !s.sleepBackoff(errBackoff) {
+				return
+			}
 			continue
 		}
+		errBackoff = 0
 
 		if n < 20 {
+			s.pktPool.Put(bp)
 			continue // IPv4 минимум 20 байт
 		}
 
-		pkt := make([]byte, n)
-		copy(pkt, buf[:n])
 		select {
-		case s.tunSem <- struct{}{}:
-			s.wg.Add(1)
-			go func(data []byte) {
-				defer func() {
-					<-s.tunSem
-					s.wg.Done()
-				}()
-				s.handleTunPacket(data)
-			}(pkt)
+		case s.tunJobs <- tunJob{buf: bp, n: n}:
 		default:
+			s.pktPool.Put(bp)
 		}
 	}
 }
@@ -619,6 +784,7 @@ func (s *Server) handleTunPacket(pkt []byte) {
 
 func (s *Server) tcpAcceptLoop() {
 	defer s.wg.Done()
+	var errBackoff time.Duration
 
 	for {
 		conn, err := s.tcpListener.Accept()
@@ -627,10 +793,15 @@ func (s *Server) tcpAcceptLoop() {
 			case <-s.stopCh:
 				return
 			default:
-				log.Printf("[Sirin Server] Ошибка Accept TCP: %v", err)
+				errBackoff = nextBackoff(errBackoff)
+				log.Printf("[Sirin Server] Ошибка Accept TCP: %v (backoff %v)", err, errBackoff)
+				if !s.sleepBackoff(errBackoff) {
+					return
+				}
 				continue
 			}
 		}
+		errBackoff = 0
 
 		s.wg.Add(1)
 		go func(c net.Conn) {
@@ -725,6 +896,7 @@ func (s *Server) handleTCPConn(conn net.Conn) {
 	}
 
 	// 10. Создание сессии
+	now := time.Now()
 	sess := &Session{
 		tcpConn:    conn,
 		streamLink: link,
@@ -735,7 +907,8 @@ func (s *Server) handleTCPConn(conn net.Conn) {
 		obfsTx:     obfsTx,
 		noise:      resp,
 		state:      StateHandshakeSent,
-		lastSeen:   time.Now(),
+		createdAt:  now,
+		lastSeen:   now,
 	}
 
 	s.mu.Lock()
@@ -815,73 +988,79 @@ func (s *Server) handleTCPConn(conn net.Conn) {
 				log.Printf("[Sirin Server] Несовпадение UUID в AUTH (%s != %s)", clientUUID, sess.clientUUID)
 				return
 			}
+			caps := ""
+			if len(parts) >= 4 {
+				caps = parts[3]
+			}
+			wantFS := strings.Contains(caps, "fs")
+			var c2s, s2c []byte
+			var hasFS bool
+			if wantFS {
+				c2s, s2c, hasFS = sess.noise.TransportKeys()
+			}
 			sess.mu.Unlock()
 
+			var newRx, newTx *obfs.State
+			if wantFS && hasFS {
+				rxKey, txKey := obfs.DeriveFSKeys(c2s, s2c)
+				if r, rErr := obfs.NewState(rxKey); rErr == nil {
+					if t, tErr := obfs.NewState(txKey); tErr == nil {
+						newRx, newTx = r, t
+					}
+				}
+			}
+
 			s.mu.Lock()
-			tunIP, err := s.allocateTunIPLocked(sess)
+			tunIP, err := s.reserveTunIPLocked(sess)
 			s.mu.Unlock()
 			if err != nil {
 				log.Printf("[Sirin Server] Не удалось выделить туннельный IP для %s: %v", remoteAddr, err)
 				return
 			}
 
-			sess.mu.Lock()
-			if sess.state == StateClosed {
-				sess.mu.Unlock()
-				s.mu.Lock()
-				if s.byTunIP[tunIP.String()] == sess {
-					delete(s.byTunIP, tunIP.String())
-				}
-				s.mu.Unlock()
-				return
-			}
-			sess.tunIP = tunIP
-			sess.state = StateAuthenticated
-
-			caps := ""
-			if len(parts) >= 4 {
-				caps = parts[3]
-			}
-			wantFS := strings.Contains(caps, "fs")
 			respCaps := "echo"
-			if wantFS {
+			if wantFS && newRx != nil && newTx != nil {
 				respCaps = "echo,fs"
 			}
-
 			okResp := fmt.Sprintf("OK|%s|%s|ffffff00|%s", tunIP.String(), s.cfg.TunIP, respCaps)
+
+			sess.mu.Lock()
+			if sess.state != StateHandshakeSent {
+				sess.mu.Unlock()
+				s.releaseReservedIP(tunIP, sess)
+				return
+			}
 			encResp, err := sess.noise.EncryptResponse([]byte(okResp))
-			sess.mu.Unlock()
 			if err != nil {
+				sess.mu.Unlock()
+				s.releaseReservedIP(tunIP, sess)
 				log.Printf("[Sirin Server] Ошибка шифрования ответа OK: %v", err)
 				return
 			}
-
 			wireResp, err := sess.obfsTx.Wrap(encResp)
 			if err != nil {
+				sess.mu.Unlock()
+				s.releaseReservedIP(tunIP, sess)
 				log.Printf("[Sirin Server] Ошибка упаковки ответа OK: %v", err)
 				return
 			}
+			if newRx != nil && newTx != nil {
+				sess.obfsRx = newRx
+				sess.obfsTx = newTx
+			}
+			sess.tunIP = tunIP
+			sess.state = StateAuthenticated
+			sess.mu.Unlock()
 
 			if err := link.WriteFrame(wireResp); err != nil {
+				s.releaseReservedIP(tunIP, sess)
 				log.Printf("[Sirin Server] Ошибка отправки OK по TCP: %v", err)
 				return
 			}
 
-			if wantFS {
-				if c2s, s2c, ok := sess.noise.TransportKeys(); ok {
-					rxKey, txKey := obfs.DeriveFSKeys(c2s, s2c)
-					if newRx, rErr := obfs.NewState(rxKey); rErr == nil {
-						if newTx, tErr := obfs.NewState(txKey); tErr == nil {
-							sess.mu.Lock()
-							sess.obfsRx = newRx
-							sess.obfsTx = newTx
-							sess.mu.Unlock()
-						}
-					}
-				}
-			}
+			s.commitTunIP(remoteAddr, tunIP, sess)
 
-			log.Printf("[Sirin Server] TCP-клиент %s успешно авторизован! Выделен IP %s (fs=%v)", remoteAddr, tunIP.String(), wantFS)
+			log.Printf("[Sirin Server] TCP-клиент %s успешно авторизован! Выделен IP %s (fs=%v)", remoteAddr, tunIP.String(), newRx != nil && newTx != nil)
 
 		case StateAuthenticated:
 			if len(plain) < 20 {
@@ -919,7 +1098,7 @@ func (s *Server) handleTCPConn(conn net.Conn) {
 
 func (s *Server) sessionCleanupLoop() {
 	defer s.wg.Done()
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
 	for {
@@ -927,73 +1106,161 @@ func (s *Server) sessionCleanupLoop() {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
-			ttl := time.Duration(s.cfg.SessionTTL) * time.Second
-			now := time.Now()
-
-			// Сначала собираем просроченные сессии под s.mu без вложенного вызова sess.mu,
-			// затем закрываем их (соблюдаем строгую иерархию блокировок).
-			s.mu.RLock()
-			allSessions := make([]struct {
-				key  string
-				sess *Session
-			}, 0, len(s.sessions))
-			for k, sess := range s.sessions {
-				allSessions = append(allSessions, struct {
-					key  string
-					sess *Session
-				}{key: k, sess: sess})
-			}
-			s.mu.RUnlock()
-
-			var stale []struct {
-				key   string
-				sess  *Session
-				tunIP net.IP
-			}
-			for _, item := range allSessions {
-				if now.Sub(item.sess.LastSeen()) > ttl {
-					stale = append(stale, struct {
-						key   string
-						sess  *Session
-						tunIP net.IP
-					}{key: item.key, sess: item.sess, tunIP: item.sess.TunIP()})
-				}
-			}
-
-			if len(stale) > 0 {
-				s.mu.Lock()
-				for _, item := range stale {
-					if cur, exists := s.sessions[item.key]; exists && cur == item.sess {
-						delete(s.sessions, item.key)
-						if item.tunIP != nil {
-							ipKey := item.tunIP.String()
-							if s.byTunIP[ipKey] == item.sess {
-								delete(s.byTunIP, ipKey)
-							}
-						}
-					}
-				}
-				s.mu.Unlock()
-				for _, item := range stale {
-					item.sess.SetState(StateClosed)
-					item.sess.CloseTCP()
-					log.Printf("[Sirin Server] Сессия %s закрыта по таймауту неактивности", item.key)
-				}
-			}
+			s.cleanupExpiredSessions(time.Now())
 		}
 	}
 }
 
-// allocateTunIPLocked выделяет свободный туннельный IP из диапазона .2..254
-// (исключая адрес сети .0, шлюз .1 и broadcast .255), ограничивая пул на одного клиента (макс 16 активных сессий на UUID).
+func (s *Server) cleanupExpiredSessions(now time.Time) {
+	ttl := time.Duration(s.cfg.SessionTTL) * time.Second
+	if ttl <= 0 {
+		ttl = 120 * time.Second
+	}
+
+	// Сначала собираем просроченные сессии под s.mu без вложенного вызова sess.mu,
+	// затем закрываем их (соблюдаем строгую иерархию блокировок).
+	s.mu.RLock()
+	allSessions := make([]struct {
+		key  string
+		sess *Session
+	}, 0, len(s.sessions))
+	for k, sess := range s.sessions {
+		allSessions = append(allSessions, struct {
+			key  string
+			sess *Session
+		}{key: k, sess: sess})
+	}
+	s.mu.RUnlock()
+
+	var stale []struct {
+		key   string
+		sess  *Session
+		tunIP net.IP
+	}
+	for _, item := range allSessions {
+		st := item.sess.State()
+		limit := ttl
+		if st == StateHandshakeSent {
+			limit = handshakeTTL
+		}
+		if now.Sub(item.sess.LastSeen()) > limit {
+			stale = append(stale, struct {
+				key   string
+				sess  *Session
+				tunIP net.IP
+			}{key: item.key, sess: item.sess, tunIP: item.sess.TunIP()})
+		}
+	}
+
+	if len(stale) > 0 {
+		s.mu.Lock()
+		for _, item := range stale {
+			if cur, exists := s.sessions[item.key]; exists && cur == item.sess {
+				delete(s.sessions, item.key)
+				if item.tunIP != nil {
+					ipKey := item.tunIP.String()
+					if s.byTunIP[ipKey] == item.sess {
+						delete(s.byTunIP, ipKey)
+					}
+					if s.reservedIPs[ipKey] == item.sess {
+						delete(s.reservedIPs, ipKey)
+					}
+				}
+			}
+		}
+		s.mu.Unlock()
+		for _, item := range stale {
+			item.sess.SetState(StateClosed)
+			item.sess.CloseTCP()
+			log.Printf("[Sirin Server] Сессия %s закрыта по таймауту неактивности", item.key)
+		}
+	}
+}
+
+// evictOldestPendingLocked ограничивает количество незавершённых UDP-рукопожатий (StateHandshakeSent) на один UUID,
+// вытесняя самую старую незавершённую сессию. Требует удержания s.mu (без захвата sess.mu).
+func (s *Server) evictOldestPendingLocked(uuid, incomingKey string) *Session {
+	if uuid == "" {
+		return nil
+	}
+	authed := make(map[*Session]struct{}, len(s.byTunIP)+len(s.reservedIPs))
+	for _, sess := range s.byTunIP {
+		if sess != nil && sess.clientUUID == uuid {
+			authed[sess] = struct{}{}
+		}
+	}
+	for _, sess := range s.reservedIPs {
+		if sess != nil && sess.clientUUID == uuid {
+			authed[sess] = struct{}{}
+		}
+	}
+
+	var count int
+	var oldestKey string
+	var oldestSess *Session
+	for k, sess := range s.sessions {
+		if k == incomingKey || sess == nil || sess.clientUUID != uuid {
+			continue
+		}
+		if _, isAuth := authed[sess]; isAuth {
+			continue
+		}
+		count++
+		if oldestSess == nil || sess.createdAt.Before(oldestSess.createdAt) {
+			oldestKey = k
+			oldestSess = sess
+		}
+	}
+	if count >= maxPendingPerUUID && oldestSess != nil {
+		delete(s.sessions, oldestKey)
+		return oldestSess
+	}
+	return nil
+}
+
+func (s *Server) releaseReservedIP(tunIP net.IP, sess *Session) {
+	if tunIP == nil {
+		return
+	}
+	ipKey := tunIP.String()
+	s.mu.Lock()
+	if s.reservedIPs[ipKey] == sess {
+		delete(s.reservedIPs, ipKey)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) commitTunIP(sessKey string, tunIP net.IP, sess *Session) {
+	if tunIP == nil {
+		return
+	}
+	ipKey := tunIP.String()
+	s.mu.Lock()
+	if s.reservedIPs[ipKey] == sess {
+		delete(s.reservedIPs, ipKey)
+	}
+	if cur, ok := s.sessions[sessKey]; ok && cur == sess {
+		s.byTunIP[ipKey] = sess
+	}
+	s.mu.Unlock()
+}
+
+// reserveTunIPLocked резервирует свободный туннельный IP из диапазона .2..254
+// (исключая адрес сети .0, шлюз .1 и broadcast .255), ограничивая пул на одного клиента
+// (макс 16 активных авторизованных сессий на UUID; незавершённые StateHandshakeSent не блокируют авторизованных).
 // Требует удержания s.mu.
-func (s *Server) allocateTunIPLocked(sess *Session) (net.IP, error) {
+func (s *Server) reserveTunIPLocked(sess *Session) (net.IP, error) {
 	// Защита от исчерпания пула 253 IP-адресов одним скомпрометированным/заспамленным UUID
 	const maxSessionsPerUUID = 16
 	if sess.clientUUID != "" {
 		var count int
-		for _, other := range s.sessions {
-			if other != sess && other.clientUUID == sess.clientUUID {
+		for _, other := range s.byTunIP {
+			if other != nil && other != sess && other.clientUUID == sess.clientUUID {
+				count++
+			}
+		}
+		for _, other := range s.reservedIPs {
+			if other != nil && other != sess && other.clientUUID == sess.clientUUID {
 				count++
 			}
 		}
@@ -1011,10 +1278,14 @@ func (s *Server) allocateTunIPLocked(sess *Session) (net.IP, error) {
 		hostOctet := byte((seq-2)%253 + 2)
 		candidate := net.IPv4(baseIP[0], baseIP[1], baseIP[2], hostOctet)
 		key := candidate.String()
-		if existing, busy := s.byTunIP[key]; !busy || existing == nil {
-			s.byTunIP[key] = sess
-			return candidate, nil
+		if existing, busy := s.byTunIP[key]; busy && existing != nil {
+			continue
 		}
+		if existing, busy := s.reservedIPs[key]; busy && existing != nil {
+			continue
+		}
+		s.reservedIPs[key] = sess
+		return candidate, nil
 	}
 	return nil, fmt.Errorf("пул туннельных IP (%d.%d.%d.2..254) исчерпан", baseIP[0], baseIP[1], baseIP[2])
 }

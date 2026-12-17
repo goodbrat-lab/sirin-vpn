@@ -659,6 +659,14 @@ class SirinVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Android 14/15: любая команда, пришедшая через startForegroundService()
+        // (ACTION_CONNECT, ACTION_RECONNECT и т.д.), обязана вызвать startForeground()
+        // немедленно — даже если подключение уже идёт или отложено в lifecycleExecutor.
+        if (intent?.action != ACTION_DISCONNECT) {
+            createChannel()
+            startForeground(NOTIFICATION_ID, buildNotification())
+        }
+
         // intent == null означает, что службу подняла СИСТЕМА: мы вернули
         // START_STICKY, процесс умер, его воскресили. Человек null не
         // присылает никогда. Раньше эта ветка молча сливалась с обычным
@@ -2337,8 +2345,10 @@ class SirinVpnService : VpnService() {
             activeService = null
         }
         main.post {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            if (shuttingDown.get()) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
         }
     }
 
@@ -2586,11 +2596,11 @@ class SirinVpnService : VpnService() {
                     ladder.addTLS(code, n.host, n.port, n.sni)
                 }
                 "vless" -> {
-                    if (n.pbk.isBlank() || n.host.startsWith("198.51.100.")) {
-                        TunnelLog.add("узел $code: пропущен vless без pbk/адреса")
+                    val vlessUUID = n.uuid.ifBlank { "" }
+                    if (vlessUUID.isBlank() || n.pbk.isBlank() || n.host.startsWith("198.51.100.")) {
+                        TunnelLog.add("узел $code: пропущен vless без uuid/pbk/адреса")
                         continue
                     }
-                    val vlessUUID = n.uuid.ifBlank { "5f26ebc3-6eb0-45fb-a490-c8c92b86b644" }
                     streams.add(code)
                     val snisCsv = if (n.snis.isNotEmpty()) n.snis.joinToString(",") else n.sni
                     try {
@@ -2600,11 +2610,11 @@ class SirinVpnService : VpnService() {
                     }
                 }
                 "xhttp" -> {
-                    if (n.pbk.isBlank() || n.host.startsWith("198.51.100.")) {
-                        TunnelLog.add("узел $code: пропущен xhttp без pbk/адреса")
+                    val vlessUUID = n.uuid.ifBlank { "" }
+                    if (vlessUUID.isBlank() || n.pbk.isBlank() || n.host.startsWith("198.51.100.")) {
+                        TunnelLog.add("узел $code: пропущен xhttp без uuid/pbk/адреса")
                         continue
                     }
-                    val vlessUUID = n.uuid.ifBlank { "5f26ebc3-6eb0-45fb-a490-c8c92b86b644" }
                     streams.add(code)
                     val snisCsv = if (n.snis.isNotEmpty()) n.snis.joinToString(",") else n.sni
                     val xhttpPath = if (n.path.isNotEmpty()) n.path else "/s1r1nxhttp2026k"
@@ -2837,6 +2847,10 @@ class SirinVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        if (activeService === this) {
+            activeService = null
+        }
+        lifecycleExecutor.shutdownNow()
         netWatch.stop()
         dropBlackhole()
         main.removeCallbacksAndMessages(null)

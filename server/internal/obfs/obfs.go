@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	mathrand "math/rand/v2"
 	"sync"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -26,6 +27,7 @@ type State struct {
 	initSeq uint16
 	initTs  uint32
 	count   uint64
+	rng     *mathrand.ChaCha8
 
 	replayMu   sync.Mutex
 	replayInit bool
@@ -49,15 +51,18 @@ func NewState(key []byte) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
-	var b [10]byte
+	var b [42]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return nil, err
 	}
+	var seed [32]byte
+	copy(seed[:], b[10:42])
 	return &State{
 		aead:    aead,
 		ssrc:    binary.BigEndian.Uint32(b[0:4]),
 		initSeq: binary.BigEndian.Uint16(b[4:6]),
 		initTs:  binary.BigEndian.Uint32(b[6:10]),
+		rng:     mathrand.NewChaCha8(seed),
 	}, nil
 }
 
@@ -82,14 +87,19 @@ func (s *State) Wrap(payload []byte) ([]byte, error) {
 	seq := s.initSeq + uint16(c)
 	ts := s.initTs + uint32(c)*960 + uint32(c>>16)
 
-	// Длина набивки от 1 до PaddingMax байт
-	var padByte [1]byte
-	if _, err := rand.Read(padByte[:]); err != nil {
-		return nil, err
+	// Длина набивки от 1 до PaddingMax байт (быстрый per-State ChaCha8 PRNG без syscall на каждый пакет)
+	if s.rng == nil {
+		var seed [32]byte
+		if _, err := rand.Read(seed[:]); err != nil {
+			return nil, err
+		}
+		s.rng = mathrand.NewChaCha8(seed)
 	}
+	var padByte [1]byte
+	_, _ = s.rng.Read(padByte[:])
 	padTotal := int(padByte[0])%PaddingMax + 1
 
-	hdr := make([]byte, HeaderLen)
+	var hdr [HeaderLen]byte
 	hdr[0] = 0x80 | 0x20 // V=2, P=1, X=0, CC=0
 	hdr[1] = PayloadType & 0x7F
 	binary.BigEndian.PutUint16(hdr[2:4], seq)
@@ -100,18 +110,16 @@ func (s *State) Wrap(payload []byte) ([]byte, error) {
 	Nonce(&nonce, s.ssrc, seq, ts)
 
 	out := make([]byte, 0, HeaderLen+len(payload)+TagLen+padTotal)
-	out = append(out, hdr...)
+	out = append(out, hdr[:]...)
 	// AAD — сам 12-байтный заголовок RTP
-	out = s.aead.Seal(out, nonce[:], payload, hdr)
+	out = s.aead.Seal(out, nonce[:], payload, hdr[:])
 
-	pad := make([]byte, padTotal)
+	var pad [PaddingMax]byte
 	if padTotal > 1 {
-		if _, err := rand.Read(pad[:padTotal-1]); err != nil {
-			return nil, err
-		}
+		_, _ = s.rng.Read(pad[:padTotal-1])
 	}
 	pad[padTotal-1] = byte(padTotal)
-	out = append(out, pad...)
+	out = append(out, pad[:padTotal]...)
 	return out, nil
 }
 
@@ -175,16 +183,16 @@ func (s *State) acceptReplayWindow(ssrc uint32, seq uint16) bool {
 	s.replayMu.Lock()
 	defer s.replayMu.Unlock()
 
-	if !s.replayInit || s.replaySSRC != ssrc {
-		if !s.replayInit {
-			s.replayInit = true
-			s.replaySSRC = ssrc
-			s.maxSeq = uint64(seq)
-			s.winLo = 1
-			s.winHi = 0
-			return true
-		}
+	if !s.replayInit {
+		s.replayInit = true
+		s.replaySSRC = ssrc
+		s.maxSeq = uint64(seq)
+		s.winLo = 1
+		s.winHi = 0
 		return true
+	}
+	if s.replaySSRC != ssrc {
+		return false
 	}
 
 	low16 := uint16(s.maxSeq)

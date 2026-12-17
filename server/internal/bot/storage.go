@@ -96,9 +96,10 @@ type PaymentOrder struct {
 }
 
 type UsersFile struct {
-	Users         map[int64]*UserKey       `json:"users"`
-	TrialRequests map[string]*TrialRequest `json:"trial_requests,omitempty"`
-	Orders        map[string]*PaymentOrder `json:"orders,omitempty"`
+	Users            map[int64]*UserKey       `json:"users"`
+	TrialRequests    map[string]*TrialRequest `json:"trial_requests,omitempty"`
+	Orders           map[string]*PaymentOrder `json:"orders,omitempty"`
+	ProcessedCharges map[string]int64         `json:"processed_charges,omitempty"`
 }
 
 type Storage struct {
@@ -111,9 +112,10 @@ func NewStorage(path string) (*Storage, error) {
 	s := &Storage{
 		path: path,
 		data: UsersFile{
-			Users:         make(map[int64]*UserKey),
-			TrialRequests: make(map[string]*TrialRequest),
-			Orders:        make(map[string]*PaymentOrder),
+			Users:            make(map[int64]*UserKey),
+			TrialRequests:    make(map[string]*TrialRequest),
+			Orders:           make(map[string]*PaymentOrder),
+			ProcessedCharges: make(map[string]int64),
 		},
 	}
 	if err := s.load(); err != nil {
@@ -171,6 +173,9 @@ func (s *Storage) load() error {
 	if file.Orders == nil {
 		file.Orders = make(map[string]*PaymentOrder)
 	}
+	if file.ProcessedCharges == nil {
+		file.ProcessedCharges = make(map[string]int64)
+	}
 	s.data = file
 	return nil
 }
@@ -181,13 +186,15 @@ func (s *Storage) saveLocked() error {
 		return err
 	}
 	tmp := fmt.Sprintf("%s.tmp.%d", s.path, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
 		return err
 	}
+	_ = os.Chmod(tmp, 0600)
 	if err := os.Rename(tmp, s.path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
+	_ = os.Chmod(s.path, 0600)
 	return nil
 }
 
@@ -485,5 +492,36 @@ func (s *Storage) UpdatePaymentOrder(order *PaymentOrder) error {
 	_ = s.load()
 
 	s.data.Orders[order.ID] = order
+	return s.saveLocked()
+}
+
+// -----------------------------------------------------------------------------
+// Telegram Stars Charge Idempotency
+// -----------------------------------------------------------------------------
+
+// HasCharge возвращает true, если TelegramChargeID уже был обработан.
+func (s *Storage) HasCharge(chargeID string) bool {
+	if chargeID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.load()
+	_, ok := s.data.ProcessedCharges[chargeID]
+	return ok
+}
+
+// RecordCharge сохраняет обработанный TelegramChargeID для защиты от повторного зачисления.
+func (s *Storage) RecordCharge(chargeID string) error {
+	if chargeID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.load()
+	if s.data.ProcessedCharges == nil {
+		s.data.ProcessedCharges = make(map[string]int64)
+	}
+	s.data.ProcessedCharges[chargeID] = time.Now().Unix()
 	return s.saveLocked()
 }

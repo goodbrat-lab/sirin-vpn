@@ -23,13 +23,15 @@ import (
 
 // DefaultAntiDPIPort — стандартный локальный порт transparent proxy для Anti-DPI.
 const (
-	DefaultAntiDPIPort       = 56100
-	DefaultAntiDPIDNSPort    = 56256
-	DefaultWanProbeTimeoutMs = 500
-	ExactHostBlockedTTL      = 60 * time.Minute
-	WildcardBlockedTTL       = 20 * time.Minute
-	WildcardFailThreshold    = 2
-	antiDPISetTimeout        = 5 * time.Minute
+	DefaultAntiDPIPort        = 56100
+	DefaultAntiDPIDNSPort     = 56256
+	DefaultWanProbeTimeoutMs  = 500
+	ExactHostBlockedTTL       = 60 * time.Minute
+	WildcardBlockedTTL        = 20 * time.Minute
+	WildcardFailThreshold     = 2
+	antiDPISetTimeout         = 5 * time.Minute
+	antiDPIMaxConcurrency     = 256
+	antiDPICacheSweepInterval = 5 * time.Minute
 )
 
 // DefaultBaseDomains — список базовых доменных зон сервисов для wildcard кэширования блокировок ТСПУ.
@@ -273,6 +275,7 @@ type AntiDPIServer struct {
 	cancel             context.CancelFunc
 	stopped            atomic.Bool
 	wg                 sync.WaitGroup
+	connSem            chan struct{}
 	wanDialer          *net.Dialer
 	vpnDialer          *net.Dialer
 	bufferPool         sync.Pool
@@ -499,7 +502,8 @@ func NewAntiDPIServer(cfg AntiDPIConfig) *AntiDPIServer {
 		cfg.Port = DefaultAntiDPIPort
 	}
 	return &AntiDPIServer{
-		cfg: cfg,
+		cfg:     cfg,
+		connSem: make(chan struct{}, antiDPIMaxConcurrency),
 		wanDialer: &net.Dialer{
 			Timeout:   3 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -531,6 +535,9 @@ func (s *AntiDPIServer) Start(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	s.mu.Lock()
+	if s.connSem == nil {
+		s.connSem = make(chan struct{}, antiDPIMaxConcurrency)
+	}
 	s.stopped.Store(false)
 	s.listener = l
 	s.cancel = cancel
@@ -539,9 +546,38 @@ func (s *AntiDPIServer) Start(ctx context.Context) error {
 	log.Printf("[antidpi] Transparent Anti-DPI Proxy запущен на %s (split_pos=%d, quic_reject=%v)",
 		addr, s.cfg.SplitPos, s.cfg.QUICReject)
 
-	s.wg.Add(1)
+	s.wg.Add(2)
 	go s.acceptLoop(ctx, l)
+	go s.cleanupLoop(ctx)
 	return nil
+}
+
+func (s *AntiDPIServer) sweepExpiredCaches(now time.Time) {
+	sweep := func(m *sync.Map) {
+		m.Range(func(k, v any) bool {
+			if exp, ok := v.(time.Time); ok && now.After(exp) {
+				m.Delete(k)
+			}
+			return true
+		})
+	}
+	sweep(&s.vpnFallbackCache)
+	sweep(&s.promotedIPs)
+	sweep(&s.promotedDomains)
+}
+
+func (s *AntiDPIServer) cleanupLoop(ctx context.Context) {
+	defer s.wg.Done()
+	t := time.NewTicker(antiDPICacheSweepInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			s.sweepExpiredCaches(now)
+		}
+	}
 }
 
 // Stop останавливает прокси и ждёт завершения активных соединений.
@@ -593,11 +629,19 @@ func (s *AntiDPIServer) acceptLoop(ctx context.Context, ln net.Listener) {
 			}
 		}
 
-		s.wg.Add(1)
-		go func(c net.Conn) {
-			defer s.wg.Done()
-			s.handleConn(ctx, c)
-		}(conn)
+		select {
+		case s.connSem <- struct{}{}:
+			s.wg.Add(1)
+			go func(c net.Conn) {
+				defer func() {
+					<-s.connSem
+					s.wg.Done()
+				}()
+				s.handleConn(ctx, c)
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
 	}
 }
 
@@ -684,9 +728,9 @@ func (s *AntiDPIServer) handleConn(ctx context.Context, clientConn net.Conn) {
 			var throttleOpts *throttleMonitorOpts
 			if isThrottleMonitoredDomain(sni) {
 				throttleOpts = &throttleMonitorOpts{
-					minBytesPerSec:       50 * 1024, // 400 кбит/с — отсекает ТСПУ-шейпинг YouTube (64–200 кбит/с)
+					minBytesPerSec:       25 * 1024, // 200 кбит/с — отсекает ТСПУ-шейпинг YouTube, не задевая 128 кбит/с аудио / YouTube Music
 					minActiveBytesPerSec: 512,
-					lowWindowsTrigger:    4,
+					lowWindowsTrigger:    6,
 					sampleInterval:       time.Second,
 					onThrottle: func(totalRx int64, avgKbps int64) {
 						s.statThrottledConns.Add(1)

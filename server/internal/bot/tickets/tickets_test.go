@@ -3,6 +3,7 @@ package tickets
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -152,5 +153,49 @@ func TestTickets_Cleanup90Days(t *testing.T) {
 	all := storage.GetAll()
 	if len(all) != 1 || all[0].ID != 2 {
 		t.Fatalf("expected only ticket 2 to remain, got %+v", all)
+	}
+}
+
+func TestTicketsSingleBackupContainsPreviousVersion(t *testing.T) {
+	tmpDir := t.TempDir()
+	path := filepath.Join(tmpDir, "tickets.json")
+
+	storage, err := LoadTickets(path)
+	if err != nil {
+		t.Fatalf("LoadTickets: %v", err)
+	}
+
+	dev := DeviceContext{UUID: "1111", Label: "Dev"}
+	if _, err := storage.CreateTicket(101, "@u1", dev, "c1", "FirstSubject", "m1", nil); err != nil {
+		t.Fatalf("CreateTicket 1: %v", err)
+	}
+	if _, err := storage.CreateTicket(102, "@u2", dev, "c2", "SecondSubject", "m2", nil); err != nil {
+		t.Fatalf("CreateTicket 2: %v", err)
+	}
+
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	bakCount := 0
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".bak") {
+			bakCount++
+			if e.Name() != "tickets.json.bak" {
+				t.Fatalf("unexpected timestamped backup file: %s", e.Name())
+			}
+		}
+	}
+	if bakCount != 1 {
+		t.Fatalf("expected exactly 1 backup file (tickets.json.bak), got %d", bakCount)
+	}
+
+	bakBytes, err := os.ReadFile(path + ".bak")
+	if err != nil {
+		t.Fatalf("ReadFile .bak: %v", err)
+	}
+	// .bak должен содержать предыдущую версию (с FirstSubject, но без SecondSubject)
+	if !strings.Contains(string(bakBytes), "FirstSubject") || strings.Contains(string(bakBytes), "SecondSubject") {
+		t.Fatalf("expected tickets.json.bak to contain previous version, got:\n%s", string(bakBytes))
 	}
 }

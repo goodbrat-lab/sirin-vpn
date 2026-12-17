@@ -38,6 +38,7 @@
 -keepclassmembers class * implements engine.NetworkGuard { *; }
 -keepclassmembers class * implements engine.StateListener { *; }
 -keepclassmembers class * implements engine.CaptchaSolver { *; }
+-keepclassmembers class * implements engine.QualityListener { *; }
 
 # Любой нативный метод и класс, в котором он объявлен. Есть в
 # умолчаниях AGP, но повторено намеренно: умолчания меняются между

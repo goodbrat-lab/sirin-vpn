@@ -7,7 +7,7 @@ ROOT_DIR="$(pwd)"
 OUT=dist
 mkdir -p "$OUT"
 
-VERSION=${VERSION:-2.3.2}
+VERSION=${VERSION:-2.3.20}
 LDFLAGS="-s -w -X main.Version=$VERSION"
 
 echo "Building sirin-client and standalone sirin-assist v$VERSION for 5 architectures..."
@@ -53,14 +53,26 @@ for bin in "$OUT"/sirin-client-*; do
         *.tar.gz|*.ipk|*.apk) continue ;;
     esac
     arch=$(basename "$bin" | sed 's/sirin-client-//')
-    tar -czf "$OUT/sirin-client-$VERSION-$arch.tar.gz" \
-        -C "$OUT" "sirin-client-$arch" \
-        -C "$ROOT_DIR" "init.d/sirin" \
-        -C "$ROOT_DIR" "init.d/sirin-assist" \
-        -C "$ROOT_DIR" "hotplug.d/99-sirin" \
-        -C "$ROOT_DIR/configs" "client.toml.example" \
-        -C "$ROOT_DIR" "configs/client.toml.example" \
-        -C "$ROOT_DIR" "luci-app-sirin"
+    if [ -f "$OUT/sirin-assist-$arch" ]; then
+        tar -czf "$OUT/sirin-client-$VERSION-$arch.tar.gz" \
+            -C "$OUT" "sirin-client-$arch" \
+            -C "$OUT" "sirin-assist-$arch" \
+            -C "$ROOT_DIR" "init.d/sirin" \
+            -C "$ROOT_DIR" "init.d/sirin-assist" \
+            -C "$ROOT_DIR" "hotplug.d/99-sirin" \
+            -C "$ROOT_DIR/configs" "client.toml.example" \
+            -C "$ROOT_DIR" "configs/client.toml.example" \
+            -C "$ROOT_DIR" "luci-app-sirin"
+    else
+        tar -czf "$OUT/sirin-client-$VERSION-$arch.tar.gz" \
+            -C "$OUT" "sirin-client-$arch" \
+            -C "$ROOT_DIR" "init.d/sirin" \
+            -C "$ROOT_DIR" "init.d/sirin-assist" \
+            -C "$ROOT_DIR" "hotplug.d/99-sirin" \
+            -C "$ROOT_DIR/configs" "client.toml.example" \
+            -C "$ROOT_DIR" "configs/client.toml.example" \
+            -C "$ROOT_DIR" "luci-app-sirin"
+    fi
 
     # Универсальный rootfs-архив для безопасного атомарного обновления (OpenWrt 21..25.12+, opkg и apk v3)
     stage="$OUT/.stage-$arch"

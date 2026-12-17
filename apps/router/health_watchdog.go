@@ -67,7 +67,7 @@ func NewHealthWatchdog(cfg *Config, tunnelReady *atomic.Bool, getAntiDPI func() 
 
 func (w *HealthWatchdog) BuildRuntimeSnapshot(stateOverride string) RuntimeState {
 	st := desktop.CurrentStatus()
-	meta := currentLadderMeta
+	meta := getCurrentLadderMeta()
 
 	state := stateOverride
 	if state == "" {
@@ -182,7 +182,7 @@ func (w *HealthWatchdog) EvaluateAndMaybeSwitch(ctx context.Context, st desktop.
 		return false, why
 	}
 
-	meta := currentLadderMeta
+	meta := getCurrentLadderMeta()
 	log.Printf("[watchdog] Подтверждена деградация (%s) на %q (%s) -> запрос лучшего сервера...", why, meta.RelayName, meta.PrimaryHost)
 	escCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -213,7 +213,6 @@ func (w *HealthWatchdog) EvaluateAndMaybeSwitch(ctx context.Context, st desktop.
 		}
 	}
 
-	saveEscalatedParams(resp)
 	switchReason := fmt.Sprintf("%s -> %s (%s)", why, next.RelayName, next.Host)
 	w.mu.Lock()
 	w.badConsecutive = 0

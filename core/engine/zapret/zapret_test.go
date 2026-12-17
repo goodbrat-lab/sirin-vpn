@@ -3,7 +3,14 @@ package zapret
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
+	"math/big"
 	"net"
 	"testing"
 	"time"
@@ -221,8 +228,43 @@ func TestBuildRawFakeTCPv4Packet_MD5SigAndBadSeq(t *testing.T) {
 	if tcpMD5[20] != 19 || tcpMD5[21] != 18 {
 		t.Fatalf("expected TCP MD5 option (kind=19, len=18), got kind=%d len=%d", tcpMD5[20], tcpMD5[21])
 	}
-	if badsum := binary.BigEndian.Uint16(tcpMD5[16:18]); badsum != 0xdead {
-		t.Fatalf("expected badsum 0xdead, got 0x%04x", badsum)
+	badsum := binary.BigEndian.Uint16(tcpMD5[16:18])
+	tcpCopy := make([]byte, len(tcpMD5))
+	copy(tcpCopy, tcpMD5)
+	tcpCopy[16] = 0
+	tcpCopy[17] = 0
+	realSum := tcpIPv4Checksum(srcIP, dstIP, tcpCopy)
+	if badsum != realSum^0x1234 {
+		t.Fatalf("expected badsum 0x%04x (real 0x%04x ^ 0x1234), got 0x%04x", realSum^0x1234, realSum, badsum)
+	}
+	if badsum == realSum {
+		t.Fatalf("badsum must differ from valid TCP checksum 0x%04x", realSum)
+	}
+
+	// Verify IPv4 header checksum is valid
+	var ipSum uint32
+	for i := 0; i < 20; i += 2 {
+		ipSum += uint32(binary.BigEndian.Uint16(pktMD5[i : i+2]))
+	}
+	for (ipSum >> 16) > 0 {
+		ipSum = (ipSum & 0xffff) + (ipSum >> 16)
+	}
+	if uint16(ipSum) != 0xffff {
+		t.Fatalf("invalid IPv4 header checksum: 0x%04x", ipSum)
+	}
+
+	// Verify IP.ID is randomized across packets (not static 0x1337)
+	allSame := true
+	firstID := binary.BigEndian.Uint16(pktMD5[4:6])
+	for i := 0; i < 8; i++ {
+		p := buildRawFakeTCPv4Packet(srcIP, dstIP, 54321, 443, baseSeq, baseAck, 4, payload, false, true)
+		if binary.BigEndian.Uint16(p[4:6]) != firstID {
+			allSame = false
+			break
+		}
+	}
+	if allSame {
+		t.Fatalf("expected randomized IP.ID, got identical 0x%04x across 8 packets", firstID)
 	}
 
 	// 2. BadSeq (seq - 10000) + TTL=6 + badsum
@@ -259,5 +301,133 @@ func TestFakeQUICInitialAndHTTPBlockRedirect(t *testing.T) {
 	normalRedirect := []byte("HTTP/1.1 302 Found\r\nLocation: https://example.com/login\r\n\r\n")
 	if isInvalidServerResponse(false, normalRedirect) {
 		t.Fatalf("normal 302 redirect must not be treated as ISP block page")
+	}
+}
+
+func testSelfSignedCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "example.com"},
+		DNSNames:     []string{"example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  priv,
+	}
+}
+
+func TestBuildFakeClientHello_AcceptedByTLSServer(t *testing.T) {
+	cert := testSelfSignedCert(t)
+	for _, tc := range []struct {
+		name   string
+		minVer uint16
+		maxVer uint16
+	}{
+		{"TLS1.2", tls.VersionTLS12, tls.VersionTLS12},
+		{"TLS1.3", tls.VersionTLS13, tls.VersionTLS13},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cClient, cServer := net.Pipe()
+			defer cClient.Close()
+			defer cServer.Close()
+
+			go func() {
+				srv := tls.Server(cServer, &tls.Config{
+					Certificates: []tls.Certificate{cert},
+					MinVersion:   tc.minVer,
+					MaxVersion:   tc.maxVer,
+				})
+				_ = srv.SetDeadline(time.Now().Add(2 * time.Second))
+				_ = srv.Handshake()
+			}()
+
+			ch := BuildFakeClientHello("example.com")
+			if _, err := cClient.Write(ch); err != nil {
+				t.Fatalf("write ClientHello: %v", err)
+			}
+			_ = cClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+			reply := make([]byte, 4096)
+			n, err := cClient.Read(reply)
+			if err != nil || n < 5 {
+				t.Fatalf("read ServerHello failed: n=%d err=%v", n, err)
+			}
+			if reply[0] != 0x16 {
+				t.Fatalf("expected TLS Handshake ServerHello (0x16), got 0x%02x (bytes=%x)", reply[0], reply[:min(n, 16)])
+			}
+			if isInvalidServerResponse(true, reply[:n]) {
+				t.Fatalf("ServerHello was rejected by isInvalidServerResponse")
+			}
+		})
+	}
+}
+
+func TestOOBAndFakeSplit_NoDoubleSend(t *testing.T) {
+	ch := BuildFakeClientHello("www.instagram.com")
+	sni, offset := ExtractSNI(ch)
+
+	for _, tc := range []struct {
+		name string
+		fn   func(net.Conn) error
+	}{
+		{"OOBSplit", func(c net.Conn) error { return OOBSplitTLSRecordAndSend(c, ch, sni, offset) }},
+		{"FakeLowTTLSplit", func(c net.Conn) error { return FakeLowTTLSplitAndSend(c, ch, sni, offset) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			defer c2.Close()
+
+			var received bytes.Buffer
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				buf := make([]byte, 4096)
+				for {
+					n, err := c2.Read(buf)
+					if n > 0 {
+						received.Write(buf[:n])
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+
+			if err := tc.fn(c1); err != nil {
+				t.Fatalf("%s failed: %v", tc.name, err)
+			}
+			_ = c1.Close()
+			<-done
+
+			raw := received.Bytes()
+			var reassembled []byte
+			for pos := 0; pos < len(raw); {
+				if pos+5 > len(raw) || raw[pos] != 0x16 {
+					t.Fatalf("invalid TLS record at %d", pos)
+				}
+				rlen := int(binary.BigEndian.Uint16(raw[pos+3 : pos+5]))
+				if pos+5+rlen > len(raw) {
+					t.Fatalf("truncated TLS record at %d", pos)
+				}
+				reassembled = append(reassembled, raw[pos+5:pos+5+rlen]...)
+				pos += 5 + rlen
+			}
+			if !bytes.Equal(reassembled, ch[5:]) {
+				t.Fatalf("reassembled payload len=%d does not match original len=%d", len(reassembled), len(ch[5:]))
+			}
+		})
 	}
 }

@@ -46,3 +46,56 @@ func TestIsAllowedUpdateURL(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectDesktopUpdate_FiltersOnlyDesktopTags(t *testing.T) {
+	releases := []ghRelease{
+		{
+			TagName: "router-v9.9.9",
+			Assets: []ghAsset{
+				{Name: "sirin.exe", BrowserDownloadURL: "https://github.com/goodbrat-lab/sirin-vpn/releases/download/router-v9.9.9/sirin.exe"},
+			},
+		},
+		{
+			TagName: "v8.0.0",
+			Assets: []ghAsset{
+				{Name: "sirin.exe", BrowserDownloadURL: "https://github.com/goodbrat-lab/sirin-vpn/releases/download/v8.0.0/sirin.exe"},
+			},
+		},
+		{
+			TagName: "desktop-v2.4.0",
+			Body:    "Desktop release",
+			Assets: []ghAsset{
+				{Name: "Sirin-VPN-2.4.0-Setup.exe", BrowserDownloadURL: "https://github.com/goodbrat-lab/sirin-vpn/releases/download/desktop-v2.4.0/Sirin-VPN-2.4.0-Setup.exe"},
+				{Name: "sirin.exe", BrowserDownloadURL: "https://github.com/goodbrat-lab/sirin-vpn/releases/download/desktop-v2.4.0/sirin.exe"},
+			},
+		},
+	}
+
+	info := selectDesktopUpdate(releases, "2.3.10")
+	if !info.Available {
+		t.Fatalf("expected desktop-v2.4.0 update to be available")
+	}
+	if info.Tag != "desktop-v2.4.0" || info.LatestVersion != "2.4.0" {
+		t.Fatalf("expected desktop-v2.4.0 (2.4.0), got tag=%q latest=%q", info.Tag, info.LatestVersion)
+	}
+	if info.AssetName != "sirin.exe" {
+		t.Fatalf("expected standalone sirin.exe asset, got %q", info.AssetName)
+	}
+
+	// Only router releases present -> must NOT report router version as latest desktop version
+	routerOnly := []ghRelease{
+		{
+			TagName: "router-v9.9.9",
+			Assets: []ghAsset{
+				{Name: "sirin.exe", BrowserDownloadURL: "https://github.com/goodbrat-lab/sirin-vpn/releases/download/router-v9.9.9/sirin.exe"},
+			},
+		},
+	}
+	info2 := selectDesktopUpdate(routerOnly, "2.3.10")
+	if info2.Available {
+		t.Fatalf("router-v* release must never be reported as available desktop update")
+	}
+	if info2.LatestVersion != "2.3.10" {
+		t.Fatalf("expected LatestVersion to remain 2.3.10 when only router releases exist, got %q", info2.LatestVersion)
+	}
+}

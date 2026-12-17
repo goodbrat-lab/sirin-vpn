@@ -115,3 +115,62 @@ func TestUnwrapTamperedWire(t *testing.T) {
 		t.Fatal("ожидалась ошибка при расшифровке чужим ключом, получен nil")
 	}
 }
+
+func TestReplayProtectionAndSSRCMismatch(t *testing.T) {
+	key, err := DeriveWrapKey("replay-test-uuid")
+	if err != nil {
+		t.Fatalf("DeriveWrapKey: %v", err)
+	}
+	sender1, err := NewState(key)
+	if err != nil {
+		t.Fatalf("NewState sender1: %v", err)
+	}
+	sender2, err := NewState(key)
+	if err != nil {
+		t.Fatalf("NewState sender2: %v", err)
+	}
+	// Гарантируем разные SSRC
+	if sender2.ssrc == sender1.ssrc {
+		sender2.ssrc ^= 1
+	}
+	receiver, err := NewState(key)
+	if err != nil {
+		t.Fatalf("NewState receiver: %v", err)
+	}
+
+	pkt1, err := sender1.Wrap([]byte("first-packet"))
+	if err != nil {
+		t.Fatalf("Wrap pkt1: %v", err)
+	}
+	if _, err := receiver.Unwrap(pkt1); err != nil {
+		t.Fatalf("Unwrap pkt1: %v", err)
+	}
+
+	// Повтор того же пакета должен быть отклонён
+	if _, err := receiver.Unwrap(pkt1); err == nil {
+		t.Fatal("ожидался отказ при повторе того же пакета (replay)")
+	}
+
+	// Пакет с тем же ключом, но другим SSRC должен быть отклонён (защита от обхода replay-окна)
+	pktOtherSSRC, err := sender2.Wrap([]byte("mismatched-ssrc"))
+	if err != nil {
+		t.Fatalf("Wrap pktOtherSSRC: %v", err)
+	}
+	if _, err := receiver.Unwrap(pktOtherSSRC); err == nil {
+		t.Fatal("ожидался отказ для пакета с другим SSRC")
+	}
+	// Повтор пакета с другим SSRC также отклонён
+	if _, err := receiver.Unwrap(pktOtherSSRC); err == nil {
+		t.Fatal("ожидался отказ при повторе пакета с другим SSRC")
+	}
+
+	// Следующий пакет от легитимного sender1 продолжает приниматься
+	pkt2, err := sender1.Wrap([]byte("second-packet"))
+	if err != nil {
+		t.Fatalf("Wrap pkt2: %v", err)
+	}
+	got, err := receiver.Unwrap(pkt2)
+	if err != nil || string(got) != "second-packet" {
+		t.Fatalf("Unwrap pkt2: got=%q err=%v", string(got), err)
+	}
+}

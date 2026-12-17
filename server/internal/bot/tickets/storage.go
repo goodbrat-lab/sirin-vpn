@@ -71,10 +71,11 @@ func (s *Storage) saveLocked() error {
 		return fmt.Errorf("marshal: %w", err)
 	}
 
-	// Создание резервной копии перед перезаписью, если файл уже существует
-	if _, err := os.Stat(s.path); err == nil {
-		bak := fmt.Sprintf("%s.bak.%d", s.path, time.Now().Unix())
-		_ = os.WriteFile(bak, data, 0600)
+	// Создание резервной копии предыдущей версии в единый файл tickets.json.bak
+	if curData, readErr := os.ReadFile(s.path); readErr == nil {
+		bakPath := s.path + ".bak"
+		_ = os.WriteFile(bakPath, curData, 0600)
+		_ = os.Chmod(bakPath, 0600)
 	}
 
 	tmp := s.path + ".tmp." + strconv.FormatInt(time.Now().UnixNano(), 10)

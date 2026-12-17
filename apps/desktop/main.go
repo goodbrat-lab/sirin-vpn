@@ -4,7 +4,9 @@ import (
 	"embed"
 	"log"
 	"os"
+	"os/signal"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -111,6 +113,15 @@ func main() {
 			_ = appService.Connect(k)
 		}(cfg.Key)
 	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		quitting.Store(true)
+		_ = appService.Disconnect()
+		app.Quit()
+	}()
 
 	err := app.Run()
 	if err != nil {

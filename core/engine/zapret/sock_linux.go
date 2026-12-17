@@ -33,10 +33,12 @@ func sendOOB(conn net.Conn, data []byte, oobByte byte) error {
 		return err
 	}
 
-	// Шаг 2: отправляем ровно 1 байт с флагом MSG_OOB.
+	// Шаг 2: отправляем ровно 1 байт с флагом MSG_OOB (best-effort).
+	// Шаг 1 (tc.Write) уже успешно записал data в TCP-поток: если ядро/платформа
+	// отклонит MSG_OOB, ошибку возвращать нельзя, иначе вызывающий код повторно
+	// запишет rec1 и повредит TLS-поток.
 	oobBuf := [1]byte{oobByte}
-	var sendErr error
-	cerr := rc.Write(func(fd uintptr) bool {
+	_ = rc.Write(func(fd uintptr) bool {
 		_, _, errno := syscall.Syscall6(
 			syscall.SYS_SENDTO,
 			fd,
@@ -49,15 +51,9 @@ func sendOOB(conn net.Conn, data []byte, oobByte byte) error {
 		if errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK {
 			return false
 		}
-		if errno != 0 {
-			sendErr = errno
-		}
 		return true
 	})
-	if cerr != nil {
-		return cerr
-	}
-	return sendErr
+	return nil
 }
 
 // setConnTTL временно меняет IP_TTL на TCP-сокете.
@@ -174,7 +170,7 @@ func trySendRawFakeTCP(conn net.Conn, fakePayload []byte, ttl int) bool {
 	copy(dst4[:], dstIP)
 
 	var sa syscall.SockaddrInet4
-	sa.Port = raddr.Port
+	// sa.Port намеренно остаётся 0: Linux raw(7) возвращает EINVAL при ненулевом sin_port на SOCK_RAW + IPPROTO_RAW + IP_HDRINCL.
 	copy(sa.Addr[:], dstIP)
 
 	// Фейк 1: точный SEQ + TCP MD5 Signature (Option 19) + badsum + low TTL

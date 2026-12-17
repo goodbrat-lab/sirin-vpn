@@ -161,3 +161,74 @@ func TestVerifyAPK(t *testing.T) {
 		t.Errorf("APK missing metadata files: %v", foundFiles)
 	}
 }
+
+func TestPackagerStripCRLFAndAPKDeps(t *testing.T) {
+	// 1. Text/script files must strip \r, binaries must remain untouched
+	scriptBytes, err := readPackageFileContent(PackageFile{
+		TargetRelPath: "etc/init.d/sirin",
+		Content:       []byte("#!/bin/sh\r\necho ok\r\n"),
+	})
+	if err != nil {
+		t.Fatalf("readPackageFileContent script: %v", err)
+	}
+	if strings.Contains(string(scriptBytes), "\r") {
+		t.Fatalf("expected CR stripped from init script, got %q", string(scriptBytes))
+	}
+
+	binInput := []byte{0x7f, 'E', 'L', 'F', '\r', '\n', 0x00}
+	binBytes, err := readPackageFileContent(PackageFile{
+		TargetRelPath: "usr/bin/sirin-client",
+		Content:       binInput,
+	})
+	if err != nil {
+		t.Fatalf("readPackageFileContent bin: %v", err)
+	}
+	if string(binBytes) != string(binInput) {
+		t.Fatalf("binary content must not be modified")
+	}
+
+	// 2. Client APK must declare ip-full dependency
+	distDir := t.TempDir()
+	routerRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatalf("Abs routerRoot: %v", err)
+	}
+	dummyBin := filepath.Join(distDir, "sirin-client-arm64")
+	if err := os.WriteFile(dummyBin, binInput, 0755); err != nil {
+		t.Fatalf("write dummy bin: %v", err)
+	}
+	if err := buildClientPackages(routerRoot, distDir, "arm64", dummyBin, "2.3.19"); err != nil {
+		t.Fatalf("buildClientPackages: %v", err)
+	}
+	apkPath := filepath.Join(distDir, "sirin-client-2.3.19-r1-arm64.apk")
+	f, err := os.Open(apkPath)
+	if err != nil {
+		t.Fatalf("open client apk: %v", err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	foundIPFull := false
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar next: %v", err)
+		}
+		if hdr.Name == ".PKGINFO" {
+			data, _ := io.ReadAll(tr)
+			if strings.Contains(string(data), "ip-full") {
+				foundIPFull = true
+			}
+		}
+	}
+	if !foundIPFull {
+		t.Fatalf("client .apk .PKGINFO missing ip-full dependency")
+	}
+}

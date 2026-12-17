@@ -40,13 +40,53 @@ type App struct {
 	wantConnected bool
 	reconnecting  bool
 	lastKey       string
+	config        *LocalConfig
+
+	// Хуки для unit-тестов (в проде nil — вызываются реальные функции)
+	cleanupRoutesFn func() error
+	cleanupDNSFn    func(string) error
+	reconnectFn     func(string)
 }
 
 func NewApp() *App {
+	cfg, _ := LoadConfig()
 	return &App{
-		state: "disconnected",
-		logs:  make([]string, 0, 100),
+		state:  "disconnected",
+		logs:   make([]string, 0, 100),
+		config: cfg,
 	}
+}
+
+func (a *App) isKillSwitchEnabledLocked() bool {
+	if a.config != nil {
+		return a.config.KillSwitch
+	}
+	if cfg, err := LoadConfig(); err == nil && cfg != nil {
+		a.config = cfg
+		return cfg.KillSwitch
+	}
+	return true
+}
+
+func (a *App) cleanupRoutes() {
+	if a.cleanupRoutesFn != nil {
+		_ = a.cleanupRoutesFn()
+	} else {
+		_ = route.Cleanup()
+	}
+	if a.cleanupDNSFn != nil {
+		_ = a.cleanupDNSFn("Sirin")
+	} else {
+		_ = route.CleanupDNS("Sirin")
+	}
+}
+
+func (a *App) startReconnect(key string) {
+	if a.reconnectFn != nil {
+		a.reconnectFn(key)
+		return
+	}
+	a.reconnectLoop(key)
 }
 
 // ParamsResponse — формат ответа /v1/params
@@ -106,7 +146,13 @@ func (a *App) ServiceShutdown() error {
 // Connect инициирует подключение
 func (a *App) Connect(key string) error {
 	// Cleanup на случай если прошлый запуск упал с активными маршрутами
-	_ = route.Cleanup()
+	// (но не трогаем маршруты Kill Switch во время авто-переподключения)
+	a.mu.Lock()
+	preserveRoutes := a.reconnecting && a.isKillSwitchEnabledLocked()
+	a.mu.Unlock()
+	if !preserveRoutes {
+		_ = route.Cleanup()
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -156,6 +202,9 @@ func (a *App) Connect(key string) error {
 	var deadDropURLs []string
 	var deadDropPubKey string
 	if localCfg != nil {
+		a.mu.Lock()
+		a.config = localCfg
+		a.mu.Unlock()
 		deadDropURLs = localCfg.DeadDropURLs
 		deadDropPubKey = localCfg.DeadDropPublicKey
 	}
@@ -211,15 +260,21 @@ func (a *App) Connect(key string) error {
 	a.prot = winProt
 	a.mu.Unlock()
 
+	cachedFallback := ""
+	if len(params.Entries) > 0 {
+		cachedFallback = params.Entries[0].Host
+	}
+
 	cfg := desktop.Config{
 		Gateway:        gateway,
-		CachedFallback: params.Entries[0].Host,
+		CachedFallback: cachedFallback,
 		Ladder:         ladder,
 		Password:       key,
 		DeviceID:       deviceID(),
 		Protector:      winProt,
 		ClampMSS:       true,
 		TunnelDNS:      desktop.DefaultTunnelDNS,
+		LogFunc:        func(s string) { a.emitLog(s, "info") },
 	}
 
 	a.emitLog(fmt.Sprintf("Подключение к шлюзу %s...", gateway), "info")
@@ -272,8 +327,8 @@ func (a *App) Connect(key string) error {
 	a.emitLog(fmt.Sprintf("Tunnel: ip=%s prefix=%d gateway=%s mtu=%d",
 		info.IP, info.PrefixLen, info.Gateway, info.MTU), "info")
 
-	// Настроить IP на Wintun (netsh)
-	if err := configureTunAddress("Sirin", info.IP, info.PrefixLen, info.Gateway); err != nil {
+	// Настроить IP и MTU на Wintun (netsh)
+	if err := configureTunAddress("Sirin", info.IP, info.PrefixLen, info.Gateway, int(info.MTU)); err != nil {
 		handle.Stop()
 		tunDev.Close()
 		_ = route.Cleanup()
@@ -294,6 +349,9 @@ func (a *App) Connect(key string) error {
 	if localCfg == nil {
 		localCfg = &LocalConfig{KillSwitch: true, RuDirect: true, SplitMode: "bypass"}
 	}
+	a.mu.Lock()
+	a.config = localCfg
+	a.mu.Unlock()
 
 	// Настройка маршрутизации (Full tunnel / RuDirect / Split tunneling)
 	routeCfg := route.Config{
@@ -426,8 +484,7 @@ func (a *App) Disconnect() error {
 	}
 
 	// 3. Cleanup маршрутов ВНЕ lock
-	_ = route.Cleanup()
-	_ = route.CleanupDNS("Sirin")
+	a.cleanupRoutes()
 
 	// 4. События ВНЕ lock (emitLog/emitState берут mu сами)
 	a.emitState("disconnected", "")
@@ -442,12 +499,16 @@ func (a *App) GetStatus() map[string]interface{} {
 
 	st := desktop.CurrentStatus()
 	res := map[string]interface{}{
-		"state":  a.state,
-		"winner": st.Winner,
-		"active": st.Active,
-		"lastTx": st.LastTx,
-		"lastRx": st.LastRx,
-		"mtu":    st.MTU,
+		"state":        a.state,
+		"winner":       st.Winner,
+		"active":       st.Active,
+		"lastTx":       st.LastTx,
+		"lastRx":       st.LastRx,
+		"mtu":          st.MTU,
+		"speedState":   st.SpeedState,
+		"speedKbps":    st.SpeedKbps,
+		"speedLossPct": st.SpeedLossPct,
+		"speedRttMs":   st.SpeedRttMs,
 	}
 	if a.handle != nil {
 		info := a.handle.Info()
@@ -456,6 +517,11 @@ func (a *App) GetStatus() map[string]interface{} {
 		res["gateway"] = info.Gateway
 	}
 	return res
+}
+
+// TriggerSpeedProbe запускает повторный замер скорости в текущей активной сессии.
+func (a *App) TriggerSpeedProbe() bool {
+	return desktop.TriggerSpeedProbe()
 }
 
 // GetKey возвращает сохранённый ключ из конфигурации
@@ -519,7 +585,13 @@ func (a *App) SaveBehaviorConfig(autoConnect, killSwitch bool) error {
 	}
 	cfg.AutoConnect = autoConnect
 	cfg.KillSwitch = killSwitch
-	return SaveConfig(cfg)
+	if err := SaveConfig(cfg); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.config = cfg
+	a.mu.Unlock()
+	return nil
 }
 
 // SaveRoutingConfig сохраняет настройки раздельного туннелирования
@@ -618,6 +690,8 @@ func (a *App) handleEvents(events <-chan desktop.Event) {
 			isExpected := (a.state == "disconnected") || !a.wantConnected
 			wantReconn := a.wantConnected && !a.reconnecting && a.lastKey != ""
 			key := a.lastKey
+			killSwitch := a.isKillSwitchEnabledLocked()
+			keepKillSwitchRoutes := !isExpected && a.wantConnected && killSwitch && (wantReconn || a.reconnecting)
 			if wantReconn {
 				a.reconnecting = true
 			}
@@ -635,11 +709,14 @@ func (a *App) handleEvents(events <-chan desktop.Event) {
 				if tun != nil {
 					tun.Close()
 				}
-				_ = route.Cleanup()
-				_ = route.CleanupDNS("Sirin")
+				if !keepKillSwitchRoutes {
+					a.cleanupRoutes()
+				} else {
+					a.emitLog("Kill Switch активен: маршруты блокировки сохранены на время переподключения", "info")
+				}
 				if wantReconn {
 					a.emitLog("Нештатный обрыв туннеля ("+ev.Reason+") — запускаю авто-переподключение...", "info")
-					go a.reconnectLoop(key)
+					go a.startReconnect(key)
 				} else {
 					a.emitState("disconnected", ev.Reason)
 				}
@@ -686,6 +763,7 @@ func (a *App) reconnectLoop(key string) {
 	a.wantConnected = false
 	a.mu.Unlock()
 	if stillWant {
+		a.cleanupRoutes()
 		a.emitState("error", "Не удалось автоматически восстановить соединение")
 	}
 }
@@ -757,7 +835,7 @@ func resolveDesktopVLESSUUID(entryUUID string) string {
 	if u := strings.TrimSpace(os.Getenv("SIRIN_VLESS_UUID")); u != "" {
 		return u
 	}
-	return "5f26ebc3-6eb0-45fb-a490-c8c92b86b644"
+	return ""
 }
 
 func fetchParams(ctx context.Context, key string, deadDropURLs []string, deadDropPubKey string, logFn func(string, string)) (*ParamsResponse, string, error) {
@@ -944,6 +1022,12 @@ func buildLadder(resp *ParamsResponse, key string, wlCfg *WhitelistFallbackConfi
 		case "udp", "":
 			ladder.AddDirect(entry.ID, entry.Host, int32(entry.Port), entry.DTLS)
 			hasEntries = true
+		case "tcp":
+			ladder.AddTCP(entry.ID, entry.Host, int32(entry.Port))
+			hasEntries = true
+		case "tls":
+			ladder.AddTLS(entry.ID, entry.Host, int32(entry.Port), entry.SNI)
+			hasEntries = true
 		case "vless":
 			sniCSV := strings.Join(entry.SNIs, ",")
 			if sniCSV == "" {
@@ -973,7 +1057,7 @@ func buildLadder(resp *ParamsResponse, key string, wlCfg *WhitelistFallbackConfi
 			target := "127.0.0.1:56006"
 			path := entry.Path
 			if path == "" {
-				path = "/api/v2/stream"
+				path = "/s1r1nxhttp2026k"
 			}
 			mode := entry.Mode
 			if mode == "" {
@@ -1114,7 +1198,7 @@ func deviceID() string {
 	return "desktop-" + host
 }
 
-func configureTunAddress(ifaceName, ip string, prefixLen int, gateway string) error {
+func configureTunAddress(ifaceName, ip string, prefixLen int, gateway string, mtu int) error {
 	mask := prefixToMask(prefixLen)
 	args := []string{"interface", "ip", "set", "address", "name=" + ifaceName,
 		"static", ip, mask, gateway, "store=active"}
@@ -1122,6 +1206,14 @@ func configureTunAddress(ifaceName, ip string, prefixLen int, gateway string) er
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("netsh set address: %w (%s)", err, out)
+	}
+	if mtu > 0 {
+		mtuCmd := exec.Command("netsh", "interface", "ipv4", "set", "subinterface", ifaceName,
+			fmt.Sprintf("mtu=%d", mtu), "store=active")
+		mtuCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if out, err := mtuCmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("netsh set mtu: %w (%s)", err, out)
+		}
 	}
 	return nil
 }

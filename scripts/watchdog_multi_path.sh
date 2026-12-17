@@ -28,7 +28,7 @@ GERMANY_HOST="${GERMANY_IP:-}"
 
 # Auto-detect role by checking local IP addresses
 if [ "$ROLE" = "auto" ]; then
-    MY_IPS=$(ip -br a 2>/dev/null | awk '{print $3}' | cut -d'/' -f1 || true)
+    MY_IPS=$(ip -o -4 addr show 2>/dev/null | awk '{print $4}' | cut -d'/' -f1 || true)
     if [ -n "$GERMANY_HOST" ] && echo "$MY_IPS" | grep -qw "$GERMANY_HOST"; then
         ROLE="germany"
     elif [ -n "$MOSCOW_HOST" ] && echo "$MY_IPS" | grep -qw "$MOSCOW_HOST"; then
@@ -98,11 +98,11 @@ probe_node() {
 
 case "$ROLE" in
     germany)
-        probe_node "$NL_HOST" "germany" "https://crp.guseynovia.ru/health"
+        probe_node "$NL_HOST" "germany" "${API_URL}/health"
         probe_node "$MOSCOW_HOST" "moscow_from_germany" ""
         ;;
     moscow)
-        probe_node "$NL_HOST" "moscow" "https://crp.guseynovia.ru/health"
+        probe_node "$NL_HOST" "moscow" "${API_URL}/health"
         probe_node "$GERMANY_HOST" "germany_from_moscow" ""
         ;;
     nl)

@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -122,5 +123,147 @@ func TestSupportHub_DiagAndTunnelFlow(t *testing.T) {
 	recD := <-doneCh
 	if recD.Code != http.StatusOK || !bytes.Contains(recD.Body.Bytes(), []byte("ALL OK")) {
 		t.Fatalf("admin diag resp = %d %s", recD.Code, recD.Body.String())
+	}
+}
+
+func TestSupportAdminIP_NoXFFBypass(t *testing.T) {
+	t.Setenv("SIRIN_SUPPORT_ADMIN_IPS", "203.0.113.10")
+
+	// Прямой запрос с чужого IP + поддельный X-Forwarded-For / X-Real-IP должен быть отклонён
+	reqSpoof := httptest.NewRequest(http.MethodGet, "/v1/admin/support/routers", nil)
+	reqSpoof.RemoteAddr = "198.51.100.77:12345"
+	reqSpoof.Header.Set("X-Forwarded-For", "203.0.113.10")
+	reqSpoof.Header.Set("X-Real-IP", "203.0.113.10")
+	if isSupportAdminIPAllowed(reqSpoof) {
+		t.Fatal("spoofed XFF/X-Real-IP from non-loopback RemoteAddr must be rejected")
+	}
+
+	// Запрос через локальный прокси (127.0.0.1) с доверенным правым XFF — разрешён
+	reqProxy := httptest.NewRequest(http.MethodGet, "/v1/admin/support/routers", nil)
+	reqProxy.RemoteAddr = "127.0.0.1:43210"
+	reqProxy.Header.Set("X-Forwarded-For", "198.51.100.77, 203.0.113.10")
+	if !isSupportAdminIPAllowed(reqProxy) {
+		t.Fatal("trusted rightmost XFF from 127.0.0.1 must be allowed")
+	}
+
+	// Запрос через локальный прокси (127.0.0.1) с поддельным левым XFF — отклонён
+	reqProxySpoof := httptest.NewRequest(http.MethodGet, "/v1/admin/support/routers", nil)
+	reqProxySpoof.RemoteAddr = "127.0.0.1:43210"
+	reqProxySpoof.Header.Set("X-Forwarded-For", "203.0.113.10, 198.51.100.77")
+	if isSupportAdminIPAllowed(reqProxySpoof) {
+		t.Fatal("spoofed leftmost XFF behind 127.0.0.1 must be rejected")
+	}
+}
+
+func TestSupportSanitizeDiagFilename(t *testing.T) {
+	cases := map[string]string{
+		"../../etc/cron.d/pwn": "pwn",
+		`..\..\evil.txt`:       "evil.txt",
+		"..":                   "sirin-diag.txt",
+		".":                    "sirin-diag.txt",
+		"":                     "sirin-diag.txt",
+		"bad\x00name.txt":      "sirin-diag.txt",
+		"bad\nname.txt":        "sirin-diag.txt",
+		"router-diag-1.txt":    "router-diag-1.txt",
+	}
+	for in, want := range cases {
+		if got := sanitizeDiagFilename(in); got != want {
+			t.Errorf("sanitizeDiagFilename(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSupportHub_ContextCancelDisplaceAndRouterDelete(t *testing.T) {
+	hub := NewSupportHub()
+
+	// 1. Отмена контекста немедленно освобождает TakePendingOrWait и очищает waiter
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan SupportTask, 1)
+	go func() {
+		done <- hub.TakePendingOrWait(ctx, "router-1", 10*time.Second)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case task := <-done:
+		if task.Action != "none" {
+			t.Fatalf("expected action=none on cancel, got %+v", task)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("TakePendingOrWait did not return on context cancel")
+	}
+	hub.mu.Lock()
+	_, waiterLeft := hub.waiters["router-1"]
+	hub.mu.Unlock()
+	if waiterLeft {
+		t.Fatal("waiter leaked after context cancel")
+	}
+
+	// 2. CreateSession закрывает вытесненную pending-сессию
+	s1 := hub.CreateSession("router-1", "tunnel", "127.0.0.1:22", 0, "")
+	s2 := hub.CreateSession("router-1", "tunnel", "127.0.0.1:80", 0, "")
+	if !s1.IsClosed() {
+		t.Fatal("displaced pending session s1 must be closed")
+	}
+	if _, ok := hub.GetSession(s1.id); ok {
+		t.Fatal("displaced pending session s1 must be removed from hub.sessions")
+	}
+	if _, ok := hub.GetSession(s2.id); !ok {
+		t.Fatal("new session s2 must be active")
+	}
+
+	// 3. DELETE от роутера удаляет сессию из hub.sessions через CloseSession
+	stPath := filepath.Join(t.TempDir(), "clients.json")
+	st, _ := NewStorage(stPath)
+	c, _ := st.Add("RouterDel", 30)
+	srv := New(&Config{AdminToken: "tok"}, st)
+	sess := srv.support.CreateSession(c.UUID, "tunnel", "127.0.0.1:22", 0, "")
+
+	reqDel := httptest.NewRequest(http.MethodDelete, "/v1/support/io?key="+c.UUID+"&session="+sess.id, nil)
+	recDel := httptest.NewRecorder()
+	srv.HandleSupportRouterIO(recDel, reqDel)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("router DELETE status = %d, want 200", recDel.Code)
+	}
+	srv.support.mu.Lock()
+	_, stillInMap := srv.support.sessions[sess.id]
+	srv.support.mu.Unlock()
+	if stillInMap {
+		t.Fatal("router DELETE must remove session from support.sessions")
+	}
+}
+
+func TestSupportDiagAndRouterIO_RejectRevokedClient(t *testing.T) {
+	stPath := filepath.Join(t.TempDir(), "clients.json")
+	st, err := NewStorage(stPath)
+	if err != nil {
+		t.Fatalf("NewStorage: %v", err)
+	}
+	c, err := st.Add("RevokedRouter", 30)
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	srv := New(&Config{AdminToken: "tok"}, st)
+
+	diagSess := srv.support.CreateSession(c.UUID, "diag", "", 0, "")
+	tunSess := srv.support.CreateSession(c.UUID, "tunnel", "127.0.0.1:22", 0, "")
+
+	// Отзываем клиента после создания сессий
+	if err := st.Revoke(c.UUID); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+
+	reqDiag := httptest.NewRequest(http.MethodPost, "/v1/support/diag?key="+c.UUID+"&session="+diagSess.id, bytes.NewBufferString(`{"filename":"d.txt","report":"ok"}`))
+	recDiag := httptest.NewRecorder()
+	srv.HandleSupportDiag(recDiag, reqDiag)
+	if recDiag.Code != http.StatusForbidden {
+		t.Fatalf("HandleSupportDiag for revoked client: got %d, want 403", recDiag.Code)
+	}
+
+	reqIO := httptest.NewRequest(http.MethodGet, "/v1/support/io?key="+c.UUID+"&session="+tunSess.id, nil)
+	recIO := httptest.NewRecorder()
+	srv.HandleSupportRouterIO(recIO, reqIO)
+	if recIO.Code != http.StatusForbidden {
+		t.Fatalf("HandleSupportRouterIO for revoked client: got %d, want 403", recIO.Code)
 	}
 }

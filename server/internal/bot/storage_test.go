@@ -134,3 +134,36 @@ func TestStorage_MultiDeviceOperations(t *testing.T) {
 		t.Fatalf("expected primary device to be dev2 after removal")
 	}
 }
+
+func TestStorage_ProcessedChargesIdempotency(t *testing.T) {
+	tmpDir := t.TempDir()
+	storagePath := filepath.Join(tmpDir, "bot_users.json")
+
+	s, err := NewStorage(storagePath)
+	if err != nil {
+		t.Fatalf("NewStorage: %v", err)
+	}
+
+	if s.HasCharge("chg_123") {
+		t.Fatal("expected HasCharge=false before recording")
+	}
+	if s.HasCharge("") {
+		t.Fatal("expected HasCharge=false for empty charge id")
+	}
+
+	if err := s.RecordCharge("chg_123"); err != nil {
+		t.Fatalf("RecordCharge: %v", err)
+	}
+	if !s.HasCharge("chg_123") {
+		t.Fatal("expected HasCharge=true after recording")
+	}
+
+	// Verify persistence across fresh Storage reload
+	s2, err := NewStorage(storagePath)
+	if err != nil {
+		t.Fatalf("reload NewStorage: %v", err)
+	}
+	if !s2.HasCharge("chg_123") {
+		t.Fatal("expected charge id to persist across reload")
+	}
+}

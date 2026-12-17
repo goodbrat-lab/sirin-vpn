@@ -63,21 +63,34 @@ function setUpdateMessage(accentText: string, color: string, bold: boolean, suff
     }
 }
 
+let connectBusy = false;
+
 connectBtn.addEventListener('click', async () => {
-    if (currentState === 'connected' || currentState === 'connecting') {
-        await App.Disconnect();
-    } else if (currentState === 'disconnected' || currentState === 'error') {
-        const key = await App.GetKey();
-        if (!key) {
-            openSettings();
-            return;
+    if (connectBusy) return;
+    connectBusy = true;
+    connectBtn.disabled = true;
+    try {
+        if (currentState === 'connected' || currentState === 'connecting') {
+            await App.Disconnect();
+        } else if (currentState === 'disconnected' || currentState === 'error') {
+            const key = await App.GetKey();
+            if (!key) {
+                openSettings();
+                return;
+            }
+            await App.Connect(key);
         }
-        await App.Connect(key);
+    } catch (e: any) {
+        const msg = e?.message || String(e);
+        appendLog(`Ошибка: ${msg}`);
+        applyStateUI('error', msg);
+    } finally {
+        connectBusy = false;
+        connectBtn.disabled = false;
     }
 });
 
-function handleStateUpdate(payload: any) {
-    const state = payload?.state || 'disconnected';
+function applyStateUI(state: string, errorMsg?: string) {
     currentState = state;
     feather.setState(state);
 
@@ -102,15 +115,22 @@ function handleStateUpdate(payload: any) {
             stateText.textContent = 'Защищено';
             connectBtn.textContent = 'Отключить';
             connectBtn.classList.add('danger');
-            refreshStatus();
             break;
         case 'error':
             statusLabel.textContent = 'Ошибка';
-            stateText.textContent = payload?.error || 'Ошибка';
+            stateText.textContent = errorMsg || 'Ошибка';
             connectBtn.textContent = 'Повторить';
             connectBtn.classList.remove('danger');
             updatePill('error');
             break;
+    }
+}
+
+function handleStateUpdate(payload: any) {
+    const state = payload?.state || 'disconnected';
+    applyStateUI(state, payload?.error);
+    if (state === 'connected') {
+        refreshStatus();
     }
 }
 
@@ -125,10 +145,16 @@ Events.On('vpn:log', (ev: any) => {
 });
 
 async function refreshStatus() {
-    const status = await App.GetStatus();
-    if (status) {
-        transportText.textContent = status.winner ? `via ${status.winner}` : '';
-        updatePill(status.state || currentState, status.winner);
+    try {
+        const status = await App.GetStatus();
+        if (status) {
+            const st = status.state || currentState;
+            applyStateUI(st);
+            transportText.textContent = status.winner ? `via ${status.winner}` : '';
+            updatePill(st, status.winner);
+        }
+    } catch (e) {
+        console.error('GetStatus error:', e);
     }
 }
 

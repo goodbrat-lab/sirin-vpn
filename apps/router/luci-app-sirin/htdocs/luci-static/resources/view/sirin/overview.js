@@ -344,7 +344,7 @@ return view.extend({
 				E('table', { class: 'table', style: 'margin: 10px 0;' }, [
 					E('tr', { class: 'tr' }, [
 						E('td', { class: 'td', style: 'width: 35%; font-weight: bold;' }, 'Текущая версия:'),
-						E('td', { class: 'td' }, info.current_version || '2.3.6')
+						E('td', { class: 'td' }, info.current_version || '2.3.20')
 					]),
 					E('tr', { class: 'tr' }, [
 						E('td', { class: 'td', style: 'font-weight: bold;' }, 'Новая версия:'),
@@ -497,7 +497,7 @@ return view.extend({
 		}, status.running ? formatTransportHuman(status.transport, status.runtime) : '—');
 
 		var uptimeNode = E('span', { id: 'sirin-uptime' }, formatUptime(status.uptime_sec));
-		var versionNode = E('span', { id: 'sirin-version', style: 'font-weight: bold;' }, status.version || '2.3.7');
+		var versionNode = E('span', { id: 'sirin-version', style: 'font-weight: bold;' }, status.version || '2.3.20');
 		var assistBadge = E('span', { id: 'sirin-assist-badge', class: 'label', style: 'font-size: 12px; cursor: default;' }, 'Удалённая поддержка: …');
 		var actionInFlight = false;
 
@@ -568,7 +568,7 @@ return view.extend({
 			statusBadge.className = isRunning ? 'label success' : 'label warning';
 			statusBadge.textContent = isRunning ? ('Защита активна (PID: ' + (currentStatus.pid || '—') + ')') : 'Защита остановлена';
 
-			versionNode.textContent = currentStatus.version || '2.3.12';
+			versionNode.textContent = currentStatus.version || '2.3.20';
 			transportNode.textContent = isRunning ? formatTransportHuman(currentStatus.transport, currentStatus.runtime) : '—';
 			if (isRunning && currentStatus.runtime && currentStatus.runtime.last_switch_reason) {
 				transportNode.title = 'Последнее автопереключение: ' + currentStatus.runtime.last_switch_reason + (currentStatus.runtime.last_switch_at ? (' (' + currentStatus.runtime.last_switch_at + ')') : '');

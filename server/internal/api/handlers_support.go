@@ -1,14 +1,15 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -159,7 +160,7 @@ func (h *SupportHub) RecordPoll(uuid, name, deviceID, hostname, model, mac, vers
 	}
 }
 
-func (h *SupportHub) TakePendingOrWait(uuid string, wait time.Duration) SupportTask {
+func (h *SupportHub) TakePendingOrWait(ctx context.Context, uuid string, wait time.Duration) SupportTask {
 	h.mu.Lock()
 	if sess, ok := h.pending[uuid]; ok && !sess.IsClosed() {
 		delete(h.pending, uuid)
@@ -172,13 +173,13 @@ func (h *SupportHub) TakePendingOrWait(uuid string, wait time.Duration) SupportT
 			Signature: sess.sig,
 		}
 	}
+	if wait <= 0 {
+		h.mu.Unlock()
+		return SupportTask{Action: "none"}
+	}
 	ch := make(chan struct{}, 1)
 	h.waiters[uuid] = ch
 	h.mu.Unlock()
-
-	if wait <= 0 {
-		return SupportTask{Action: "none"}
-	}
 
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
@@ -198,6 +199,13 @@ func (h *SupportHub) TakePendingOrWait(uuid string, wait time.Duration) SupportT
 			}
 		}
 		return SupportTask{Action: "none"}
+	case <-ctx.Done():
+		h.mu.Lock()
+		if cur, ok := h.waiters[uuid]; ok && cur == ch {
+			delete(h.waiters, uuid)
+		}
+		h.mu.Unlock()
+		return SupportTask{Action: "none"}
 	case <-timer.C:
 		h.mu.Lock()
 		if cur, ok := h.waiters[uuid]; ok && cur == ch {
@@ -212,6 +220,11 @@ func (h *SupportHub) CreateSession(routerUUID, action, target string, ts int64, 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.cleanupLocked(time.Now())
+	if prev, ok := h.pending[routerUUID]; ok && prev != nil {
+		prev.Close()
+		delete(h.sessions, prev.id)
+		delete(h.pending, routerUUID)
+	}
 	sess := newSupportSession(routerUUID, action, target, ts, sig)
 	h.sessions[sess.id] = sess
 	h.pending[routerUUID] = sess
@@ -269,21 +282,22 @@ func (h *SupportHub) ListRouters() []SupportRouterInfo {
 	return out
 }
 
-func clientRemoteIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		if ip := strings.TrimSpace(parts[0]); ip != "" {
-			return ip
+// sanitizeDiagFilename очищает имя файла от путей (path traversal) и управляющих символов.
+func sanitizeDiagFilename(name string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(name, "\\", "/"))
+	if s == "" {
+		return "sirin-diag.txt"
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return "sirin-diag.txt"
 		}
 	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
+	base := filepath.Base(s)
+	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
+		return "sirin-diag.txt"
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return r.RemoteAddr
+	return base
 }
 
 // isSupportAdminIPAllowed проверяет опциональный whitelist статических IP админа (env SIRIN_SUPPORT_ADMIN_IPS).
@@ -292,7 +306,7 @@ func isSupportAdminIPAllowed(r *http.Request) bool {
 	if allow == "" {
 		return true
 	}
-	ip := clientRemoteIP(r)
+	ip := clientIP(r)
 	for _, item := range strings.Split(allow, ",") {
 		if strings.TrimSpace(item) == ip {
 			return true
@@ -326,7 +340,7 @@ func (s *Server) HandleSupportPoll(w http.ResponseWriter, r *http.Request) {
 	mac := strings.TrimSpace(r.URL.Query().Get("mac"))
 	transport := strings.TrimSpace(r.URL.Query().Get("transport"))
 	vpnUp := r.URL.Query().Get("vpn_up") == "true" || r.URL.Query().Get("vpn_up") == "1"
-	wanIP := clientRemoteIP(r)
+	wanIP := clientIP(r)
 
 	s.support.RecordPoll(client.UUID, client.Name, deviceID, hostname, model, mac, version, transport, wanIP, vpnUp)
 
@@ -334,7 +348,7 @@ func (s *Server) HandleSupportPoll(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("nowait") == "1" {
 		wait = 0
 	}
-	task := s.support.TakePendingOrWait(client.UUID, wait)
+	task := s.support.TakePendingOrWait(r.Context(), client.UUID, wait)
 	writeJSON(w, http.StatusOK, task)
 }
 
@@ -347,6 +361,11 @@ func (s *Server) HandleSupportDiag(w http.ResponseWriter, r *http.Request) {
 	}
 	key := strings.TrimSpace(r.URL.Query().Get("key"))
 	sessID := strings.TrimSpace(r.URL.Query().Get("session"))
+	client, clientOK := s.storage.Get(key)
+	if !clientOK || client.Revoked {
+		writeJSON(w, http.StatusForbidden, ErrorResponse{Contract: "v1", Status: "refused", Error: "invalid key"})
+		return
+	}
 	sess, ok := s.support.GetSession(sessID)
 	if !ok || sess.routerUUID != key || (sess.action != "diag" && sess.action != "upgrade") {
 		writeJSON(w, http.StatusForbidden, ErrorResponse{Contract: "v1", Status: "refused", Error: "invalid session"})
@@ -368,7 +387,7 @@ func (s *Server) HandleSupportDiag(w http.ResponseWriter, r *http.Request) {
 
 	sess.diagMu.Lock()
 	sess.diagReport = payload.Report
-	sess.diagFile = payload.Filename
+	sess.diagFile = sanitizeDiagFilename(payload.Filename)
 	select {
 	case <-sess.diagDone:
 	default:
@@ -384,9 +403,19 @@ func (s *Server) HandleSupportDiag(w http.ResponseWriter, r *http.Request) {
 func (s *Server) HandleSupportRouterIO(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSpace(r.URL.Query().Get("key"))
 	sessID := strings.TrimSpace(r.URL.Query().Get("session"))
+	client, clientOK := s.storage.Get(key)
+	if !clientOK || client.Revoked {
+		writeJSON(w, http.StatusForbidden, ErrorResponse{Contract: "v1", Status: "refused", Error: "invalid key"})
+		return
+	}
 	sess, ok := s.support.GetSession(sessID)
 	if !ok || sess.routerUUID != key || sess.action != "tunnel" {
 		w.WriteHeader(http.StatusGone)
+		return
+	}
+	if r.Method == http.MethodDelete {
+		s.support.CloseSession(sessID)
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 	serveSupportIO(w, r, sess, true)
@@ -447,12 +476,14 @@ func (s *Server) HandleAdminSupportConnect(w http.ResponseWriter, r *http.Reques
 
 	sess := s.support.CreateSession(req.UUID, req.Action, req.Target, req.Timestamp, strings.TrimSpace(req.Signature))
 	log.Printf("[SirinSupport] Создана сессия %s (action=%s, target=%s, admin_ip=%s)",
-		sess.id[:8], req.Action, req.Target, clientRemoteIP(r))
+		sess.id[:8], req.Action, req.Target, clientIP(r))
 
 	if req.Action == "diag" || req.Action == "upgrade" {
 		waitDur := 22 * time.Second
 		if req.Action == "upgrade" {
 			waitDur = 90 * time.Second
+			// Продлеваем WriteTimeout HTTP-сервера (30s), чтобы 90s upgrade не обрывался по таймауту записи.
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(100 * time.Second))
 		}
 		timer := time.NewTimer(waitDur)
 		defer timer.Stop()

@@ -3,6 +3,7 @@ package ai
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -13,10 +14,17 @@ import (
 )
 
 const (
-	defaultModel = "gemini-2.5-flash"
-	fallbackModel = "gemini-1.5-flash"
-	maxHistoryTurns = 10
+	defaultModel            = "gemini-2.5-flash"
+	fallbackModel           = "gemini-1.5-flash"
+	maxHistoryTurns         = 10
+	defaultMaxTrackedUsers  = 1000
+	defaultRateLimitMaxReqs = 10
+	defaultRateLimitWindow  = time.Minute
+	defaultEndpointBase     = "https://generativelanguage.googleapis.com/v1beta/models"
 )
+
+// ErrRateLimited возвращается при превышении лимита запросов пользователя к Gemini AI.
+var ErrRateLimited = errors.New("rate limit exceeded: too many requests, please wait a minute")
 
 const systemPrompt = `Ты — умный, дружелюбный и отзывчивый ИИ-ассистент сервиса Sirin VPN (Сирин) в Telegram.
 Твоя цель — приятно и естественно общаться с пользователями, отвечать на любые вопросы, помогать с работой VPN, настройкой приложений, обходом ограничений и просто поддерживать живой разговор.
@@ -74,23 +82,42 @@ type GenerateResponse struct {
 }
 
 type Client struct {
-	mu        sync.RWMutex
-	apiKey    string
-	http      *http.Client
-	historyMu  sync.Mutex
-	history    map[int64][]Content
-	lastActive map[int64]time.Time
+	mu              sync.RWMutex
+	apiKey          string
+	http            *http.Client
+	endpointBase    string
+	historyMu       sync.Mutex
+	history         map[int64][]Content
+	lastActive      map[int64]time.Time
+	reqTimestamps   map[int64][]time.Time
+	maxTrackedUsers int
+	rateLimitMax    int
+	rateLimitWindow time.Duration
+	nowFunc         func() time.Time
 }
 
 const historyTTL = 24 * time.Hour
 
 func NewClient(apiKey string) *Client {
 	return &Client{
-		apiKey:     strings.TrimSpace(apiKey),
-		http:       &http.Client{Timeout: 30 * time.Second},
-		history:    make(map[int64][]Content),
-		lastActive: make(map[int64]time.Time),
+		apiKey:          strings.TrimSpace(apiKey),
+		http:            &http.Client{Timeout: 30 * time.Second},
+		endpointBase:    defaultEndpointBase,
+		history:         make(map[int64][]Content),
+		lastActive:      make(map[int64]time.Time),
+		reqTimestamps:   make(map[int64][]time.Time),
+		maxTrackedUsers: defaultMaxTrackedUsers,
+		rateLimitMax:    defaultRateLimitMaxReqs,
+		rateLimitWindow: defaultRateLimitWindow,
+		nowFunc:         time.Now,
 	}
+}
+
+func (c *Client) now() time.Time {
+	if c.nowFunc != nil {
+		return c.nowFunc()
+	}
+	return time.Now()
 }
 
 func (c *Client) IsEnabled() bool {
@@ -125,6 +152,77 @@ func (c *Client) pruneStaleLocked(now time.Time) {
 			delete(c.lastActive, uid)
 		}
 	}
+	win := c.rateLimitWindow
+	if win <= 0 {
+		win = defaultRateLimitWindow
+	}
+	for uid, stamps := range c.reqTimestamps {
+		var kept []time.Time
+		for _, ts := range stamps {
+			if now.Sub(ts) < win {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) == 0 {
+			delete(c.reqTimestamps, uid)
+		} else {
+			c.reqTimestamps[uid] = kept
+		}
+	}
+}
+
+func (c *Client) allowRequestLocked(userID int64, now time.Time) bool {
+	maxReqs := c.rateLimitMax
+	if maxReqs <= 0 {
+		maxReqs = defaultRateLimitMaxReqs
+	}
+	win := c.rateLimitWindow
+	if win <= 0 {
+		win = defaultRateLimitWindow
+	}
+	stamps := c.reqTimestamps[userID]
+	kept := stamps[:0]
+	for _, ts := range stamps {
+		if now.Sub(ts) < win {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= maxReqs {
+		c.reqTimestamps[userID] = kept
+		return false
+	}
+	kept = append(kept, now)
+	c.reqTimestamps[userID] = kept
+	return true
+}
+
+func (c *Client) evictOldestIfNeededLocked(keepUID int64) {
+	capUsers := c.maxTrackedUsers
+	if capUsers <= 0 {
+		capUsers = defaultMaxTrackedUsers
+	}
+	for len(c.history) > capUsers {
+		var oldestUID int64
+		var oldestTime time.Time
+		found := false
+		for uid := range c.history {
+			if uid == keepUID && len(c.history) > 1 {
+				continue
+			}
+			ts := c.lastActive[uid]
+			if !found || ts.Before(oldestTime) {
+				oldestUID = uid
+				oldestTime = ts
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+		delete(c.history, oldestUID)
+		delete(c.lastActive, oldestUID)
+		delete(c.reqTimestamps, oldestUID)
+	}
 }
 
 func (c *Client) Ask(userID int64, userMessage string) (string, error) {
@@ -134,6 +232,12 @@ func (c *Client) Ask(userID int64, userMessage string) (string, error) {
 	}
 
 	c.historyMu.Lock()
+	now := c.now()
+	c.pruneStaleLocked(now)
+	if !c.allowRequestLocked(userID, now) {
+		c.historyMu.Unlock()
+		return "", ErrRateLimited
+	}
 	userHistory := c.history[userID]
 
 	// Копируем историю в новый срез, чтобы избежать гонки backing array после Unlock
@@ -173,20 +277,25 @@ func (c *Client) Ask(userID int64, userMessage string) (string, error) {
 
 	// Сохраняем ответ модели в историю диалога пользователя
 	c.historyMu.Lock()
-	now := time.Now()
+	now = c.now()
 	c.pruneStaleLocked(now)
 	c.history[userID] = append(historyToSend, Content{
 		Role:  "model",
 		Parts: []Part{{Text: replyText}},
 	})
 	c.lastActive[userID] = now
+	c.evictOldestIfNeededLocked(userID)
 	c.historyMu.Unlock()
 
 	return replyText, nil
 }
 
 func (c *Client) doGenerate(apiKey, model string, contents []Content) (string, error) {
-	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", model)
+	base := c.endpointBase
+	if base == "" {
+		base = defaultEndpointBase
+	}
+	endpoint := fmt.Sprintf("%s/%s:generateContent", strings.TrimRight(base, "/"), model)
 
 	reqPayload := GenerateRequest{
 		SystemInstruction: SystemInstruction{

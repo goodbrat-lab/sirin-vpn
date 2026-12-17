@@ -466,12 +466,10 @@ func setupRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serverHo
 	runCmd("ip", "rule", "add", "fwmark", "0x1", "table", "100", "pref", "10100")
 	runCmd("ip", "rule", "add", "fwmark", "0x2", "table", "200", "pref", "10200")
 
-	// 6. Включить IPv4 forwarding в ядре и увеличить буферы UDP-сокетов для исключения дропов (4K видео / QUIC)
+	// 6. Включить IPv4 forwarding в ядре и увеличить максимальные буферы UDP-сокетов (без изменения rmem_default/wmem_default ради экономии RAM)
 	_ = os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0644)
 	_ = os.WriteFile("/proc/sys/net/core/rmem_max", []byte("4194304"), 0644)
-	_ = os.WriteFile("/proc/sys/net/core/rmem_default", []byte("2097152"), 0644)
 	_ = os.WriteFile("/proc/sys/net/core/wmem_max", []byte("4194304"), 0644)
-	_ = os.WriteFile("/proc/sys/net/core/wmem_default", []byte("2097152"), 0644)
 
 	// 7. Сборка split и локальных списков CIDR
 	splitCIDRs := buildSplitCidrs(cfg)
@@ -514,9 +512,14 @@ func setupRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serverHo
 	if err := applySplitTunnelNftables(tun.name, lanIface, mode, localCIDRs, splitCIDRs, portMode, tcpPorts, udpPorts, opsec, antidpi, forceVPN, psnProxy, splitDom, cfg.DeviceRules); err != nil {
 		log.Printf("[route] nftables ошибка: %v. Пробуем iptables fallback...", err)
 		setupIptables(tun.name, lanIface, opsec)
-	} else if wan.iface != "" {
-		// 8b. Аппаратный/программный nftables Flow Offload для прямого WAN/RuDirect трафика (AX3000T / AX3600)
-		applyFlowOffloadNftables(lanIface, wan.iface, tun.name)
+	} else {
+		if sd := activeSmartDNS.Load(); sd != nil {
+			sd.ClearNftKnown()
+		}
+		if wan.iface != "" {
+			// 8b. Аппаратный/программный nftables Flow Offload для прямого WAN/RuDirect трафика (AX3000T / AX3600)
+			applyFlowOffloadNftables(lanIface, wan.iface, tun.name)
+		}
 	}
 
 	// 9. Настройка Kill Switch (inet sirin_killswitch)
@@ -593,7 +596,8 @@ func evaluatePBRHealth(tunName string, curWan, prevWan wanInfo, table100Out, tab
 // (например, после переподключения PPPoE/DHCP WAN или перезагрузки fw4) и восстанавливает
 // только потерянные элементы атомарно (ip route replace / транзакция nft -f -), НЕ вызывая cleanupRouting
 // и не обрывая активные соединения LAN и туннеля.
-func reconcileRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serverHosts []string, prevWan wanInfo) (wanInfo, bool, error) {
+func reconcileRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serverHosts []string, prevWan wanInfo, forceHostUpdate ...bool) (wanInfo, bool, error) {
+	force := len(forceHostUpdate) > 0 && forceHostUpdate[0]
 	curWan := resolveEffectiveWan(cfg)
 	if curWan.iface == "" && curWan.gw == "" {
 		// Физический линк временно лежит (например, идёт переподключение PPPoE) — ничего не ломаем, ждём подъёма
@@ -611,7 +615,7 @@ func reconcileRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serv
 	}
 
 	h := evaluatePBRHealth(tun.name, curWan, prevWan, t100Out, t200Out, rulesOut, nftSirinOK, ksEnabled, nftKSOK)
-	if curWan == prevWan && h.allOK() {
+	if curWan == prevWan && h.allOK() && !force {
 		return curWan, false, nil
 	}
 
@@ -681,7 +685,7 @@ func reconcileRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serv
 		portMode = cfg.SplitTunnel.PortMode
 	}
 
-	if !h.nftSirinOK {
+	if !h.nftSirinOK || force {
 		splitCIDRs := buildSplitCidrs(cfg)
 		localCIDRs := buildLocalCidrs(serverHosts)
 		opsec := cfg.GetOpSecOptions()
@@ -699,10 +703,16 @@ func reconcileRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serv
 		cmd.Stdin = strings.NewReader(atomicRules)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			log.Printf("[route] Ошибка атомарного восстановления таблицы ip sirin: %v (%s)", err, strings.TrimSpace(string(out)))
+		} else if sd := activeSmartDNS.Load(); sd != nil {
+			sd.ClearNftKnown()
 		}
 	}
 
-	if ksEnabled && (!h.nftKSOK || curWan.iface != prevWan.iface) {
+	if curWan.iface != "" && (curWan.iface != prevWan.iface || !h.nftSirinOK) {
+		applyFlowOffloadNftables(lanIface, curWan.iface, tun.name)
+	}
+
+	if ksEnabled && (!h.nftKSOK || curWan.iface != prevWan.iface || force) {
 		var allowedDest []string
 		allowedDest = append(allowedDest, serverHosts...)
 		allowedDest = append(allowedDest, cfg.KillSwitchExceptions...)
@@ -786,7 +796,16 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 	}
 	b.WriteString("    }\n")
 
-	// Set direct_wan_cidrs (CDN загрузки игр PS5 dl.playstation.net — всегда напрямую через WAN 0x2)
+	// Set direct_wan_static (статические IPv4 для прямого выхода в WAN: AI Unlocker и др.)
+	if len(AIUnlockerDirectWANStaticCIDRs) > 0 {
+		b.WriteString("    set direct_wan_static {\n")
+		b.WriteString("        type ipv4_addr\n")
+		b.WriteString("        flags interval\n")
+		b.WriteString(fmt.Sprintf("        elements = { %s }\n", strings.Join(AIUnlockerDirectWANStaticCIDRs, ", ")))
+		b.WriteString("    }\n")
+	}
+
+	// Set direct_wan_cidrs (AI Unlocker *.nova-app.eu / *.nova.gratis, CDN загрузок PS5 dl.playstation.net — всегда напрямую через WAN 0x2)
 	b.WriteString("    set direct_wan_cidrs {\n")
 	b.WriteString("        type ipv4_addr\n")
 	b.WriteString("        flags interval, timeout\n")
@@ -803,15 +822,13 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 	}
 	b.WriteString("    }\n")
 
-	// Set split_domain_cidrs (динамическое наполнение через Split DNS для split_tunnel.domains)
-	if splitDomOpts.Enabled {
-		b.WriteString("    set split_domain_cidrs {\n")
-		b.WriteString("        type ipv4_addr\n")
-		b.WriteString("        flags interval, timeout\n")
-		b.WriteString("        timeout 1h\n")
-		b.WriteString("        gc-interval 5m\n")
-		b.WriteString("    }\n")
-	}
+	// Set split_domain_cidrs (всегда объявляется пустым, чтобы атомарные батчи nft -f - не падали при динамическом переключении)
+	b.WriteString("    set split_domain_cidrs {\n")
+	b.WriteString("        type ipv4_addr\n")
+	b.WriteString("        flags interval, timeout\n")
+	b.WriteString("        timeout 1h\n")
+	b.WriteString("        gc-interval 5m\n")
+	b.WriteString("    }\n")
 
 	// Set doh_resolvers (блокировка обхода локального DNS через браузерный DoH на 443)
 	if opsecOpts.BlockDoH {
@@ -822,17 +839,15 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 		b.WriteString("    }\n")
 	}
 
-	// Set antidpi_cidrs (для автоматического наполнения через dnsmasq nftset)
+	// Set antidpi_cidrs (всегда объявляется, чтобы атомарные батчи nft -f - не падали при динамическом переключении)
 	// timeout 5m + gc-interval 1m — элементы автоматически устаревают,
 	// это предотвращает накопление устаревших CDN-адресов YouTube/Discord.
-	if antidpiOpts.Enabled {
-		b.WriteString("    set antidpi_cidrs {\n")
-		b.WriteString("        type ipv4_addr\n")
-		b.WriteString("        flags interval, timeout\n")
-		b.WriteString("        timeout 5m\n")
-		b.WriteString("        gc-interval 1m\n")
-		b.WriteString("    }\n")
-	}
+	b.WriteString("    set antidpi_cidrs {\n")
+	b.WriteString("        type ipv4_addr\n")
+	b.WriteString("        flags interval, timeout\n")
+	b.WriteString("        timeout 5m\n")
+	b.WriteString("        gc-interval 1m\n")
+	b.WriteString("    }\n")
 
 	if forceVPNOpts.Enabled && len(forceVPNOpts.StaticCIDRs) > 0 {
 		b.WriteString("    set force_vpn_static {\n")
@@ -842,14 +857,13 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 		b.WriteString("    }\n")
 	}
 
-	if forceVPNOpts.Enabled && forceVPNOpts.HasDomains {
-		b.WriteString("    set force_vpn_cidrs {\n")
-		b.WriteString("        type ipv4_addr\n")
-		b.WriteString("        flags interval, timeout\n")
-		b.WriteString("        timeout 1h\n")
-		b.WriteString("        gc-interval 5m\n")
-		b.WriteString("    }\n")
-	}
+	// Set force_vpn_cidrs (всегда объявляется, чтобы динамические правила SmartDNS/Web UI и батчи nft -f - всегда применялись)
+	b.WriteString("    set force_vpn_cidrs {\n")
+	b.WriteString("        type ipv4_addr\n")
+	b.WriteString("        flags interval, timeout\n")
+	b.WriteString("        timeout 1h\n")
+	b.WriteString("        gc-interval 5m\n")
+	b.WriteString("    }\n")
 
 	// Set psn_proxy_cidrs (наполняется DNS-форвардером PSN-прокси)
 	if psnOpts.Enabled {
@@ -886,9 +900,10 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 	if hasDstnat {
 		b.WriteString("    chain dstnat {\n")
 		b.WriteString("        type nat hook prerouting priority dstnat; policy accept;\n")
-		if psnOpts.Enabled || antidpiOpts.Enabled {
-			b.WriteString(fmt.Sprintf("        iifname \"%s\" ip daddr @direct_wan_cidrs tcp dport { 80, 443 } return\n", lanIface))
+		if len(AIUnlockerDirectWANStaticCIDRs) > 0 {
+			b.WriteString(fmt.Sprintf("        iifname \"%s\" ip daddr @direct_wan_static return\n", lanIface))
 		}
+		b.WriteString(fmt.Sprintf("        iifname \"%s\" ip daddr @direct_wan_cidrs return\n", lanIface))
 		if psnOpts.Enabled {
 			// PSN-прокси имеет наивысший приоритет: раньше force_vpn и Anti-DPI
 			b.WriteString(fmt.Sprintf("        iifname \"%s\" ip daddr @psn_proxy_cidrs tcp dport { 80, 443 } redirect to :%d\n", lanIface, psnOpts.ListenPort))
@@ -914,24 +929,22 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 		b.WriteString("    }\n")
 	}
 
-	// Chain input (защита портов transparent proxy от внешних подключений из WAN)
-	if antidpiOpts.Enabled || psnOpts.Enabled {
-		b.WriteString("    chain input {\n")
-		b.WriteString("        type filter hook input priority 0; policy accept;\n")
-		var ports []int
-		if antidpiOpts.Enabled {
-			ports = append(ports, antidpiOpts.Port)
-		}
-		if psnOpts.Enabled {
-			ports = append(ports, psnOpts.ListenPort)
-		}
-		for _, p := range ports {
-			b.WriteString(fmt.Sprintf("        iifname \"%s\" tcp dport %d accept\n", lanIface, p))
-			b.WriteString(fmt.Sprintf("        iifname \"lo\" tcp dport %d accept\n", p))
-			b.WriteString(fmt.Sprintf("        tcp dport %d drop\n", p))
-		}
-		b.WriteString("    }\n")
+	// Chain input (защита встроенного Web UI :8090 и портов transparent proxy от внешних подключений из WAN)
+	b.WriteString("    chain input {\n")
+	b.WriteString("        type filter hook input priority 0; policy accept;\n")
+	ports := []int{DefaultWebUIPort}
+	if antidpiOpts.Enabled {
+		ports = append(ports, antidpiOpts.Port)
 	}
+	if psnOpts.Enabled {
+		ports = append(ports, psnOpts.ListenPort)
+	}
+	for _, p := range ports {
+		b.WriteString(fmt.Sprintf("        iifname \"%s\" tcp dport %d accept\n", lanIface, p))
+		b.WriteString(fmt.Sprintf("        iifname \"lo\" tcp dport %d accept\n", p))
+		b.WriteString(fmt.Sprintf("        tcp dport %d drop\n", p))
+	}
+	b.WriteString("    }\n")
 
 	// Chain prerouting (только для клиентов локальной сети lanIface!)
 	// Входящие пакеты из WAN/PPPoE не должны маркироваться, чтобы ответный трафик
@@ -954,7 +967,10 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 		}
 	}
 	b.WriteString("        ct status dnat meta mark set 0x00000002 return\n")
-	b.WriteString("        ip daddr @direct_wan_cidrs tcp dport { 80, 443 } meta mark set 0x00000002 return\n")
+	if len(AIUnlockerDirectWANStaticCIDRs) > 0 {
+		b.WriteString("        ip daddr @direct_wan_static meta mark set 0x00000002 return\n")
+	}
+	b.WriteString("        ip daddr @direct_wan_cidrs meta mark set 0x00000002 return\n")
 	if forceVPNOpts.Enabled && len(forceVPNOpts.StaticCIDRs) > 0 {
 		b.WriteString("        ip daddr @force_vpn_static meta mark set 0x00000001 return\n")
 	}
@@ -983,7 +999,10 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 	b.WriteString("        meta mark 0x00000002 return\n") // Protector VPN-сокета и прямой WAN-сокет уже имеют mark 0x2
 	b.WriteString("        meta mark 0x00000001 return\n") // Явный VPN-сокет (fallback) уже имеет mark 0x1
 	b.WriteString("        ip daddr @local_cidrs return\n")
-	b.WriteString("        ip daddr @direct_wan_cidrs tcp dport { 80, 443 } meta mark set 0x00000002 return\n")
+	if len(AIUnlockerDirectWANStaticCIDRs) > 0 {
+		b.WriteString("        ip daddr @direct_wan_static meta mark set 0x00000002 return\n")
+	}
+	b.WriteString("        ip daddr @direct_wan_cidrs meta mark set 0x00000002 return\n")
 	if forceVPNOpts.Enabled && len(forceVPNOpts.StaticCIDRs) > 0 {
 		b.WriteString("        ip daddr @force_vpn_static meta mark set 0x00000001 return\n")
 	}
@@ -1392,8 +1411,8 @@ func generateFlowOffloadRules(lanIface, wanIface, tunName string, hwOffload bool
 	}
 	b.WriteString("    }\n")
 	b.WriteString("    chain forward {\n")
-	b.WriteString("        type filter hook forward priority -5; policy accept;\n")
-	b.WriteString(fmt.Sprintf("        iifname \"%s\" oifname \"%s\" meta mark != 0x00000001 oifname != \"%s\" ip protocol { tcp, udp } flow add @ft\n", lanIface, wanIface, tunName))
+	b.WriteString("        type filter hook forward priority 15; policy accept;\n")
+	b.WriteString(fmt.Sprintf("        iifname \"%s\" oifname \"%s\" oifname != \"%s\" ct state established meta mark 0x00000002 ip protocol { tcp, udp } flow add @ft\n", lanIface, wanIface, tunName))
 	b.WriteString("    }\n")
 	b.WriteString("}\n")
 	return b.String()

@@ -241,12 +241,28 @@ object Params {
         }
     }
 
+    private const val DEAD_DROP_MAX_BYTES = 512 * 1024
+
+    private fun readBoundedText(input: java.io.InputStream, maxBytes: Int = DEAD_DROP_MAX_BYTES): String? {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     private fun openDeadDropConnection(rawUrl: String): java.net.HttpURLConnection? {
         if (!rawUrl.startsWith("https://", ignoreCase = true)) return null
         val url = java.net.URL(rawUrl)
-        val cm = appCtx?.getSystemService(android.net.ConnectivityManager::class.java)
+        val net = ApiClient.underlying()
         val conn = try {
-            cm?.activeNetwork?.openConnection(url) as? java.net.HttpURLConnection
+            net?.openConnection(url) as? java.net.HttpURLConnection
         } catch (_: Throwable) {
             null
         } ?: (url.openConnection() as? java.net.HttpURLConnection)
@@ -273,7 +289,7 @@ object Params {
                     val conn = openDeadDropConnection(apiUrl) ?: continue
                     try {
                         if (conn.responseCode == 200) {
-                            val text = conn.inputStream.bufferedReader().use { it.readText() }
+                            val text = conn.inputStream.use { readBoundedText(it) } ?: continue
                             val linkObj = JSONObject(text)
                             targetUrl = linkObj.optString("href", "")
                             if (targetUrl.isEmpty()) continue
@@ -287,7 +303,7 @@ object Params {
                 val directConn = openDeadDropConnection(targetUrl) ?: continue
                 try {
                     if (directConn.responseCode == 200) {
-                        val bodyStr = directConn.inputStream.bufferedReader().use { it.readText() }
+                        val bodyStr = directConn.inputStream.use { readBoundedText(it) } ?: continue
                         val json = JSONObject(bodyStr)
                         if (hasNodes(json)) {
                             TunnelLog.add("параметры: получены через Dead Drop ($u)")

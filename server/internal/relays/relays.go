@@ -355,23 +355,24 @@ func (s *Storage) saveAtomicLocked(list []Relay) error {
 		return fmt.Errorf("marshal relays: %w", err)
 	}
 
-	// Создаём резервную копию relays.json.bak.<ts> если файл уже существует
-	if _, err := os.Stat(s.path); err == nil {
-		bakPath := fmt.Sprintf("%s.bak.%d", s.path, time.Now().Unix())
-		if curData, readErr := os.ReadFile(s.path); readErr == nil {
-			_ = os.WriteFile(bakPath, curData, 0644)
-		}
+	// Сохраняем резервную копию предыдущей версии в единый файл relays.json.bak
+	if curData, readErr := os.ReadFile(s.path); readErr == nil {
+		bakPath := s.path + ".bak"
+		_ = os.WriteFile(bakPath, curData, 0600)
+		_ = os.Chmod(bakPath, 0600)
 	}
 
 	tmpPath := s.path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+	if err := os.WriteFile(tmpPath, data, 0600); err != nil {
 		return fmt.Errorf("write tmp %s: %w", tmpPath, err)
 	}
+	_ = os.Chmod(tmpPath, 0600)
 
 	if err := os.Rename(tmpPath, s.path); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("rename %s -> %s: %w", tmpPath, s.path, err)
 	}
+	_ = os.Chmod(s.path, 0600)
 
 	return nil
 }

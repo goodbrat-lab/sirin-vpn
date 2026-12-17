@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const DesktopVersion = "2.3.10"
+const DesktopVersion = "2.3.20"
 
 //go:embed sirin_pubkey.asc
 var sirinPubKeyASC []byte
@@ -240,13 +240,21 @@ func CheckDesktopUpdate(currentVer string) (*UpdateInfo, error) {
 		}
 	}
 
+	return selectDesktopUpdate(releases, currentVer), nil
+}
+
+// selectDesktopUpdate выбирает наиболее свежий релиз Desktop (строго по тегу desktop-v*).
+func selectDesktopUpdate(releases []ghRelease, currentVer string) *UpdateInfo {
 	if len(releases) == 0 {
 		return &UpdateInfo{
 			Available:      false,
 			CurrentVersion: currentVer,
 			LatestVersion:  currentVer,
-		}, nil
+		}
 	}
+
+	latestDesktopVer := currentVer
+	foundDesktopRelease := false
 
 	for _, rel := range releases {
 		if rel.Draft {
@@ -254,10 +262,16 @@ func CheckDesktopUpdate(currentVer string) (*UpdateInfo, error) {
 		}
 
 		tag := strings.TrimSpace(rel.TagName)
-		verClean := strings.TrimPrefix(tag, "v")
-		verClean = strings.TrimPrefix(verClean, "desktop-v")
+		if !strings.HasPrefix(tag, "desktop-v") {
+			continue
+		}
+		verClean := strings.TrimPrefix(tag, "desktop-v")
 		if idx := strings.Index(verClean, "-"); idx != -1 {
 			verClean = verClean[:idx]
+		}
+		if !foundDesktopRelease && verClean != "" {
+			latestDesktopVer = verClean
+			foundDesktopRelease = true
 		}
 
 		if !isNewerVersion(verClean, currentVer) {
@@ -291,29 +305,15 @@ func CheckDesktopUpdate(currentVer string) (*UpdateInfo, error) {
 				AssetSize:      chosenAsset.Size,
 				ReleaseNotes:   notes,
 				PublishedAt:    rel.PublishedAt.Format("02.01.2006"),
-			}, nil
-		}
-	}
-
-	// No newer update
-	latestVer := currentVer
-	if len(releases) > 0 {
-		t := releases[0].TagName
-		t = strings.TrimPrefix(t, "v")
-		t = strings.TrimPrefix(t, "desktop-v")
-		if idx := strings.Index(t, "-"); idx != -1 {
-			t = t[:idx]
-		}
-		if t != "" {
-			latestVer = t
+			}
 		}
 	}
 
 	return &UpdateInfo{
 		Available:      false,
 		CurrentVersion: currentVer,
-		LatestVersion:  latestVer,
-	}, nil
+		LatestVersion:  latestDesktopVer,
+	}
 }
 
 // ApplyDesktopUpdate скачивает бинарник, проверяет SHA-256 и запускает безопасную замену текущего исполняемого файла.

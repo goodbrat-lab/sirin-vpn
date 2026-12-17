@@ -514,3 +514,129 @@ func TestForwardSecrecyRekeyAndKeepalive(t *testing.T) {
 	}
 }
 
+func TestHandshakeRateLimitCapAndGlobalBucket(t *testing.T) {
+	staticPriv, _, _ := noise.GenerateKeyPair()
+	cfg := &config.Config{
+		ListenAddr:   "127.0.0.1:0",
+		TunIP:        "10.77.77.1",
+		AllowedUUIDs: []string{"test-uuid"},
+	}
+	srv, err := New(cfg, staticPriv)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Заполняем hsRate до потолка свежими записями
+	now := time.Now()
+	srv.hsRateMu.Lock()
+	for i := 0; i < maxHSRateEntries; i++ {
+		srv.hsRate[net.IPv4(10, byte(i>>16), byte(i>>8), byte(i)).String()] = now
+	}
+	srv.hsRateMu.Unlock()
+
+	// Новый неизвестный IP должен быть отклонён, а карта не должна расти выше maxHSRateEntries
+	if srv.allowHandshakeFrom("203.0.113.99") {
+		t.Fatal("expected new unknown IP to be rejected when hsRate is at hard cap")
+	}
+	srv.hsRateMu.Lock()
+	gotLen := len(srv.hsRate)
+	srv.hsRateMu.Unlock()
+	if gotLen != maxHSRateEntries {
+		t.Fatalf("hsRate grew past cap: got %d, want %d", gotLen, maxHSRateEntries)
+	}
+
+	// Просроченные записи (> 1 мин) очищаются и освобождают место
+	srv.hsRateMu.Lock()
+	srv.hsRate["10.0.0.0"] = now.Add(-2 * time.Minute)
+	srv.hsRateMu.Unlock()
+	if !srv.allowHandshakeFrom("203.0.113.99") {
+		t.Fatal("expected new IP to be allowed after expired entry was purged")
+	}
+
+	// Глобальный токен-бакет: допускает burst=100, затем режет
+	allowed := 0
+	for i := 0; i < 150; i++ {
+		if srv.allowGlobalHandshake() {
+			allowed++
+		}
+	}
+	if allowed < 99 || allowed > 105 {
+		t.Fatalf("expected ~100 global handshakes allowed in burst, got %d", allowed)
+	}
+}
+
+func TestMatchHandshakePrevalidation(t *testing.T) {
+	staticPriv, _, _ := noise.GenerateKeyPair()
+	cfg := &config.Config{
+		ListenAddr:   "127.0.0.1:0",
+		TunIP:        "10.77.77.1",
+		AllowedUUIDs: []string{"test-uuid"},
+	}
+	srv, _ := New(cfg, staticPriv)
+
+	// Слишком короткий пакет
+	if uuid, _, _ := srv.matchHandshakePacket(make([]byte, 77)); uuid != "" {
+		t.Fatalf("expected short packet rejected, got %q", uuid)
+	}
+	// Неверная версия RTP (V=1 вместо V=2)
+	badVer := make([]byte, 100)
+	badVer[0] = 0x40
+	if uuid, _, _ := srv.matchHandshakePacket(badVer); uuid != "" {
+		t.Fatalf("expected non-RTPv2 packet rejected, got %q", uuid)
+	}
+}
+
+func TestHandshakeSentExpiryAndNoAuthLockout(t *testing.T) {
+	staticPriv, _, _ := noise.GenerateKeyPair()
+	uuid := "lockout-test-uuid"
+	cfg := &config.Config{
+		ListenAddr:   "127.0.0.1:0",
+		TunIP:        "10.77.77.1",
+		AllowedUUIDs: []string{uuid},
+		SessionTTL:   120,
+	}
+	srv, err := New(cfg, staticPriv)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	now := time.Now()
+	// Добавляем 20 незавершённых сессий StateHandshakeSent на тот же UUID
+	srv.mu.Lock()
+	for i := 0; i < 20; i++ {
+		k := net.UDPAddr{IP: net.IPv4(198, 51, 100, byte(i+1)), Port: 10000 + i}
+		srv.sessions[k.String()] = &Session{
+			addr:       &k,
+			clientUUID: uuid,
+			state:      StateHandshakeSent,
+			createdAt:  now.Add(-20 * time.Second),
+			lastSeen:   now.Add(-20 * time.Second),
+		}
+	}
+	// Легитимная сессия того же UUID должна успешно зарезервировать IP (незавершённые не исчерпывают лимит)
+	legit := &Session{
+		clientUUID: uuid,
+		state:      StateHandshakeSent,
+		createdAt:  now,
+		lastSeen:   now,
+	}
+	srv.sessions["198.51.100.200:5555"] = legit
+	ip, err := srv.reserveTunIPLocked(legit)
+	srv.mu.Unlock()
+	if err != nil || ip == nil {
+		t.Fatalf("pending StateHandshakeSent sessions must not lock out auth: ip=%v err=%v", ip, err)
+	}
+	srv.commitTunIP("198.51.100.200:5555", ip, legit)
+	legit.SetState(StateAuthenticated)
+
+	// cleanupExpiredSessions должен вычистить 20 просроченных StateHandshakeSent (> 15s), но оставить legit
+	srv.cleanupExpiredSessions(now)
+	srv.mu.RLock()
+	remaining := len(srv.sessions)
+	_, legitExists := srv.sessions["198.51.100.200:5555"]
+	srv.mu.RUnlock()
+	if remaining != 1 || !legitExists {
+		t.Fatalf("expected only 1 authenticated session remaining after 15s handshake expiry, got %d (legit=%v)", remaining, legitExists)
+	}
+}
+

@@ -1,10 +1,13 @@
 package ru.guseynovia.sirin
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.mutableStateListOf
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.util.Collections
 import java.util.Date
 import java.util.Locale
 
@@ -63,6 +66,15 @@ object HashStore {
     private var appCtx: Context? = null
     private var loaded = false
 
+    private fun runOnMain(block: () -> Unit) {
+        val mainLooper = try { Looper.getMainLooper() } catch (_: Throwable) { null }
+        if (mainLooper == null || Looper.myLooper() === mainLooper) {
+            block()
+        } else {
+            Handler(mainLooper).post(block)
+        }
+    }
+
     /**
      * Поднимает пул. При первом запуске засевает его из Config.VK_HASHES.
      *
@@ -76,24 +88,32 @@ object HashStore {
         loaded = true
         appCtx = ctx.applicationContext
 
-        items.addAll(read())
-        primaryDion.value = try {
+        val initial = read().toMutableList()
+        val primary = try {
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(K_PRIMARY, false)
         } catch (e: Throwable) { false }
         // ЗАСЕВ ТОЛЬКО В ОТЛАДКЕ (56.4). Ссылки на звонки человек
         // заводит свои: чужие в его сборке — это чужой расход и чужая
         // капча. В отладочной сборке засев остаётся, иначе цепочку
         // нечем проверять с чистой установки.
-        if (items.isEmpty()) {
+        var seededCount = 0
+        if (initial.isEmpty()) {
             // seedHashes() своя у каждого типа сборки: в отладке отдаёт
             // список из Config, в релизе — пустой. Проверки
             // BuildConfig.DEBUG здесь БОЛЬШЕ НЕТ намеренно: она
             // оставляла ссылки внутри релизного APK, см. Seed.kt.
             val seeded = seedHashes().mapNotNull { normalize(it) }.distinct()
             if (seeded.isNotEmpty()) {
-                items.addAll(seeded.map { Entry(it) })
+                initial.addAll(seeded.map { Entry(it) })
+                seededCount = seeded.size
+            }
+        }
+        runOnMain {
+            items.addAll(initial)
+            primaryDion.value = primary
+            if (seededCount > 0) {
                 write()
-                TunnelLog.add("пул хешей засеян из настроек: ${seeded.size}")
+                TunnelLog.add("пул хешей засеян из настроек: $seededCount")
             }
         }
     }
@@ -109,7 +129,7 @@ object HashStore {
      * Ровно так же поступает движок: cache.state[hash] = hashCaptcha
      * живёт в памяти процесса и до перезапуска.
      */
-    private val captchaHold = HashSet<String>()
+    private val captchaHold: MutableSet<String> = Collections.synchronizedSet(HashSet())
 
     /**
      * Хеши для лестницы.
@@ -163,12 +183,16 @@ object HashStore {
             else "все ${parsed.size} уже в списке"
         }
 
-        items.addAll(fresh.map { Entry(it) })
-        write()
-        // ЕСТЬ КОМНАТА DION — ОНА И ОСНОВНОЙ ОБХОД (владелец 06.10): клиент
-        // добавил комнату, а подключение шло через VK. Переключить назад на
-        // VK можно тем же переключателем на экране.
-        if (fresh.any { isDion(it) } && !primaryDion.value) setPrimaryDion(true)
+        val addedEntries = fresh.map { Entry(it) }
+        val shouldSwitchToDion = fresh.any { isDion(it) } && !primaryDion.value
+        runOnMain {
+            items.addAll(addedEntries)
+            write()
+            // ЕСТЬ КОМНАТА DION — ОНА И ОСНОВНОЙ ОБХОД (владелец 06.10): клиент
+            // добавил комнату, а подключение шло через VK. Переключить назад на
+            // VK можно тем же переключателем на экране.
+            if (shouldSwitchToDion) setPrimaryDion(true)
+        }
         return if (fresh.size == parsed.size) "добавлено: ${fresh.size}"
         else "добавлено ${fresh.size}, пропущено дублей ${parsed.size - fresh.size}"
     }
@@ -202,7 +226,7 @@ object HashStore {
         // комнаты DION не переключался, а комнату добавляют как раз на этой
         // вкладке — замкнутый круг. Пока живой комнаты нет, движок всё
         // равно идёт через VK (effectivePrimaryDion), а человеку подсказка.
-        primaryDion.value = on
+        runOnMain { primaryDion.value = on }
         try {
             appCtx?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)?.edit()?.putBoolean(K_PRIMARY, on)?.apply()
         } catch (e: Throwable) { }
@@ -214,10 +238,12 @@ object HashStore {
     }
 
     fun remove(hash: String) {
-        items.removeAll { it.hash == hash }
-        // Удалили последнюю комнату при основном DION — возврат на VK.
-        if (primaryDion.value && items.none { isDion(it.hash) }) setPrimaryDion(false)
-        write()
+        runOnMain {
+            items.removeAll { it.hash == hash }
+            // Удалили последнюю комнату при основном DION — возврат на VK.
+            if (primaryDion.value && items.none { isDion(it.hash) }) setPrimaryDion(false)
+            write()
+        }
     }
 
     /**
@@ -232,20 +258,25 @@ object HashStore {
      */
     fun resetStatuses() {
         captchaHold.clear()
-        for (i in items.indices) {
-            items[i] = items[i].copy(status = ST_NEW, checkedAt = 0L)
+        runOnMain {
+            for (i in items.indices) {
+                items[i] = items[i].copy(status = ST_NEW, checkedAt = 0L)
+            }
+            write()
         }
-        write()
     }
 
     fun setStatus(hash: String, status: String) {
-        val i = items.indexOfFirst { it.hash == hash }
-        if (i < 0) return
         // Статус капчи сохраняем — человеку полезно видеть, чем кончилась
         // проверка, — но из пула хеш убираем только на эту сессию.
         if (status == ST_CAPTCHA) captchaHold.add(hash) else captchaHold.remove(hash)
-        items[i] = items[i].copy(status = status, checkedAt = System.currentTimeMillis())
-        write()
+        val now = System.currentTimeMillis()
+        runOnMain {
+            val i = items.indexOfFirst { it.hash == hash }
+            if (i < 0) return@runOnMain
+            items[i] = items[i].copy(status = status, checkedAt = now)
+            write()
+        }
     }
 
     fun checkedText(e: Entry): String =
@@ -308,7 +339,7 @@ object HashStore {
 
         // КОМНАТА DION: https://dion.vc/event/<slug>, dion.vc/event/<slug> или dion:<slug>.
         // Хранится с префиксом dion:, чтобы отличаться от хеша VK в общем пуле.
-        run {
+        if (!isExplicitVkLink(s)) {
             val low = s.lowercase()
             // Код комнаты вида abc-def-ghi: так DION печатает его в ссылке и
             // в приглашении. Клиент 06.10 не смог добавить комнату — ссылка

@@ -9,7 +9,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"sirin/server/internal/filelock"
 )
+
+const touchDiskWriteInterval = 10 * time.Minute
 
 // Storage обеспечивает потокобезопасную работу с базой клиентов.
 type Storage struct {
@@ -30,11 +34,15 @@ func NewStorage(path string) (*Storage, error) {
 		},
 	}
 
-	if err := s.loadOrCreate(); err != nil {
+	if err := s.withFileLock(s.loadOrCreate); err != nil {
 		return nil, fmt.Errorf("storage init: %w", err)
 	}
 
 	return s, nil
+}
+
+func (s *Storage) withFileLock(fn func() error) error {
+	return filelock.WithLock(s.path+".lock", fn)
 }
 
 // reloadIfChangedLocked перечитывает файл с диска только если изменился mtime или размер.
@@ -137,23 +145,27 @@ func (s *Storage) Get(key string) (*Client, bool) {
 func (s *Storage) Touch(key string, deviceIDs ...string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.reloadIfChangedLocked()
-
-	c, ok := s.data.Clients[key]
-	if !ok {
-		return fmt.Errorf("client %s not found", key)
-	}
-
-	now := time.Now().UTC()
-	c.LastSeen = &now
-
-	if len(deviceIDs) > 0 && deviceIDs[0] != "" {
-		if c.DeviceID == "" {
-			c.DeviceID = deviceIDs[0]
+	return s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
 		}
-	}
 
-	return s.saveLocked()
+		c, ok := s.data.Clients[key]
+		if !ok {
+			return fmt.Errorf("client %s not found", key)
+		}
+
+		now := time.Now().UTC()
+		c.LastSeen = &now
+
+		if len(deviceIDs) > 0 && deviceIDs[0] != "" {
+			if c.DeviceID == "" {
+				c.DeviceID = deviceIDs[0]
+			}
+		}
+
+		return s.saveLocked()
+	})
 }
 
 // maxTrackedDevices — потолок списка устройств, когда лимит не задан (защита от раздувания clients.json).
@@ -176,6 +188,7 @@ func deviceListLocked(c *Client) []string {
 // TouchDevice обновляет LastSeen и применяет лимит устройств («семейный ключ»).
 // Возвращает allowed=false, если устройство новое, а лимит MaxDevices уже исчерпан.
 // MaxDevices <= 0 — без ограничения (устройства лишь учитываются).
+// Запись LastSeen на диск троттлится (не чаще раза в 10 минут), если не привязано новое устройство.
 func (s *Storage) TouchDevice(key, deviceID string) (allowed bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -186,46 +199,68 @@ func (s *Storage) TouchDevice(key, deviceID string) (allowed bool, err error) {
 		return false, fmt.Errorf("client %s not found", key)
 	}
 
-	list := deviceListLocked(c)
-	allowed = true
-	changed := false
+	eval := func(c *Client) (isAllowed bool, newDevice bool, legacyMigrated bool, staleLastSeen bool, list []string) {
+		list = deviceListLocked(c)
+		isAllowed = true
+		legacyMigrated = len(list) != len(c.DeviceIDs)
 
-	if deviceID != "" {
-		known := false
-		for _, d := range list {
-			if d == deviceID {
-				known = true
-				break
+		if deviceID != "" {
+			known := false
+			for _, d := range list {
+				if d == deviceID {
+					known = true
+					break
+				}
+			}
+			if !known {
+				switch {
+				case c.MaxDevices > 0 && len(list) >= c.MaxDevices:
+					isAllowed = false
+				case c.MaxDevices <= 0 && len(list) >= maxTrackedDevices:
+					// без лимита: просто не расширяем список дальше
+				default:
+					list = append(list, deviceID)
+					newDevice = true
+				}
 			}
 		}
-		if !known {
-			switch {
-			case c.MaxDevices > 0 && len(list) >= c.MaxDevices:
-				allowed = false
-			case c.MaxDevices <= 0 && len(list) >= maxTrackedDevices:
-				// без лимита: просто не расширяем список дальше
-			default:
-				list = append(list, deviceID)
-				changed = true
-			}
+		if isAllowed {
+			staleLastSeen = c.LastSeen == nil || time.Since(*c.LastSeen) >= touchDiskWriteInterval
 		}
+		return isAllowed, newDevice, legacyMigrated, staleLastSeen, list
 	}
 
-	if allowed {
-		now := time.Now().UTC()
-		c.LastSeen = &now
-		changed = true
+	isAllowed, newDevice, legacyMigrated, staleLastSeen, _ := eval(c)
+	if !newDevice && !legacyMigrated && !staleLastSeen {
+		return isAllowed, nil
 	}
-	if changed {
+
+	err = s.withFileLock(func() error {
+		if loadErr := s.loadOrCreate(); loadErr != nil {
+			return loadErr
+		}
+		c, ok = s.data.Clients[key]
+		if !ok {
+			allowed = false
+			return fmt.Errorf("client %s not found", key)
+		}
+		var newDev, legMig, staleLS bool
+		var list []string
+		allowed, newDev, legMig, staleLS, list = eval(c)
+		if !newDev && !legMig && !staleLS {
+			return nil
+		}
+		if allowed && (staleLS || newDev || legMig) {
+			now := time.Now().UTC()
+			c.LastSeen = &now
+		}
 		c.DeviceIDs = list
 		if len(list) > 0 {
 			c.DeviceID = list[0]
 		}
-		if err := s.saveLocked(); err != nil {
-			return allowed, err
-		}
-	}
-	return allowed, nil
+		return s.saveLocked()
+	})
+	return allowed, err
 }
 
 // SetMaxDevices задаёт лимит устройств клиента (0 — без ограничения).
@@ -235,44 +270,50 @@ func (s *Storage) SetMaxDevices(key string, n int) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.reloadIfChangedLocked()
-
-	c, ok := s.data.Clients[key]
-	if !ok {
-		return fmt.Errorf("client %s not found", key)
-	}
-	c.MaxDevices = n
-	return s.saveLocked()
+	return s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
+		}
+		c, ok := s.data.Clients[key]
+		if !ok {
+			return fmt.Errorf("client %s not found", key)
+		}
+		c.MaxDevices = n
+		return s.saveLocked()
+	})
 }
 
 // UnbindDevice отвязывает устройство от ключа; пустой deviceID отвязывает все устройства.
 func (s *Storage) UnbindDevice(key, deviceID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.reloadIfChangedLocked()
-
-	c, ok := s.data.Clients[key]
-	if !ok {
-		return fmt.Errorf("client %s not found", key)
-	}
-	if deviceID == "" {
-		c.DeviceIDs = nil
-		c.DeviceID = ""
-		return s.saveLocked()
-	}
-	var kept []string
-	for _, d := range deviceListLocked(c) {
-		if d != deviceID {
-			kept = append(kept, d)
+	return s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
 		}
-	}
-	c.DeviceIDs = kept
-	if len(kept) > 0 {
-		c.DeviceID = kept[0]
-	} else {
-		c.DeviceID = ""
-	}
-	return s.saveLocked()
+		c, ok := s.data.Clients[key]
+		if !ok {
+			return fmt.Errorf("client %s not found", key)
+		}
+		if deviceID == "" {
+			c.DeviceIDs = nil
+			c.DeviceID = ""
+			return s.saveLocked()
+		}
+		var kept []string
+		for _, d := range deviceListLocked(c) {
+			if d != deviceID {
+				kept = append(kept, d)
+			}
+		}
+		c.DeviceIDs = kept
+		if len(kept) > 0 {
+			c.DeviceID = kept[0]
+		} else {
+			c.DeviceID = ""
+		}
+		return s.saveLocked()
+	})
 }
 
 // Add создаёт нового клиента с relay_id = 0.
@@ -282,84 +323,116 @@ func (s *Storage) Add(name string, daysValid int) (*Client, error) {
 
 // AddWithRelay создаёт нового клиента с указанным relay_id.
 func (s *Storage) AddWithRelay(name string, daysValid int, relayID int) (*Client, error) {
+	return s.AddWithOptions(name, daysValid, relayID, 0, "")
+}
+
+// AddWithOptions создаёт нового клиента со всеми параметрами за одну атомарную запись.
+func (s *Storage) AddWithOptions(name string, daysValid, relayID, maxDevices int, comment string) (*Client, error) {
+	if maxDevices < 0 {
+		maxDevices = 0
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.reloadIfChangedLocked()
+	var created *Client
+	err := s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
+		}
 
-	newUUID := uuid.New().String()
-	now := time.Now().UTC()
+		newUUID := uuid.New().String()
+		now := time.Now().UTC()
 
-	c := &Client{
-		UUID:      newUUID,
-		Name:      name,
-		CreatedAt: now,
-		Revoked:   false,
-		RelayID:   relayID,
-	}
+		c := &Client{
+			UUID:       newUUID,
+			Name:       name,
+			CreatedAt:  now,
+			Revoked:    false,
+			RelayID:    relayID,
+			MaxDevices: maxDevices,
+			Comment:    comment,
+		}
 
-	if daysValid > 0 {
-		exp := now.Add(time.Duration(daysValid) * 24 * time.Hour)
-		c.ExpiresAt = &exp
-	}
+		if daysValid > 0 {
+			exp := now.Add(time.Duration(daysValid) * 24 * time.Hour)
+			c.ExpiresAt = &exp
+		}
 
-	s.data.Clients[newUUID] = c
+		s.data.Clients[newUUID] = c
 
-	if err := s.saveLocked(); err != nil {
-		delete(s.data.Clients, newUUID)
-		return nil, err
-	}
+		if err := s.saveLocked(); err != nil {
+			delete(s.data.Clients, newUUID)
+			return err
+		}
 
-	clone := *c
-	return &clone, nil
+		clone := *c
+		created = &clone
+		return nil
+	})
+	return created, err
 }
 
 // SetRelayID изменяет relay_id клиента и сохраняет на диск.
 func (s *Storage) SetRelayID(key string, relayID int) (*Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.reloadIfChangedLocked()
+	var updated *Client
+	err := s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
+		}
 
-	c, ok := s.data.Clients[key]
-	if !ok {
-		return nil, fmt.Errorf("client %s not found", key)
-	}
+		c, ok := s.data.Clients[key]
+		if !ok {
+			return fmt.Errorf("client %s not found", key)
+		}
 
-	c.RelayID = relayID
-	if err := s.saveLocked(); err != nil {
-		return nil, err
-	}
+		c.RelayID = relayID
+		if err := s.saveLocked(); err != nil {
+			return err
+		}
 
-	clone := *c
-	return &clone, nil
+		clone := *c
+		updated = &clone
+		return nil
+	})
+	return updated, err
 }
 
 // Revoke отзывает клиента.
 func (s *Storage) Revoke(key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.reloadIfChangedLocked()
+	return s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
+		}
 
-	c, ok := s.data.Clients[key]
-	if !ok {
-		return fmt.Errorf("client %s not found", key)
-	}
+		c, ok := s.data.Clients[key]
+		if !ok {
+			return fmt.Errorf("client %s not found", key)
+		}
 
-	c.Revoked = true
-	return s.saveLocked()
+		c.Revoked = true
+		return s.saveLocked()
+	})
 }
 
 // Delete удаляет клиента.
 func (s *Storage) Delete(key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.reloadIfChangedLocked()
+	return s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
+		}
 
-	if _, ok := s.data.Clients[key]; !ok {
-		return fmt.Errorf("client %s not found", key)
-	}
+		if _, ok := s.data.Clients[key]; !ok {
+			return fmt.Errorf("client %s not found", key)
+		}
 
-	delete(s.data.Clients, key)
-	return s.saveLocked()
+		delete(s.data.Clients, key)
+		return s.saveLocked()
+	})
 }
 
 // List возвращает список всех клиентов.

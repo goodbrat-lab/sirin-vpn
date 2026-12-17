@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -131,6 +132,9 @@ func xhttpBrowserHeadersForOS(goos string) (userAgent, secPlatform, secMobile st
 // ("stream-one" по умолчанию или "packet-up" для CDN/TurboFlare)
 // и передаёт заголовок VLESS, возвращая net.Conn для прозрачной передачи данных.
 func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConfig) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.EqualFold(strings.TrimSpace(cfg.Mode), "packet-up") {
 		return dialXHTTPPacketUp(ctx, uuid, target, cfg)
 	}
@@ -166,8 +170,12 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 
 	pr, pw := io.Pipe()
 
-	req, err := buildXHTTPRequest(ctx, cfg, pr)
+	// Отдельный контекст жизни HTTP/2-стрима: отмена dial ctx (например raceCtx после победы в гонке)
+	// обрывает только начальный RoundTrip, но не убивает уже установленный XHTTP-туннель.
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	req, err := buildXHTTPRequest(streamCtx, cfg, pr)
 	if err != nil {
+		streamCancel()
 		_ = pr.Close()
 		_ = pw.Close()
 		_ = cc.Close()
@@ -176,6 +184,7 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 	}
 	req.Header.Set("X-Accel-Buffering", "no")
 
+	stopCancel := context.AfterFunc(ctx, streamCancel)
 	hdrDone := make(chan error, 1)
 	go func() {
 		_, werr := pw.Write(hdr)
@@ -183,7 +192,16 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 	}()
 
 	resp, err := cc.RoundTrip(req)
+	if !stopCancel() && err == nil && streamCtx.Err() != nil {
+		_ = resp.Body.Close()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else {
+			err = streamCtx.Err()
+		}
+	}
 	if err != nil {
+		streamCancel()
 		_ = pr.Close()
 		_ = pw.Close()
 		_ = cc.Close()
@@ -192,6 +210,7 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		streamCancel()
 		_ = resp.Body.Close()
 		_ = pr.Close()
 		_ = pw.Close()
@@ -201,14 +220,176 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 	}
 
 	xc := &XHTTPConn{
-		uConn:    conn,
-		h2Conn:   cc,
-		pr:       pr,
-		pw:       pw,
-		respBody: resp.Body,
-		hdrDone:  hdrDone,
+		uConn:        conn,
+		h2Conn:       cc,
+		pr:           pr,
+		pw:           pw,
+		respBody:     resp.Body,
+		hdrDone:      hdrDone,
+		streamCancel: streamCancel,
 	}
 	return xc, nil
+}
+
+type streamReadResult struct {
+	data []byte
+	err  error
+}
+
+// streamDeadlineReader обеспечивает безопасный per-stream SetReadDeadline поверх HTTP/2 resp.Body
+// без вызова SetReadDeadline на разделяемом uConn (что иначе роняет readLoop http2.ClientConn).
+type streamDeadlineReader struct {
+	src io.ReadCloser
+
+	dlMu     sync.Mutex
+	started  bool
+	closed   bool
+	ch       chan streamReadResult
+	done     chan struct{}
+	deadline time.Time
+	dlNotify chan struct{}
+
+	rmu sync.Mutex
+	buf []byte
+	err error
+}
+
+func (r *streamDeadlineReader) ensureStarted() (chan streamReadResult, chan struct{}, bool) {
+	r.dlMu.Lock()
+	defer r.dlMu.Unlock()
+	if r.closed {
+		return nil, nil, false
+	}
+	if !r.started {
+		r.started = true
+		r.ch = make(chan streamReadResult, 4)
+		r.done = make(chan struct{})
+		src, ch, done := r.src, r.ch, r.done
+		go func() {
+			defer close(ch)
+			for {
+				tmp := make([]byte, 16*1024)
+				n, err := src.Read(tmp)
+				if n > 0 {
+					select {
+					case ch <- streamReadResult{data: tmp[:n]}:
+					case <-done:
+						return
+					}
+				}
+				if err != nil {
+					select {
+					case ch <- streamReadResult{err: err}:
+					case <-done:
+					}
+					return
+				}
+			}
+		}()
+	}
+	return r.ch, r.done, true
+}
+
+func (r *streamDeadlineReader) SetReadDeadline(t time.Time) {
+	r.dlMu.Lock()
+	r.deadline = t
+	if r.dlNotify != nil {
+		close(r.dlNotify)
+		r.dlNotify = nil
+	}
+	r.dlMu.Unlock()
+}
+
+func (r *streamDeadlineReader) Close() {
+	r.dlMu.Lock()
+	if r.closed {
+		r.dlMu.Unlock()
+		return
+	}
+	r.closed = true
+	if r.done != nil {
+		close(r.done)
+	}
+	r.dlMu.Unlock()
+}
+
+func (r *streamDeadlineReader) Read(b []byte) (int, error) {
+	ch, done, ok := r.ensureStarted()
+	if !ok {
+		return 0, net.ErrClosed
+	}
+
+	r.rmu.Lock()
+	defer r.rmu.Unlock()
+
+	for {
+		if len(r.buf) > 0 {
+			n := copy(b, r.buf)
+			r.buf = r.buf[n:]
+			return n, nil
+		}
+		if r.err != nil {
+			return 0, r.err
+		}
+
+		r.dlMu.Lock()
+		if r.closed {
+			r.dlMu.Unlock()
+			return 0, net.ErrClosed
+		}
+		dl := r.deadline
+		if r.dlNotify == nil {
+			r.dlNotify = make(chan struct{})
+		}
+		notify := r.dlNotify
+		r.dlMu.Unlock()
+
+		if !dl.IsZero() {
+			wait := time.Until(dl)
+			if wait <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case res, chOK := <-ch:
+				timer.Stop()
+				if !chOK {
+					r.err = io.EOF
+					return 0, io.EOF
+				}
+				if len(res.data) > 0 {
+					r.buf = res.data
+				}
+				if res.err != nil {
+					r.err = res.err
+				}
+			case <-timer.C:
+				return 0, os.ErrDeadlineExceeded
+			case <-notify:
+				timer.Stop()
+			case <-done:
+				timer.Stop()
+				return 0, net.ErrClosed
+			}
+		} else {
+			select {
+			case res, chOK := <-ch:
+				if !chOK {
+					r.err = io.EOF
+					return 0, io.EOF
+				}
+				if len(res.data) > 0 {
+					r.buf = res.data
+				}
+				if res.err != nil {
+					r.err = res.err
+				}
+			case <-notify:
+			case <-done:
+				return 0, net.ErrClosed
+			}
+		}
+	}
 }
 
 // XHTTPConn реализует интерфейс net.Conn поверх HTTP/2 потока XHTTP.
@@ -220,6 +401,8 @@ type XHTTPConn struct {
 	respBody     io.ReadCloser
 	hdrDone      <-chan error
 	hdrWaited    bool
+	streamCancel context.CancelFunc
+	sr           *streamDeadlineReader
 	wmu          sync.Mutex
 	rmu          sync.Mutex
 	closeMu      sync.Mutex
@@ -227,18 +410,31 @@ type XHTTPConn struct {
 	closed       bool
 }
 
+func (c *XHTTPConn) reader() *streamDeadlineReader {
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+	if c.sr == nil {
+		c.sr = &streamDeadlineReader{src: c.respBody}
+		if c.closed {
+			c.sr.Close()
+		}
+	}
+	return c.sr
+}
+
 func (c *XHTTPConn) Read(b []byte) (int, error) {
+	rd := c.reader()
 	c.rmu.Lock()
 	if !c.responseRead {
 		var respHeader [2]byte
-		if _, err := io.ReadFull(c.respBody, respHeader[:]); err != nil {
+		if _, err := io.ReadFull(rd, respHeader[:]); err != nil {
 			c.rmu.Unlock()
 			return 0, fmt.Errorf("read vless response header: %w", err)
 		}
 		addonLen := int(respHeader[1])
 		if addonLen > 0 {
 			addonBuf := make([]byte, addonLen)
-			if _, err := io.ReadFull(c.respBody, addonBuf); err != nil {
+			if _, err := io.ReadFull(rd, addonBuf); err != nil {
 				c.rmu.Unlock()
 				return 0, fmt.Errorf("read vless response addon: %w", err)
 			}
@@ -247,7 +443,7 @@ func (c *XHTTPConn) Read(b []byte) (int, error) {
 	}
 	c.rmu.Unlock()
 
-	return c.respBody.Read(b)
+	return rd.Read(b)
 }
 
 func (c *XHTTPConn) Write(b []byte) (int, error) {
@@ -264,11 +460,21 @@ func (c *XHTTPConn) Write(b []byte) (int, error) {
 
 func (c *XHTTPConn) Close() error {
 	c.closeMu.Lock()
-	defer c.closeMu.Unlock()
 	if c.closed {
+		c.closeMu.Unlock()
 		return nil
 	}
 	c.closed = true
+	sr := c.sr
+	streamCancel := c.streamCancel
+	c.closeMu.Unlock()
+
+	if streamCancel != nil {
+		streamCancel()
+	}
+	if sr != nil {
+		sr.Close()
+	}
 	if c.pr != nil {
 		_ = c.pr.Close()
 	}
@@ -296,15 +502,18 @@ func (c *XHTTPConn) RemoteAddr() net.Addr {
 }
 
 func (c *XHTTPConn) SetDeadline(t time.Time) error {
-	return c.uConn.SetDeadline(t)
+	return c.SetReadDeadline(t)
 }
 
 func (c *XHTTPConn) SetReadDeadline(t time.Time) error {
-	return c.uConn.SetReadDeadline(t)
+	c.reader().SetReadDeadline(t)
+	return nil
 }
 
 func (c *XHTTPConn) SetWriteDeadline(t time.Time) error {
-	return c.uConn.SetWriteDeadline(t)
+	// Намеренно не выставляем дедлайн на uConn: его разделяет http2.ClientConn,
+	// и i/o timeout на uConn необратимо закрывает весь HTTP/2 транспорт.
+	return nil
 }
 
 // normalizedPacketUpLimits возвращает безопасные лимиты режима packet-up для CDN / TurboFlare.
@@ -361,8 +570,10 @@ func dialXHTTPPacketUp(ctx context.Context, uuid [16]byte, target string, cfg *X
 	}
 
 	sessionID := randomSessionIDHex()
-	baseReq, err := buildXHTTPRequest(ctx, cfg, nil)
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	baseReq, err := buildXHTTPRequest(streamCtx, cfg, nil)
 	if err != nil {
+		streamCancel()
 		_ = cc.Close()
 		_ = conn.Close()
 		return nil, err
@@ -371,8 +582,9 @@ func dialXHTTPPacketUp(ctx context.Context, uuid [16]byte, target string, cfg *X
 	hostHeader := baseReq.Host
 
 	// 1. Download-стрим: GET <path>/<sessionID>
-	getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/"+sessionID, nil)
+	getReq, err := http.NewRequestWithContext(streamCtx, http.MethodGet, baseURL+"/"+sessionID, nil)
 	if err != nil {
+		streamCancel()
 		_ = cc.Close()
 		_ = conn.Close()
 		return nil, err
@@ -381,13 +593,24 @@ func dialXHTTPPacketUp(ctx context.Context, uuid [16]byte, target string, cfg *X
 	getReq.Header = baseReq.Header.Clone()
 	getReq.Header.Del("Content-Type")
 
+	stopCancel := context.AfterFunc(ctx, streamCancel)
 	resp, err := cc.RoundTrip(getReq)
+	if !stopCancel() && err == nil && streamCtx.Err() != nil {
+		_ = resp.Body.Close()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else {
+			err = streamCtx.Err()
+		}
+	}
 	if err != nil {
+		streamCancel()
 		_ = cc.Close()
 		_ = conn.Close()
 		return nil, fmt.Errorf("xhttp packet-up GET: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		streamCancel()
 		_ = resp.Body.Close()
 		_ = cc.Close()
 		_ = conn.Close()
@@ -399,6 +622,8 @@ func dialXHTTPPacketUp(ctx context.Context, uuid [16]byte, target string, cfg *X
 		uConn:        conn,
 		h2Conn:       cc,
 		respBody:     resp.Body,
+		streamCtx:    streamCtx,
+		streamCancel: streamCancel,
 		baseURL:      baseURL + "/" + sessionID,
 		hostHeader:   hostHeader,
 		baseHeaders:  baseReq.Header.Clone(),
@@ -420,6 +645,10 @@ type XHTTPPacketUpConn struct {
 	uConn        net.Conn
 	h2Conn       *http2.ClientConn
 	respBody     io.ReadCloser
+	streamCtx    context.Context
+	streamCancel context.CancelFunc
+	srMu         sync.Mutex
+	sr           *streamDeadlineReader
 	baseURL      string
 	hostHeader   string
 	baseHeaders  http.Header
@@ -435,29 +664,46 @@ type XHTTPPacketUpConn struct {
 	closed      atomic.Bool
 }
 
+func (c *XHTTPPacketUpConn) reader() *streamDeadlineReader {
+	c.srMu.Lock()
+	defer c.srMu.Unlock()
+	if c.sr == nil {
+		c.sr = &streamDeadlineReader{src: c.respBody}
+		if c.closed.Load() {
+			c.sr.Close()
+		}
+	}
+	return c.sr
+}
+
 func (c *XHTTPPacketUpConn) Read(b []byte) (int, error) {
+	rd := c.reader()
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
 
 	if !c.hdrStripped {
 		var hdr [2]byte
-		if _, err := io.ReadFull(c.respBody, hdr[:]); err != nil {
+		if _, err := io.ReadFull(rd, hdr[:]); err != nil {
 			return 0, err
 		}
 		addonLen := int(hdr[1])
 		if addonLen > 0 {
-			if _, err := io.CopyN(io.Discard, c.respBody, int64(addonLen)); err != nil {
+			if _, err := io.CopyN(io.Discard, rd, int64(addonLen)); err != nil {
 				return 0, err
 			}
 		}
 		c.hdrStripped = true
 	}
-	return c.respBody.Read(b)
+	return rd.Read(b)
 }
 
 func (c *XHTTPPacketUpConn) Write(p []byte) (int, error) {
 	if c.closed.Load() {
 		return 0, io.ErrClosedPipe
+	}
+	reqCtx := c.streamCtx
+	if reqCtx == nil {
+		reqCtx = context.Background()
 	}
 	totalWritten := 0
 	for len(p) > 0 {
@@ -480,7 +726,7 @@ func (c *XHTTPPacketUpConn) Write(p []byte) (int, error) {
 		c.lastPostMu.Unlock()
 
 		postURL := fmt.Sprintf("%s/%d", c.baseURL, seq)
-		req, err := http.NewRequest(http.MethodPost, postURL, bytes.NewReader(chunk))
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, postURL, bytes.NewReader(chunk))
 		if err != nil {
 			<-c.sem
 			return totalWritten, err
@@ -510,6 +756,15 @@ func (c *XHTTPPacketUpConn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
+	if c.streamCancel != nil {
+		c.streamCancel()
+	}
+	c.srMu.Lock()
+	sr := c.sr
+	c.srMu.Unlock()
+	if sr != nil {
+		sr.Close()
+	}
 	if c.respBody != nil {
 		_ = c.respBody.Close()
 	}
@@ -522,8 +777,13 @@ func (c *XHTTPPacketUpConn) Close() error {
 	return nil
 }
 
-func (c *XHTTPPacketUpConn) LocalAddr() net.Addr                { return c.uConn.LocalAddr() }
-func (c *XHTTPPacketUpConn) RemoteAddr() net.Addr               { return c.uConn.RemoteAddr() }
-func (c *XHTTPPacketUpConn) SetDeadline(t time.Time) error      { return c.uConn.SetDeadline(t) }
-func (c *XHTTPPacketUpConn) SetReadDeadline(t time.Time) error  { return c.uConn.SetReadDeadline(t) }
-func (c *XHTTPPacketUpConn) SetWriteDeadline(t time.Time) error { return c.uConn.SetWriteDeadline(t) }
+func (c *XHTTPPacketUpConn) LocalAddr() net.Addr  { return c.uConn.LocalAddr() }
+func (c *XHTTPPacketUpConn) RemoteAddr() net.Addr { return c.uConn.RemoteAddr() }
+func (c *XHTTPPacketUpConn) SetDeadline(t time.Time) error {
+	return c.SetReadDeadline(t)
+}
+func (c *XHTTPPacketUpConn) SetReadDeadline(t time.Time) error {
+	c.reader().SetReadDeadline(t)
+	return nil
+}
+func (c *XHTTPPacketUpConn) SetWriteDeadline(t time.Time) error { return nil }

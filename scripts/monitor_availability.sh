@@ -72,14 +72,15 @@ resolve_opts=()
 if [ -n "$VPN_HOST" ]; then
     resolve_opts=(--resolve "${API_DOMAIN}:443:${VPN_HOST}")
 fi
-http_check=$(curl -s "${resolve_opts[@]}" -o /dev/null -w "%{http_code}:%{time_total}" -m "$TIMEOUT_SEC" "$VPN_HEALTH_URL" 2>/dev/null || echo "000:0")
-h_code=$(echo "$http_check" | cut -d':' -f1)
-h_time=$(echo "$http_check" | cut -d':' -f2)
+http_check=$(curl -s "${resolve_opts[@]}" -o /dev/null -w "%{http_code}:%{time_total}" -m "$TIMEOUT_SEC" "$VPN_HEALTH_URL" 2>/dev/null) || true
+[ -z "$http_check" ] && http_check="000:0"
+h_code=$(echo "$http_check" | head -n 1 | cut -d':' -f1)
+h_time=$(echo "$http_check" | head -n 1 | cut -d':' -f2)
 
 if [ "$h_code" = "200" ]; then
     vpn_ok=1
     vpn_code="200"
-    vpn_latency_ms=$(awk "BEGIN {print int($h_time * 1000)}")
+    vpn_latency_ms=$(awk -v t="${h_time:-0}" 'BEGIN { print int(t * 1000) }')
 else
     # Fallback: прямой TCP connect на рабочий порт 443
     t_start=$(date +%s%3N)
@@ -123,10 +124,11 @@ fi
 # 2. Проверка API эндпоинта (HTTP GET /health)
 # ------------------------------------------------------------------------------
 api_ok=0
-api_check=$(curl -s -o /dev/null -w "%{http_code}:%{time_total}" -m "$TIMEOUT_SEC" "$API_URL" 2>/dev/null || echo "000:0")
-api_code=$(echo "$api_check" | cut -d':' -f1)
-api_time=$(echo "$api_check" | cut -d':' -f2)
-api_latency_ms=$(awk "BEGIN {print int($api_time * 1000)}")
+api_check=$(curl -s -o /dev/null -w "%{http_code}:%{time_total}" -m "$TIMEOUT_SEC" "$API_URL" 2>/dev/null) || true
+[ -z "$api_check" ] && api_check="000:0"
+api_code=$(echo "$api_check" | head -n 1 | cut -d':' -f1)
+api_time=$(echo "$api_check" | head -n 1 | cut -d':' -f2)
+api_latency_ms=$(awk -v t="${api_time:-0}" 'BEGIN { print int(t * 1000) }')
 
 if [ "$api_code" = "200" ]; then
     api_ok=1

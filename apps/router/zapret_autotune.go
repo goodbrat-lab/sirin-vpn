@@ -14,9 +14,12 @@ import (
 )
 
 const (
-	zapretProfileTTL     = 6 * time.Hour
-	zapretProbeTimeout   = 1200 * time.Millisecond
-	zapretRetuneInterval = 6 * time.Hour
+	zapretProfileTTL      = 6 * time.Hour
+	zapretProbeTimeout    = 1200 * time.Millisecond
+	zapretRetuneInterval  = 6 * time.Hour
+	zapretWanRetryDelay   = 2 * time.Minute
+	zapretBootWanWaitMax  = 20 * time.Second
+	zapretBootWanWaitStep = 3 * time.Second
 )
 
 var zapretProfilePath = "/etc/sirin/zapret_profile.json"
@@ -92,9 +95,35 @@ func loadZapretProfileFromDisk() *ZapretProviderProfile {
 	return &p
 }
 
+func zapretProfilesEquivalent(a, b *ZapretProviderProfile) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Strategy != b.Strategy || a.YouTubeOK != b.YouTubeOK || a.DiscordOK != b.DiscordOK {
+		return false
+	}
+	if len(a.Services) != len(b.Services) {
+		return false
+	}
+	for k, va := range a.Services {
+		vb, ok := b.Services[k]
+		if !ok || va.Strategy != vb.Strategy || va.OK != vb.OK {
+			return false
+		}
+	}
+	return true
+}
+
 func saveZapretProfileToDisk(p *ZapretProviderProfile) {
 	if p == nil {
 		return
+	}
+	// Не изнашиваем NAND flash, если профиль провайдера не изменился
+	if existingRaw, err := os.ReadFile(zapretProfilePath); err == nil {
+		var existing ZapretProviderProfile
+		if json.Unmarshal(existingRaw, &existing) == nil && zapretProfilesEquivalent(&existing, p) {
+			return
+		}
 	}
 	_ = os.MkdirAll(filepath.Dir(zapretProfilePath), 0755)
 	data, err := json.MarshalIndent(p, "", "  ")
@@ -104,6 +133,8 @@ func saveZapretProfileToDisk(p *ZapretProviderProfile) {
 	tmp := zapretProfilePath + ".tmp"
 	if err := os.WriteFile(tmp, data, 0644); err == nil {
 		_ = os.Rename(tmp, zapretProfilePath)
+	} else {
+		_ = os.Remove(tmp)
 	}
 }
 
@@ -221,31 +252,96 @@ func selectPerServiceStrategies(ctx context.Context, targets map[string][2]strin
 	}
 }
 
+func waitForWanDNSReady(ctx context.Context, maxWait time.Duration) bool {
+	deadline := time.Now().Add(maxWait)
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		qCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		ready := lookupHostViaWanDNS(qCtx, "ya.ru", "77.88.8.8:53") != "" ||
+			lookupHostViaWanDNS(qCtx, "www.youtube.com", "1.1.1.1:53") != ""
+		cancel()
+		if ready {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(zapretBootWanWaitStep):
+		}
+	}
+}
+
 // RunZapretAutoTuneLoop при старте применяет сохранённый профиль провайдера (если свежий < 6ч)
 // или запускает фоновый персональный автоподбор стратегий Zapret 2 по сервисам через WAN (SO_MARK = 0x2).
 func RunZapretAutoTuneLoop(ctx context.Context, splitPos int) {
+	needQuickRetry := false
 	if cached := loadZapretProfileFromDisk(); cached != nil && len(cached.Services) > 0 {
 		applyZapretProfile(cached)
 		log.Printf("[zapret-autotune] Загружен персональный профиль провайдера: overall=%s (YT=%v, DC=%v, IG=%v, RT=%v)",
 			cached.Strategy, cached.Services["youtube"].Strategy, cached.Services["discord"].Strategy,
 			cached.Services["instagram"].Strategy, cached.Services["rutracker"].Strategy)
 	} else {
-		runOneZapretAutoTune(ctx, splitPos)
+		wanReady := waitForWanDNSReady(ctx, zapretBootWanWaitMax)
+		if ctx.Err() != nil {
+			return
+		}
+		if !runOneZapretAutoTune(ctx, splitPos, wanReady) {
+			needQuickRetry = true
+		}
 	}
 
 	ticker := time.NewTicker(zapretRetuneInterval)
 	defer ticker.Stop()
+
+	var retryCh <-chan time.Time
+	var retryTimer *time.Timer
+	scheduleRetry := func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+		retryTimer = time.NewTimer(zapretWanRetryDelay)
+		retryCh = retryTimer.C
+	}
+	if needQuickRetry {
+		scheduleRetry()
+	}
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-retryCh:
+			retryCh = nil
+			wanReady := waitForWanDNSReady(ctx, 10*time.Second)
+			if ctx.Err() != nil {
+				return
+			}
+			if !runOneZapretAutoTune(ctx, splitPos, wanReady) {
+				scheduleRetry()
+			}
 		case <-ticker.C:
-			runOneZapretAutoTune(ctx, splitPos)
+			wanReady := waitForWanDNSReady(ctx, 10*time.Second)
+			if ctx.Err() != nil {
+				return
+			}
+			if !runOneZapretAutoTune(ctx, splitPos, wanReady) {
+				scheduleRetry()
+			}
 		}
 	}
 }
 
-func runOneZapretAutoTune(ctx context.Context, splitPos int) {
+func runOneZapretAutoTune(ctx context.Context, splitPos int, wanReady bool) bool {
 	log.Printf("[zapret-autotune] Запуск персонального автоподбора Zapret 2 по сервисам (YouTube/Discord/Instagram/Rutracker)...")
 	wanDialer := &net.Dialer{
 		Timeout: zapretProbeTimeout,
@@ -275,11 +371,28 @@ func runOneZapretAutoTune(ctx context.Context, splitPos int) {
 		"rutracker": {resolveHost("rutracker.org"), "rutracker.org"},
 	}
 
+	resolvedTargets := 0
+	for _, pair := range targets {
+		if pair[0] != "" {
+			resolvedTargets++
+		}
+	}
+	if resolvedTargets == 0 {
+		log.Printf("[zapret-autotune] WAN/DNS ещё не готов (0/%d целей разрешено) — пропускаем сохранение vpn-only, повтор через %v",
+			len(targets), zapretWanRetryDelay)
+		return false
+	}
+
 	probe := func(pCtx context.Context, targetAddr, sni string, strat zapret.StrategyID) (time.Duration, bool) {
 		return zapret.GlobalEngine.ProbeStrategy(pCtx, wanDialer.DialContext, targetAddr, sni, strat, splitPos, zapretProbeTimeout)
 	}
 
 	profile := selectPerServiceStrategies(ctx, targets, probe)
+	if !wanReady && profile.Strategy == "vpn-only" {
+		log.Printf("[zapret-autotune] Все пробы не удались до подтверждения готовности WAN — не сохраняем vpn-only на flash, повтор через %v",
+			zapretWanRetryDelay)
+		return false
+	}
 	applyZapretProfile(profile)
 	saveZapretProfileToDisk(profile)
 	log.Printf("[zapret-autotune] Персональный профиль готов: overall=%s | YT=%s | DC=%s | IG=%s | RT=%s",
@@ -288,4 +401,5 @@ func runOneZapretAutoTune(ctx context.Context, splitPos int) {
 		profile.Services["discord"].Strategy,
 		profile.Services["instagram"].Strategy,
 		profile.Services["rutracker"].Strategy)
+	return true
 }

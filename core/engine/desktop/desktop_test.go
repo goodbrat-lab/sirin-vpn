@@ -200,3 +200,25 @@ func TestEventSinkConcurrentSendDuringClose(t *testing.T) {
 	s.close()
 	<-done
 }
+
+func TestStateAdapterOnStoppedDisarmsWatchdog(t *testing.T) {
+	runCtx, cancel := context.WithCancel(context.Background())
+	disarmed := false
+	adapter := stateAdapter{
+		sink: newEventSink(4),
+		onStop: func() {
+			disarmed = true
+			cancel()
+		},
+	}
+
+	adapter.OnStopped("normal")
+	if !disarmed {
+		t.Fatalf("expected OnStopped to invoke onStop callback")
+	}
+	select {
+	case <-runCtx.Done():
+	default:
+		t.Fatalf("expected OnStopped to cancel runCtx")
+	}
+}

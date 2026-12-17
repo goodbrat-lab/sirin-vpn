@@ -90,6 +90,8 @@ func main() {
 		}
 		if *outFile != "" {
 			filename = *outFile
+		} else {
+			filename = sanitizeDiagFilename(filename)
 		}
 		if err := os.WriteFile(filename, []byte(report), 0600); err != nil {
 			fmt.Fprintf(os.Stderr, "Ошибка записи %s: %v\n", filename, err)
@@ -169,6 +171,23 @@ func main() {
 	}
 }
 
+func sanitizeDiagFilename(name string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(name, "\\", "/"))
+	if s == "" {
+		return "sirin-diag.txt"
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return "sirin-diag.txt"
+		}
+	}
+	base := filepath.Base(s)
+	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
+		return "sirin-diag.txt"
+	}
+	return base
+}
+
 func envOr(k, def string) string {
 	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
 		return v
@@ -234,10 +253,17 @@ func trunc(s string, n int) string {
 	if s == "" {
 		return "—"
 	}
-	if len(s) <= n {
+	if n <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= n {
 		return s
 	}
-	return s[:n-1] + "…"
+	if n == 1 {
+		return "…"
+	}
+	return string(runes[:n-1]) + "…"
 }
 
 func resolveRouter(base, token, query string) (routerInfo, error) {

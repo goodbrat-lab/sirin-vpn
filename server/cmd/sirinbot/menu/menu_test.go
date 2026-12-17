@@ -583,3 +583,15 @@ func TestReleaseCache(t *testing.T) {
 		t.Errorf("expected default router URL, got %s", u)
 	}
 }
+
+func TestSafePrefix(t *testing.T) {
+	if got := safePrefix("", 8); got != "" {
+		t.Fatalf("empty: got %q", got)
+	}
+	if got := safePrefix("short", 8); got != "short" {
+		t.Fatalf("short: got %q", got)
+	}
+	if got := safePrefix("1234567890", 8); got != "12345678" {
+		t.Fatalf("long: got %q", got)
+	}
+}

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"sirin/server/internal/filelock"
 )
 
 // Client представляет запись клиента в clients.json.
@@ -78,10 +80,14 @@ func NewClientsStorage(path string) (*ClientsStorage, error) {
 		path: path,
 		data: ClientsFile{Clients: make(map[string]*Client)},
 	}
-	if err := s.loadOrCreate(); err != nil {
+	if err := s.withFileLock(s.loadOrCreate); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+func (s *ClientsStorage) withFileLock(fn func() error) error {
+	return filelock.WithLock(s.path+".lock", fn)
 }
 
 func (s *ClientsStorage) loadOrCreate() error {
@@ -181,182 +187,228 @@ func (s *ClientsStorage) Add(name string, daysValid int) (*Client, error) {
 func (s *ClientsStorage) AddWithRelay(name string, daysValid int, relayID int) (*Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.loadOrCreate()
+	var created *Client
+	err := s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
+		}
 
-	newUUID := uuid.New().String()
-	now := time.Now().UTC()
+		newUUID := uuid.New().String()
+		now := time.Now().UTC()
 
-	c := &Client{
-		UUID:      newUUID,
-		Name:      name,
-		CreatedAt: now,
-		Revoked:   false,
-		RelayID:   relayID,
-	}
+		c := &Client{
+			UUID:      newUUID,
+			Name:      name,
+			CreatedAt: now,
+			Revoked:   false,
+			RelayID:   relayID,
+		}
 
-	if daysValid > 0 {
-		exp := now.Add(time.Duration(daysValid) * 24 * time.Hour)
-		c.ExpiresAt = &exp
-	}
+		if daysValid > 0 {
+			exp := now.Add(time.Duration(daysValid) * 24 * time.Hour)
+			c.ExpiresAt = &exp
+		}
 
-	s.data.Clients[newUUID] = c
+		s.data.Clients[newUUID] = c
 
-	if err := s.saveLocked(); err != nil {
-		delete(s.data.Clients, newUUID)
-		return nil, err
-	}
+		if err := s.saveLocked(); err != nil {
+			delete(s.data.Clients, newUUID)
+			return err
+		}
 
-	clone := *c
-	return &clone, nil
+		clone := *c
+		created = &clone
+		return nil
+	})
+	return created, err
 }
 
 // SetRelayID устанавливает узел подключения клиента (0 = прямой NL, 1 = Relay 1).
 func (s *ClientsStorage) SetRelayID(key string, relayID int) (*Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.loadOrCreate()
+	var updated *Client
+	err := s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
+		}
 
-	c, ok := s.data.Clients[key]
-	if !ok {
-		return nil, fmt.Errorf("client %s not found", key)
-	}
+		c, ok := s.data.Clients[key]
+		if !ok {
+			return fmt.Errorf("client %s not found", key)
+		}
 
-	c.RelayID = relayID
-	if err := s.saveLocked(); err != nil {
-		return nil, err
-	}
+		c.RelayID = relayID
+		if err := s.saveLocked(); err != nil {
+			return err
+		}
 
-	clone := *c
-	return &clone, nil
+		clone := *c
+		updated = &clone
+		return nil
+	})
+	return updated, err
 }
 
 // Rename переименовывает клиента.
 func (s *ClientsStorage) Rename(key, newName string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.loadOrCreate()
+	return s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
+		}
 
-	c, ok := s.data.Clients[key]
-	if !ok {
-		return fmt.Errorf("client %s not found", key)
-	}
+		c, ok := s.data.Clients[key]
+		if !ok {
+			return fmt.Errorf("client %s not found", key)
+		}
 
-	c.Name = newName
-	return s.saveLocked()
+		c.Name = newName
+		return s.saveLocked()
+	})
 }
 
 // Extend продлевает или сокращает срок действия клиента на указанное число дней.
 func (s *ClientsStorage) Extend(key string, days int) (*Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.loadOrCreate()
+	var updated *Client
+	err := s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
+		}
 
-	c, ok := s.data.Clients[key]
-	if !ok {
-		return nil, fmt.Errorf("client %s not found", key)
-	}
+		c, ok := s.data.Clients[key]
+		if !ok {
+			return fmt.Errorf("client %s not found", key)
+		}
 
-	now := time.Now().UTC()
-	var base time.Time
+		now := time.Now().UTC()
+		var base time.Time
 
-	if c.ExpiresAt == nil || c.ExpiresAt.IsZero() {
-		base = now
-	} else if c.ExpiresAt.Before(now) && days > 0 {
-		// Если просрочен и мы продлеваем, считаем от текущего момента
-		base = now
-	} else {
-		base = *c.ExpiresAt
-	}
+		if c.ExpiresAt == nil || c.ExpiresAt.IsZero() {
+			base = now
+		} else if c.ExpiresAt.Before(now) && days > 0 {
+			// Если просрочен и мы продлеваем, считаем от текущего момента
+			base = now
+		} else {
+			base = *c.ExpiresAt
+		}
 
-	newExp := base.Add(time.Duration(days) * 24 * time.Hour)
-	c.ExpiresAt = &newExp
+		newExp := base.Add(time.Duration(days) * 24 * time.Hour)
+		c.ExpiresAt = &newExp
 
-	if err := s.saveLocked(); err != nil {
-		return nil, err
-	}
+		if err := s.saveLocked(); err != nil {
+			return err
+		}
 
-	clone := *c
-	return &clone, nil
+		clone := *c
+		updated = &clone
+		return nil
+	})
+	return updated, err
 }
 
 // SetRevoked включает или отключает клиента (soft-delete).
 func (s *ClientsStorage) SetRevoked(key string, revoked bool) (*Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.loadOrCreate()
+	var updated *Client
+	err := s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
+		}
 
-	c, ok := s.data.Clients[key]
-	if !ok {
-		return nil, fmt.Errorf("client %s not found", key)
-	}
+		c, ok := s.data.Clients[key]
+		if !ok {
+			return fmt.Errorf("client %s not found", key)
+		}
 
-	c.Revoked = revoked
-	if err := s.saveLocked(); err != nil {
-		return nil, err
-	}
+		c.Revoked = revoked
+		if err := s.saveLocked(); err != nil {
+			return err
+		}
 
-	clone := *c
-	return &clone, nil
+		clone := *c
+		updated = &clone
+		return nil
+	})
+	return updated, err
 }
 
 // Delete удаляет клиента из clients.json.
 func (s *ClientsStorage) Delete(key string) (*Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.loadOrCreate()
+	var deleted *Client
+	err := s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
+		}
 
-	c, ok := s.data.Clients[key]
-	if !ok {
-		return nil, fmt.Errorf("client %s not found", key)
-	}
+		c, ok := s.data.Clients[key]
+		if !ok {
+			return fmt.Errorf("client %s not found", key)
+		}
 
-	clone := *c
-	delete(s.data.Clients, key)
+		clone := *c
+		delete(s.data.Clients, key)
 
-	if err := s.saveLocked(); err != nil {
-		s.data.Clients[key] = c
-		return nil, err
-	}
+		if err := s.saveLocked(); err != nil {
+			s.data.Clients[key] = c
+			return err
+		}
 
-	return &clone, nil
+		deleted = &clone
+		return nil
+	})
+	return deleted, err
 }
 
 // UnbindDevice отвязывает указанное устройство (или все устройства, если deviceID == "") от ключа клиента.
 func (s *ClientsStorage) UnbindDevice(key, deviceID string) (*Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.loadOrCreate()
-
-	c, ok := s.data.Clients[key]
-	if !ok {
-		return nil, fmt.Errorf("client %s not found", key)
-	}
-
-	if deviceID == "" {
-		c.DeviceID = ""
-		c.DeviceIDs = nil
-	} else {
-		if c.DeviceID == deviceID {
-			c.DeviceID = ""
+	var updated *Client
+	err := s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
 		}
-		newIDs := make([]string, 0, len(c.DeviceIDs))
-		for _, id := range c.DeviceIDs {
-			if id != deviceID {
-				newIDs = append(newIDs, id)
+
+		c, ok := s.data.Clients[key]
+		if !ok {
+			return fmt.Errorf("client %s not found", key)
+		}
+
+		if deviceID == "" {
+			c.DeviceID = ""
+			c.DeviceIDs = nil
+		} else {
+			if c.DeviceID == deviceID {
+				c.DeviceID = ""
+			}
+			newIDs := make([]string, 0, len(c.DeviceIDs))
+			for _, id := range c.DeviceIDs {
+				if id != deviceID {
+					newIDs = append(newIDs, id)
+				}
+			}
+			c.DeviceIDs = newIDs
+			if c.DeviceID == "" && len(c.DeviceIDs) > 0 {
+				c.DeviceID = c.DeviceIDs[0]
 			}
 		}
-		c.DeviceIDs = newIDs
-		if c.DeviceID == "" && len(c.DeviceIDs) > 0 {
-			c.DeviceID = c.DeviceIDs[0]
+
+		if err := s.saveLocked(); err != nil {
+			return err
 		}
-	}
 
-	if err := s.saveLocked(); err != nil {
-		return nil, err
-	}
-
-	clone := *c
-	return &clone, nil
+		clone := *c
+		updated = &clone
+		return nil
+	})
+	return updated, err
 }
 
 // SetMaxDevices устанавливает лимит одновременно привязанных устройств (0..100, 0 — без ограничения).
@@ -369,18 +421,25 @@ func (s *ClientsStorage) SetMaxDevices(key string, max int) (*Client, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.loadOrCreate()
+	var updated *Client
+	err := s.withFileLock(func() error {
+		if err := s.loadOrCreate(); err != nil {
+			return err
+		}
 
-	c, ok := s.data.Clients[key]
-	if !ok {
-		return nil, fmt.Errorf("client %s not found", key)
-	}
+		c, ok := s.data.Clients[key]
+		if !ok {
+			return fmt.Errorf("client %s not found", key)
+		}
 
-	c.MaxDevices = max
-	if err := s.saveLocked(); err != nil {
-		return nil, err
-	}
+		c.MaxDevices = max
+		if err := s.saveLocked(); err != nil {
+			return err
+		}
 
-	clone := *c
-	return &clone, nil
+		clone := *c
+		updated = &clone
+		return nil
+	})
+	return updated, err
 }

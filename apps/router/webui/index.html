@@ -195,6 +195,14 @@ pre{background:#090d16;border:1px solid var(--border);border-radius:10px;padding
 let liveCache = [];
 let activeTab = 'dash';
 
+function escHtml(s){
+  return String(s == null ? '' : s)
+    .replace(/&/g,'&amp;')
+    .replace(/</g,'&lt;')
+    .replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;')
+    .replace(/'/g,'&#39;');
+}
 function toast(msg){
   const t=document.getElementById('toast');
   t.textContent=msg; t.classList.add('show');
@@ -224,8 +232,20 @@ function togglePass(){
 }
 
 async function api(url, opts){
-  const r = await fetch(url, opts);
-  return r.json();
+  const o = Object.assign({}, opts || {});
+  const hdrs = Object.assign({'X-Requested-With':'SirinWebUI'}, o.headers || {});
+  o.headers = hdrs;
+  const r = await fetch(url, o);
+  let data = null;
+  try{
+    data = await r.json();
+  }catch(e){
+    data = {ok:false, error:'HTTP '+r.status};
+  }
+  if(!r.ok && data && data.ok !== false){
+    data = Object.assign({ok:false, error:'HTTP '+r.status}, data);
+  }
+  return data;
 }
 
 async function loadStatusAndMetrics(){
@@ -265,11 +285,11 @@ function renderServices(svcs){
   const grid = document.getElementById('svcGrid');
   const keys = Object.keys(names);
   grid.innerHTML = keys.map(k=>{
-    const v = svcs[k] || 'ожидание';
+    const v = String(svcs[k] || 'ожидание');
     const isVpn = v==='vpn-only';
     const cls = isVpn ? 'b-vpn' : (v==='ожидание' ? 'b-psn_proxy' : 'b-zapret2');
-    const lbl = isVpn ? '🔒 VPN fast-path' : (v==='ожидание' ? '⏳ Тест...' : '⚡ '+v);
-    return `<div class="svc"><strong>${names[k]}</strong><span class="badge ${cls}">${lbl}</span></div>`;
+    const lbl = isVpn ? '🔒 VPN fast-path' : (v==='ожидание' ? '⏳ Тест...' : '⚡ '+escHtml(v));
+    return `<div class="svc"><strong>${escHtml(names[k])}</strong><span class="badge ${cls}">${lbl}</span></div>`;
   }).join('');
 }
 
@@ -312,25 +332,37 @@ async function loadLive(){
 }
 function renderLive(){
   const f = (document.getElementById('liveFilter').value||'').trim().toLowerCase();
-  const rows = liveCache.filter(ev=>!f || ev.domain.toLowerCase().includes(f));
+  const rows = liveCache.filter(ev=>!f || String(ev.domain||'').toLowerCase().includes(f));
   const tb = document.getElementById('liveBody');
   if(!rows.length){
     tb.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">Событий пока нет (откройте любой сайт на телефоне или ПК)</td></tr>';
     return;
   }
   const rLbl = {vpn:'🔒 VPN',zapret2:'⚡ Zapret 2',direct:'🌐 Прямой',blocked:'🚫 Блок',psn_proxy:'🎮 Прокси'};
-  tb.innerHTML = rows.slice(0,100).map(ev=>`<tr>
-    <td style="color:var(--muted);font-family:monospace">${ev.time}</td>
-    <td><strong>${ev.domain}</strong></td>
-    <td><span class="badge b-${ev.route}">${rLbl[ev.route]||ev.route}</span></td>
-    <td style="color:var(--muted);font-size:12px">${ev.detail||''}</td>
+  const allowedRouteCls = {vpn:'b-vpn',zapret2:'b-zapret2',direct:'b-direct',blocked:'b-blocked',psn_proxy:'b-psn_proxy'};
+  tb.innerHTML = rows.slice(0,100).map(ev=>{
+    const dom = String(ev.domain||'');
+    const route = String(ev.route||'');
+    const cls = allowedRouteCls[route] || '';
+    const lbl = rLbl[route] ? rLbl[route] : escHtml(route);
+    return `<tr>
+    <td style="color:var(--muted);font-family:monospace">${escHtml(ev.time)}</td>
+    <td><strong>${escHtml(dom)}</strong></td>
+    <td><span class="badge ${cls}">${lbl}</span></td>
+    <td style="color:var(--muted);font-size:12px">${escHtml(ev.detail||'')}</td>
     <td style="white-space:nowrap">
-      <button class="btn sm" onclick="overrideDom('${ev.domain}','vpn')">🔒 В VPN</button>
-      <button class="btn sm" onclick="overrideDom('${ev.domain}','direct')">⚡ Напрямую</button>
-      <button class="btn sm danger" onclick="overrideDom('${ev.domain}','block')">🚫</button>
+      <button class="btn sm" data-override-domain="${escHtml(dom)}" data-override-action="vpn">🔒 В VPN</button>
+      <button class="btn sm" data-override-domain="${escHtml(dom)}" data-override-action="direct">⚡ Напрямую</button>
+      <button class="btn sm danger" data-override-domain="${escHtml(dom)}" data-override-action="block">🚫</button>
     </td>
-  </tr>`).join('');
+  </tr>`;
+  }).join('');
 }
+document.getElementById('liveBody').addEventListener('click', function(e){
+  const btn = e.target.closest('button[data-override-domain]');
+  if(!btn) return;
+  overrideDom(btn.dataset.overrideDomain, btn.dataset.overrideAction);
+});
 async function overrideDom(domain, action){
   const res = await api('/api/domain-override',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({domain,action})});
   if(res.ok){ toast('Правило для '+domain+' ('+action+') применено мгновенно!'); loadLive(); }
@@ -343,17 +375,25 @@ async function loadDevices(){
   const tb = document.getElementById('devsBody');
   tb.innerHTML = devs.map(d=>{
     const p = d.policy||'default';
+    const name = String(d.name||'');
+    const ip = String(d.ip||'');
+    const mac = String(d.mac||'');
     return `<tr>
-      <td>${d.online?'🟢':'⚪'} <strong>${d.name||d.ip}</strong></td>
-      <td style="font-family:monospace;color:var(--muted);font-size:12px">${d.ip} • ${d.mac}</td>
+      <td>${d.online?'🟢':'⚪'} <strong>${escHtml(name||ip)}</strong></td>
+      <td style="font-family:monospace;color:var(--muted);font-size:12px">${escHtml(ip)} • ${escHtml(mac)}</td>
       <td style="white-space:nowrap">
-        <button class="btn sm pol-btn ${p==='default'?'active-default':''}" onclick="setDevPol('${d.mac}','${(d.name||'').replace(/'/g,'')}','default')">Стандарт</button>
-        <button class="btn sm pol-btn ${p==='vpn'?'active-vpn':''}" onclick="setDevPol('${d.mac}','${(d.name||'').replace(/'/g,'')}','vpn')">🔒 Всегда VPN</button>
-        <button class="btn sm pol-btn ${p==='direct'?'active-direct':''}" onclick="setDevPol('${d.mac}','${(d.name||'').replace(/'/g,'')}','direct')">⚡ Напрямую WAN</button>
+        <button class="btn sm pol-btn ${p==='default'?'active-default':''}" data-dev-mac="${escHtml(mac)}" data-dev-name="${escHtml(name)}" data-dev-policy="default">Стандарт</button>
+        <button class="btn sm pol-btn ${p==='vpn'?'active-vpn':''}" data-dev-mac="${escHtml(mac)}" data-dev-name="${escHtml(name)}" data-dev-policy="vpn">🔒 Всегда VPN</button>
+        <button class="btn sm pol-btn ${p==='direct'?'active-direct':''}" data-dev-mac="${escHtml(mac)}" data-dev-name="${escHtml(name)}" data-dev-policy="direct">⚡ Напрямую WAN</button>
       </td>
     </tr>`;
   }).join('');
 }
+document.getElementById('devsBody').addEventListener('click', function(e){
+  const btn = e.target.closest('button[data-dev-mac]');
+  if(!btn) return;
+  setDevPol(btn.dataset.devMac, btn.dataset.devName, btn.dataset.devPolicy);
+});
 async function setDevPol(mac,name,policy){
   const res = await api('/api/devices/policy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mac,name,policy})});
   if(res.ok){ toast('Политика устройства применена без перезапуска VPN'); loadDevices(); }
@@ -362,7 +402,11 @@ async function setDevPol(mac,name,policy){
 
 async function loadConfig(){
   const c = await api('/api/config');
-  document.getElementById('cPass').value = c.password||'';
+  const passEl = document.getElementById('cPass');
+  passEl.value = '';
+  passEl.placeholder = c.password_set
+    ? '(ключ сохранён — оставьте пустым, чтобы не менять)'
+    : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx';
   document.getElementById('cRu').checked = !!c.ru_direct;
   document.getElementById('cAd').checked = !!c.antidpi_enabled;
   document.getElementById('cKs').checked = !!c.kill_switch;
@@ -372,7 +416,6 @@ async function loadConfig(){
 }
 async function saveConfig(){
   const body = {
-    password: document.getElementById('cPass').value.trim(),
     ru_direct: document.getElementById('cRu').checked,
     antidpi_enabled: document.getElementById('cAd').checked,
     kill_switch: document.getElementById('cKs').checked,
@@ -380,8 +423,17 @@ async function saveConfig(){
     dns_filter_enabled: document.getElementById('cDnsF').checked,
     force_vpn_enabled: document.getElementById('cFv').checked
   };
+  const pw = document.getElementById('cPass').value.trim();
+  if(pw) body.password = pw;
   const res = await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  if(res.ok) toast('Настройки сохранены! Нажмите «↻ Перезапуск» для применения.');
+  if(res.ok){
+    if(pw){
+      const passEl = document.getElementById('cPass');
+      passEl.value = '';
+      passEl.placeholder = '(ключ сохранён — оставьте пустым, чтобы не менять)';
+    }
+    toast('Настройки сохранены! Нажмите «↻ Перезапуск» для применения.');
+  }
   else toast('Ошибка: '+(res.error||''));
 }
 

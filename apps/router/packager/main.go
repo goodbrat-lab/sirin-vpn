@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -20,7 +21,7 @@ type PackageFile struct {
 
 func main() {
 	distDir := flag.String("dist", "dist", "Path to dist directory")
-	version := flag.String("version", "2.3.6", "Package version")
+	version := flag.String("version", "2.3.20", "Package version")
 	flag.Parse()
 
 	absDist, err := filepath.Abs(*distDir)
@@ -287,7 +288,7 @@ packager = Sirin VPN Team <support@sirin.io>
 size = %d
 arch = %s
 license = MIT
-depend = ca-certificates kmod-tun nftables
+depend = ca-certificates kmod-tun nftables ip-full
 `, version, time.Now().Unix(), calcTotalSize(dataFiles), apkArch)
 
 	apkFiles := append([]PackageFile{
@@ -377,7 +378,7 @@ packager = Sirin VPN Team <support@sirin.io>
 size = %d
 arch = %s
 license = MIT
-depend = ca-certificates kmod-tun nftables luci-base rpcd
+depend = ca-certificates kmod-tun nftables ip-full luci-base rpcd
 `, version, time.Now().Unix(), calcTotalSize(dataFiles), apkArch)
 
 	apkFiles := append([]PackageFile{
@@ -395,15 +396,48 @@ depend = ca-certificates kmod-tun nftables luci-base rpcd
 	return nil
 }
 
+func isTextPackageFile(relPath string) bool {
+	p := filepath.ToSlash(relPath)
+	if strings.HasPrefix(p, "usr/bin/") || strings.HasSuffix(p, ".tar.gz") || strings.HasSuffix(p, ".gz") {
+		return false
+	}
+	ext := strings.ToLower(filepath.Ext(p))
+	switch ext {
+	case ".sh", ".js", ".json", ".toml", ".example", ".conf", ".txt", ".css", ".html", ".lua":
+		return true
+	}
+	if strings.HasPrefix(p, "etc/init.d/") ||
+		strings.HasPrefix(p, "etc/hotplug.d/") ||
+		strings.HasPrefix(p, "usr/libexec/rpcd/") ||
+		p == "control" || p == "postinst" || p == "prerm" || p == "conffiles" ||
+		p == ".PKGINFO" || p == ".post-install" || p == ".pre-deinstall" || p == ".post-deinstall" {
+		return true
+	}
+	return false
+}
+
+func readPackageFileContent(f PackageFile) ([]byte, error) {
+	var data []byte
+	if len(f.Content) > 0 {
+		data = f.Content
+	} else if f.SourcePath != "" {
+		var err error
+		data, err = os.ReadFile(f.SourcePath)
+		if err != nil {
+			return nil, fmt.Errorf("read file %s: %w", f.SourcePath, err)
+		}
+	}
+	if isTextPackageFile(f.TargetRelPath) && len(data) > 0 {
+		data = bytes.ReplaceAll(data, []byte("\r"), nil)
+	}
+	return data, nil
+}
+
 func calcTotalSize(files []PackageFile) int64 {
 	var total int64
 	for _, f := range files {
-		if len(f.Content) > 0 {
-			total += int64(len(f.Content))
-		} else if f.SourcePath != "" {
-			if fi, err := os.Stat(f.SourcePath); err == nil {
-				total += fi.Size()
-			}
+		if data, err := readPackageFileContent(f); err == nil {
+			total += int64(len(data))
 		}
 	}
 	return total
@@ -435,19 +469,11 @@ func makeTarGz(files []PackageFile) ([]byte, error) {
 	tw := tar.NewWriter(gw)
 
 	for _, f := range files {
-		var content []byte
-		var size int64
-		if len(f.Content) > 0 {
-			content = f.Content
-			size = int64(len(content))
-		} else if f.SourcePath != "" {
-			data, err := os.ReadFile(f.SourcePath)
-			if err != nil {
-				return nil, fmt.Errorf("read file %s: %w", f.SourcePath, err)
-			}
-			content = data
-			size = int64(len(content))
+		content, err := readPackageFileContent(f)
+		if err != nil {
+			return nil, err
 		}
+		size := int64(len(content))
 
 		hdr := &tar.Header{
 			Name:     filepath.ToSlash(f.TargetRelPath),
@@ -493,19 +519,11 @@ func writeTarGzFile(outputPath string, files []PackageFile) error {
 	defer tw.Close()
 
 	for _, f := range files {
-		var content []byte
-		var size int64
-		if len(f.Content) > 0 {
-			content = f.Content
-			size = int64(len(content))
-		} else if f.SourcePath != "" {
-			data, err := os.ReadFile(f.SourcePath)
-			if err != nil {
-				return fmt.Errorf("read file %s: %w", f.SourcePath, err)
-			}
-			content = data
-			size = int64(len(content))
+		content, err := readPackageFileContent(f)
+		if err != nil {
+			return err
 		}
+		size := int64(len(content))
 
 		hdr := &tar.Header{
 			Name:     filepath.ToSlash(f.TargetRelPath),

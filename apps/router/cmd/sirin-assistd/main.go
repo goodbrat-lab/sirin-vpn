@@ -30,7 +30,7 @@ import (
 	"time"
 )
 
-var Version = "2.3.19"
+var Version = "2.3.20"
 
 const (
 	defaultSupportSSHPubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDB1YUpOSOHkMsj+Moy/r67NHVfDVT/XS7dPbmR/mhE/ crp@guseynovia.ru"
@@ -270,13 +270,31 @@ func lookupHostViaWanDNS(ctx context.Context, host, dnsServer string) string {
 	return ""
 }
 
+var (
+	cachedAPIIPMu  sync.Mutex
+	cachedAPIIPMem string
+)
+
 func saveCachedAPIIP(ipStr string) {
 	ipStr = strings.TrimSpace(ipStr)
 	if ip := net.ParseIP(ipStr); ip == nil || ip.To4() == nil {
 		return
 	}
+	cachedAPIIPMu.Lock()
+	defer cachedAPIIPMu.Unlock()
+	if cachedAPIIPMem == ipStr {
+		return
+	}
+	if cachedAPIIPMem == "" {
+		if diskIP := loadCachedAPIIP(); diskIP == ipStr {
+			cachedAPIIPMem = diskIP
+			return
+		}
+	}
 	_ = os.MkdirAll(filepath.Dir(assistAPIIPCachePath), 0755)
-	_ = os.WriteFile(assistAPIIPCachePath, []byte(ipStr+"\n"), 0644)
+	if err := os.WriteFile(assistAPIIPCachePath, []byte(ipStr+"\n"), 0644); err == nil {
+		cachedAPIIPMem = ipStr
+	}
 }
 
 func loadCachedAPIIP() string {
@@ -298,14 +316,18 @@ func newWanHTTPClient(timeout time.Duration) *http.Client {
 		Control:   markWanSocket,
 	}
 	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, splitErr := net.SplitHostPort(addr)
+		lowHost := strings.ToLower(host)
+		useAPICache := splitErr == nil && !strings.HasSuffix(lowHost, "github.com") && !strings.HasSuffix(lowHost, "githubusercontent.com")
 		conn, err := d.DialContext(ctx, network, addr)
 		if err == nil {
-			if tcpAddr, ok := conn.RemoteAddr().(*net.TCPAddr); ok && tcpAddr.IP != nil {
-				saveCachedAPIIP(tcpAddr.IP.String())
+			if useAPICache {
+				if tcpAddr, ok := conn.RemoteAddr().(*net.TCPAddr); ok && tcpAddr.IP != nil {
+					saveCachedAPIIP(tcpAddr.IP.String())
+				}
 			}
 			return conn, nil
 		}
-		host, port, splitErr := net.SplitHostPort(addr)
 		if splitErr == nil && net.ParseIP(host) == nil {
 			var candidates []string
 			for _, dnsSrv := range []string{"77.88.8.8:53", "1.1.1.1:53"} {
@@ -314,12 +336,16 @@ func newWanHTTPClient(timeout time.Duration) *http.Client {
 					break
 				}
 			}
-			if cached := loadCachedAPIIP(); cached != "" {
-				candidates = append(candidates, cached)
+			if useAPICache {
+				if cached := loadCachedAPIIP(); cached != "" {
+					candidates = append(candidates, cached)
+				}
 			}
 			for _, ip := range candidates {
 				if fbConn, fbErr := d.DialContext(ctx, network, net.JoinHostPort(ip, port)); fbErr == nil {
-					saveCachedAPIIP(ip)
+					if useAPICache {
+						saveCachedAPIIP(ip)
+					}
 					return fbConn, nil
 				}
 			}
@@ -647,13 +673,18 @@ func atomicInstallFile(srcPath, dstPath string, mode os.FileMode) error {
 	}
 	tmpDst := dstPath + ".new"
 	if err := os.WriteFile(tmpDst, data, mode); err != nil {
+		_ = os.Remove(tmpDst)
 		return err
 	}
 	if err := os.Chmod(tmpDst, mode); err != nil {
 		_ = os.Remove(tmpDst)
 		return err
 	}
-	return os.Rename(tmpDst, dstPath)
+	if err := os.Rename(tmpDst, dstPath); err != nil {
+		_ = os.Remove(tmpDst)
+		return err
+	}
+	return nil
 }
 
 func fetchLatestVersion(ctx context.Context, client *http.Client) (string, error) {
@@ -742,7 +773,7 @@ func handleUpgrade(ctx context.Context, reportClient *http.Client, apiBase, key,
 	upCtx, cancel := context.WithTimeout(ctx, 85*time.Second)
 	defer cancel()
 
-	dlClient := &http.Client{Timeout: 60 * time.Second}
+	dlClient := newWanHTTPClient(60 * time.Second)
 	arch := archName()
 	ver := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(targetVer), "router-v"), "v")
 	if ver == "" {
@@ -917,6 +948,10 @@ func handleTunnel(ctx context.Context, client *http.Client, apiBase, key, sessID
 	}
 	defer localConn.Close()
 	defer closeSession(apiBase, key, sessID, client)
+	stopWatch := context.AfterFunc(sessCtx, func() {
+		_ = localConn.Close()
+	})
+	defer stopWatch()
 
 	log.Printf("[sirin-assist] Открыт удалённый туннель к %s (session=%s)", target, shortID(sessID))
 	ioURL := fmt.Sprintf("%s/v1/support/io?key=%s&session=%s", apiBase, url.QueryEscape(key), url.QueryEscape(sessID))

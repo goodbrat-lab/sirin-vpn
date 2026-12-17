@@ -86,7 +86,7 @@ func (c *Client) DialUDP(ctx context.Context, target string) (net.Conn, error) {
 		return nil, fmt.Errorf("encode vless header: %w", err)
 	}
 
-	return NewVisionConn(conn, hdr, c.uuid), nil
+	return NewPlainConn(conn, hdr), nil
 }
 
 // DialXHTTPWithCDN устанавливает VLESS-соединение через XHTTP поверх Reality с поддержкой CDN фронтинга.

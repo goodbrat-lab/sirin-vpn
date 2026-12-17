@@ -1,7 +1,9 @@
 package relays
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -252,5 +254,66 @@ func TestCountActiveOnRelay(t *testing.T) {
 	c99 := CountActiveOnRelay(clients, 99)
 	if c99 != 0 {
 		t.Errorf("expected 0 active clients on relay 99, got %d", c99)
+	}
+}
+
+func TestRelaysSingleBackupRotation(t *testing.T) {
+	tmpDir := t.TempDir()
+	path := filepath.Join(tmpDir, "relays.json")
+
+	s, err := NewStorage(path)
+	if err != nil {
+		t.Fatalf("NewStorage: %v", err)
+	}
+
+	// First update writes .bak from initial file (1 relay)
+	if _, err := s.Add(Relay{
+		ID:         2,
+		Name:       "Relay 2",
+		Host:       "198.51.100.2",
+		PortVLESS:  443,
+		PortXHTTP:  8443,
+		MaxClients: 10,
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("Add relay 2: %v", err)
+	}
+
+	// Second update overwrites the same single .bak (now containing 2 relays, before relay 3)
+	if _, err := s.Add(Relay{
+		ID:         3,
+		Name:       "Relay 3",
+		Host:       "198.51.100.3",
+		PortVLESS:  443,
+		PortXHTTP:  8443,
+		MaxClients: 10,
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("Add relay 3: %v", err)
+	}
+
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	bakCount := 0
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".bak") {
+			bakCount++
+			if e.Name() != "relays.json.bak" {
+				t.Fatalf("unexpected timestamped backup file: %s", e.Name())
+			}
+		}
+	}
+	if bakCount != 1 {
+		t.Fatalf("expected exactly 1 backup file (relays.json.bak), got %d", bakCount)
+	}
+
+	bakBytes, err := os.ReadFile(path + ".bak")
+	if err != nil {
+		t.Fatalf("ReadFile .bak: %v", err)
+	}
+	if !strings.Contains(string(bakBytes), "Relay 2") || strings.Contains(string(bakBytes), "Relay 3") {
+		t.Fatalf("expected .bak to hold previous version (with Relay 2, without Relay 3), got:\n%s", string(bakBytes))
 	}
 }

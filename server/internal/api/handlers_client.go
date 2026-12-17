@@ -196,11 +196,12 @@ func (s *Server) HandleParams(w http.ResponseWriter, r *http.Request) {
 
 		// Проверяем, деградирован ли назначенный маршрут, либо запрошена авто-балансировка (relay_id < 0) или эскалация скорости (escalate=1)
 		if isEscalate {
-			if excludeRelay < 0 && excludeHost == "" {
+			hasExplicitExclude := excludeRelay >= 0 || excludeHost != ""
+			if !hasExplicitExclude {
 				excludeRelay = effectiveRelayID
 			}
 			bestID, reason, foundAlt := s.SelectBestRelayExcluding(-1, excludeRelay, excludeHost)
-			if foundAlt && bestID != effectiveRelayID && !s.IsRelayDegraded(bestID) {
+			if foundAlt && !s.IsRelayDegraded(bestID) && (hasExplicitExclude || bestID != effectiveRelayID) {
 				log.Printf("[WARN] /v1/params: client %s (orig relay_id=%d, exclude_relay=%d, exclude_host=%q) escalating to relay_id=%d (%s)",
 					c.UUID, effectiveRelayID, excludeRelay, excludeHost, bestID, reason)
 				isFallbackActive = true

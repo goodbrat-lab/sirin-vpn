@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -73,14 +74,14 @@ func TestHealthWatchdogEscalationAndCooldown(t *testing.T) {
 	escalatedParamsPath = filepath.Join(t.TempDir(), "sirin_escalated.json")
 	defer func() { escalatedParamsPath = origEsc }()
 
-	origMeta := currentLadderMeta
-	currentLadderMeta = LadderMeta{
+	origMeta := getCurrentLadderMeta()
+	setCurrentLadderMeta(LadderMeta{
 		RelayID:     1,
 		RelayName:   "Москва (Relay 1)",
 		PrimaryHost: "198.51.100.1",
 		PrimaryPort: 443,
-	}
-	defer func() { currentLadderMeta = origMeta }()
+	})
+	defer func() { setCurrentLadderMeta(origMeta) }()
 
 	var ready atomic.Bool
 	ready.Store(true)
@@ -125,6 +126,10 @@ func TestHealthWatchdogEscalationAndCooldown(t *testing.T) {
 	}
 	if switchedCount.Load() != 1 || gotNextHost != "198.51.100.2" {
 		t.Fatalf("expected switchedCount=1 host=198.51.100.2, got count=%d host=%q", switchedCount.Load(), gotNextHost)
+	}
+	// escalatedParamsPath НЕ должен сохраняться до подтверждения "ready" новой сессии
+	if _, err := os.Stat(escalatedParamsPath); !os.IsNotExist(err) {
+		t.Fatalf("expected escalatedParamsPath to NOT be persisted before session ready")
 	}
 
 	// 4. Сразу после переключения активен cooldown (3 мин) — даже 2 плохих замера не триггерят шторм
@@ -312,4 +317,24 @@ func TestHotSwapTunSeamlessSwitchAndBuffering(t *testing.T) {
 	if got := string(<-mock.outCh); got != "resp2" {
 		t.Fatalf("expected resp2, got %q", got)
 	}
+}
+
+func TestCurrentLadderMetaConcurrency(t *testing.T) {
+	orig := getCurrentLadderMeta()
+	defer setCurrentLadderMeta(orig)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(2)
+		id := i
+		go func() {
+			defer wg.Done()
+			setCurrentLadderMeta(LadderMeta{RelayID: id, RelayName: fmt.Sprintf("Relay %d", id), PrimaryHost: "198.51.100.1", PrimaryPort: 443})
+		}()
+		go func() {
+			defer wg.Done()
+			_ = getCurrentLadderMeta()
+		}()
+	}
+	wg.Wait()
 }

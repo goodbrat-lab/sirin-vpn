@@ -11,6 +11,8 @@ package zapret
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -404,16 +406,93 @@ func ExtractHTTPHost(data []byte) (string, int) {
 	return host, valStart
 }
 
-// BuildFakeClientHello конструирует валидный компактный TLS ClientHello с безопасным SNI (например, www.vk.com)
-// для пакетной инъекции фейка (nfqws2 fake).
+// BuildFakeClientHello конструирует валидный компактный TLS 1.2/1.3 ClientHello с заданным SNI
+// (например, www.vk.com для пакетной инъекции фейка или реальный домен для ProbeStrategy).
+// Включает стандартные шифронаборы TLS 1.3/1.2 и расширения (SNI, ec_point_formats,
+// supported_groups, signature_algorithms, supported_versions, key_share), чтобы строгие
+// серверы (Cloudflare, Google, nginx) отвечали ServerHello вместо Alert 0x15.
 func BuildFakeClientHello(fakeSNI string) []byte {
 	if fakeSNI == "" {
 		fakeSNI = "www.vk.com"
 	}
 	sniBytes := []byte(fakeSNI)
-	sniExtLen := 2 + 1 + 2 + len(sniBytes)
-	extsLen := 4 + sniExtLen
-	bodyLen := 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + extsLen
+
+	// Собираем расширения в отдельный буфер, чтобы длины всегда совпадали точно.
+	var exts []byte
+	appendExt := func(extType uint16, body []byte) {
+		var hdr [4]byte
+		binary.BigEndian.PutUint16(hdr[0:2], extType)
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(len(body)))
+		exts = append(exts, hdr[:]...)
+		exts = append(exts, body...)
+	}
+
+	// 1. server_name (0x0000)
+	sniBody := make([]byte, 2+1+2+len(sniBytes))
+	binary.BigEndian.PutUint16(sniBody[0:2], uint16(1+2+len(sniBytes)))
+	sniBody[2] = 0x00 // host_name
+	binary.BigEndian.PutUint16(sniBody[3:5], uint16(len(sniBytes)))
+	copy(sniBody[5:], sniBytes)
+	appendExt(0x0000, sniBody)
+
+	// 2. ec_point_formats (0x000b): uncompressed (0)
+	appendExt(0x000b, []byte{0x01, 0x00})
+
+	// 3. supported_groups (0x000a): x25519 (0x001d), secp256r1 (0x0017), secp384r1 (0x0018)
+	appendExt(0x000a, []byte{
+		0x00, 0x06,
+		0x00, 0x1d,
+		0x00, 0x17,
+		0x00, 0x18,
+	})
+
+	// 4. signature_algorithms (0x000d)
+	appendExt(0x000d, []byte{
+		0x00, 0x10,
+		0x04, 0x03, // ecdsa_secp256r1_sha256
+		0x08, 0x04, // rsa_pss_rsae_sha256
+		0x04, 0x01, // rsa_pkcs1_sha256
+		0x05, 0x03, // ecdsa_secp384r1_sha384
+		0x08, 0x05, // rsa_pss_rsae_sha384
+		0x05, 0x01, // rsa_pkcs1_sha384
+		0x08, 0x06, // rsa_pss_rsae_sha512
+		0x06, 0x01, // rsa_pkcs1_sha512
+	})
+
+	// 5. supported_versions (0x002b): TLS 1.3 (0x0304), TLS 1.2 (0x0303)
+	appendExt(0x002b, []byte{
+		0x04,
+		0x03, 0x04,
+		0x03, 0x03,
+	})
+
+	// 6. key_share (0x0033): валидный эфемерный X25519 публичный ключ (32 байта)
+	var x25519Pub [32]byte
+	if priv, err := ecdh.X25519().GenerateKey(rand.Reader); err == nil {
+		copy(x25519Pub[:], priv.PublicKey().Bytes())
+	} else {
+		x25519Pub[0] = 9 // X25519 basepoint fallback
+	}
+	keyShareBody := make([]byte, 2+2+2+32)
+	binary.BigEndian.PutUint16(keyShareBody[0:2], uint16(2+2+32))
+	binary.BigEndian.PutUint16(keyShareBody[2:4], 0x001d) // x25519
+	binary.BigEndian.PutUint16(keyShareBody[4:6], 32)
+	copy(keyShareBody[6:], x25519Pub[:])
+	appendExt(0x0033, keyShareBody)
+
+	ciphers := []uint16{
+		0x1301, // TLS_AES_128_GCM_SHA256
+		0x1302, // TLS_AES_256_GCM_SHA384
+		0x1303, // TLS_CHACHA20_POLY1305_SHA256
+		0xc02f, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+		0xc030, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+		0xc02b, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+		0xc02c, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+		0xcca9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+		0xcca8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+	}
+	ciphersLen := len(ciphers) * 2
+	bodyLen := 2 + 32 + 1 + 2 + ciphersLen + 2 + 2 + len(exts)
 	recLen := 4 + bodyLen
 
 	buf := make([]byte, 5+recLen)
@@ -423,34 +502,31 @@ func BuildFakeClientHello(fakeSNI string) []byte {
 	binary.BigEndian.PutUint16(buf[3:5], uint16(recLen))
 
 	buf[5] = 0x01 // ClientHello
-	buf[6] = 0x00
+	buf[6] = byte(bodyLen >> 16)
 	binary.BigEndian.PutUint16(buf[7:9], uint16(bodyLen))
 	buf[9] = 0x03
-	buf[10] = 0x03 // TLS 1.2
-	// 11..43: 32 байта Random (оставляем ненулевым паттерном)
-	for i := 11; i < 43; i++ {
-		buf[i] = byte(i * 7)
+	buf[10] = 0x03 // legacy_version = TLS 1.2
+	if _, err := rand.Read(buf[11:43]); err != nil {
+		for i := 11; i < 43; i++ {
+			buf[i] = byte(i * 7)
+		}
 	}
 	pos := 43
 	buf[pos] = 0x00 // SessionID len = 0
 	pos++
-	binary.BigEndian.PutUint16(buf[pos:pos+2], 2) // CipherSuites len = 2
-	binary.BigEndian.PutUint16(buf[pos+2:pos+4], 0x1301)
-	pos += 4
+	binary.BigEndian.PutUint16(buf[pos:pos+2], uint16(ciphersLen))
+	pos += 2
+	for _, cs := range ciphers {
+		binary.BigEndian.PutUint16(buf[pos:pos+2], cs)
+		pos += 2
+	}
 	buf[pos] = 0x01 // Compression methods len = 1
 	buf[pos+1] = 0x00
 	pos += 2
 
-	binary.BigEndian.PutUint16(buf[pos:pos+2], uint16(extsLen))
+	binary.BigEndian.PutUint16(buf[pos:pos+2], uint16(len(exts)))
 	pos += 2
-	// Extension: server_name (0x0000)
-	binary.BigEndian.PutUint16(buf[pos:pos+2], 0x0000)
-	binary.BigEndian.PutUint16(buf[pos+2:pos+4], uint16(sniExtLen))
-	pos += 4
-	binary.BigEndian.PutUint16(buf[pos:pos+2], uint16(sniExtLen-2))
-	buf[pos+2] = 0x00 // host_name
-	binary.BigEndian.PutUint16(buf[pos+3:pos+5], uint16(len(sniBytes)))
-	copy(buf[pos+5:], sniBytes)
+	copy(buf[pos:], exts)
 
 	return buf
 }
@@ -595,8 +671,7 @@ func OOBSplitTLSRecordAndSend(dst net.Conn, data []byte, sni string, sniOffset i
 				}
 
 				if err := sendOOB(dst, rec1, '!'); err != nil {
-					// Если платформа не поддержала MSG_OOB, откатываемся на MultiSplit
-					return MultiSplitTLSRecordAndSend(dst, data, sni, sniOffset)
+					return err
 				}
 				time.Sleep(2 * time.Millisecond)
 				_, err := dst.Write(rec2)
@@ -635,9 +710,7 @@ func FakeLowTTLSplitAndSend(dst net.Conn, data []byte, sni string, sniOffset int
 					rec3 = append(rec3, data[5+recLen:]...)
 				}
 				if err := sendOOB(dst, rec1, '!'); err != nil {
-					if _, werr := dst.Write(rec1); werr != nil {
-						return werr
-					}
+					return err
 				}
 				time.Sleep(1 * time.Millisecond)
 				if _, err := dst.Write(rec2); err != nil {
@@ -745,7 +818,12 @@ func buildRawFakeTCPv4Packet(
 	// IPv4 заголовок
 	pkt[0] = 0x45
 	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen))
-	binary.BigEndian.PutUint16(pkt[4:6], 0x1337)
+	var ipIDBytes [2]byte
+	if _, err := rand.Read(ipIDBytes[:]); err == nil {
+		copy(pkt[4:6], ipIDBytes[:])
+	} else {
+		binary.BigEndian.PutUint16(pkt[4:6], uint16(time.Now().UnixNano()))
+	}
 	pkt[6] = 0x40 // DF
 	if ttl <= 0 {
 		ttl = 4
@@ -779,8 +857,6 @@ func buildRawFakeTCPv4Packet(
 	tcp[12] = byte((tcpHdrLen / 4) << 4)
 	tcp[13] = 0x18 // PSH | ACK
 	binary.BigEndian.PutUint16(tcp[14:16], 4096)
-	// Заведомо неверная контрольная сумма TCP (badsum)
-	binary.BigEndian.PutUint16(tcp[16:18], 0xdead)
 
 	if useMD5Sig {
 		// TCP Option 19 (RFC 2385 TCP MD5 Signature): конечный сервер без MD5-ключа отбрасывает сегмент,
@@ -795,7 +871,31 @@ func buildRawFakeTCPv4Packet(
 	}
 
 	copy(tcp[tcpHdrLen:], fakePayload)
+
+	// Заведомо неверная и нестатическая контрольная сумма TCP (badsum = realChecksum ^ 0x1234)
+	realChecksum := tcpIPv4Checksum(srcIP, dstIP, tcp)
+	binary.BigEndian.PutUint16(tcp[16:18], realChecksum^0x1234)
 	return pkt
+}
+
+func tcpIPv4Checksum(srcIP, dstIP [4]byte, tcp []byte) uint16 {
+	var sum uint32
+	sum += uint32(binary.BigEndian.Uint16(srcIP[0:2]))
+	sum += uint32(binary.BigEndian.Uint16(srcIP[2:4]))
+	sum += uint32(binary.BigEndian.Uint16(dstIP[0:2]))
+	sum += uint32(binary.BigEndian.Uint16(dstIP[2:4]))
+	sum += 6 // IPPROTO_TCP
+	sum += uint32(len(tcp))
+	for i := 0; i+1 < len(tcp); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(tcp[i : i+2]))
+	}
+	if len(tcp)%2 == 1 {
+		sum += uint32(tcp[len(tcp)-1]) << 8
+	}
+	for (sum >> 16) > 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
 }
 
 // buildFakeQUICInitialPacket формирует правдоподобный ненулевой QUIC v1 Initial пакет-приманку
