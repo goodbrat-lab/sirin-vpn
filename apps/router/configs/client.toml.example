@@ -1,6 +1,6 @@
 # Sirin Client для OpenWrt
 gateway = "crp.guseynovia.ru"
-password = "REPLACE_WITH_YOUR_UUID"  # получить в @sirin_crp_bot
+password = ""  # вставьте ваш UUID из @sirin_crp_bot
 device_id = "router-01"
 
 tun_name = "sirin0"

@@ -4,12 +4,17 @@ START=98
 STOP=11
 USE_PROCD=1
 
-PROG=/usr/bin/sirin-client
+ASSIST_BIN=/usr/bin/sirin-assist
+CLIENT_BIN=/usr/bin/sirin-client
 CONFIG=/etc/sirin/client.toml
 
 start_service() {
     procd_open_instance
-    procd_set_param command "$PROG" -assist-daemon -config "$CONFIG"
+    if [ -x "$ASSIST_BIN" ]; then
+        procd_set_param command "$ASSIST_BIN" -config "$CONFIG"
+    else
+        procd_set_param command "$CLIENT_BIN" -assist-daemon -config "$CONFIG"
+    fi
     procd_set_param respawn 3600 5 0
     procd_set_param stdout 1
     procd_set_param stderr 1

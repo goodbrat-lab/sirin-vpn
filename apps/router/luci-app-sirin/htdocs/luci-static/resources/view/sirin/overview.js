@@ -625,12 +625,14 @@ return view.extend({
 			input: function() { markDirty(); }
 		});
 
+		var rawPass = (config.password || '').trim();
+		if (rawPass === 'REPLACE_WITH_YOUR_UUID') rawPass = '';
 		var inPassword = E('input', {
 			class: 'cbi-input-text',
 			type: 'password',
 			style: 'max-width: 100%; width: 340px; box-sizing: border-box;',
 			placeholder: 'Вставьте UUID-ключ из @sirin_crp_bot',
-			value: config.password || '',
+			value: rawPass,
 			input: function() { checkPasswordWarn(); markDirty(); }
 		});
 

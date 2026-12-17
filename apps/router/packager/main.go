@@ -90,7 +90,7 @@ func getLuciDataFiles(routerRoot string) []PackageFile {
 }
 
 func getClientDataFiles(routerRoot, binPath string) []PackageFile {
-	return []PackageFile{
+	files := []PackageFile{
 		{
 			TargetRelPath: "usr/bin/sirin-client",
 			SourcePath:    binPath,
@@ -117,6 +117,19 @@ func getClientDataFiles(routerRoot, binPath string) []PackageFile {
 			Mode:          0644,
 		},
 	}
+	// Добавляем физически отдельный Out-of-Band бинарник /usr/bin/sirin-assist, если он собран рядом
+	base := filepath.Base(binPath)
+	if len(base) > len("sirin-client-") && base[:len("sirin-client-")] == "sirin-client-" {
+		assistPath := filepath.Join(filepath.Dir(binPath), "sirin-assist-"+base[len("sirin-client-"):])
+		if _, err := os.Stat(assistPath); err == nil {
+			files = append(files, PackageFile{
+				TargetRelPath: "usr/bin/sirin-assist",
+				SourcePath:    assistPath,
+				Mode:          0755,
+			})
+		}
+	}
+	return files
 }
 
 func buildLuciPackages(routerRoot, distDir, version string) error {

@@ -10,31 +10,41 @@ mkdir -p "$OUT"
 VERSION=${VERSION:-2.3.2}
 LDFLAGS="-s -w -X main.Version=$VERSION"
 
-echo "Building sirin-client v$VERSION for 5 architectures..."
+echo "Building sirin-client and standalone sirin-assist v$VERSION for 5 architectures..."
 
 # MIPS (big-endian)
 CGO_ENABLED=0 GOOS=linux GOARCH=mips GOMIPS=softfloat \
     go build -ldflags="$LDFLAGS" -o "$OUT/sirin-client-mips" .
+CGO_ENABLED=0 GOOS=linux GOARCH=mips GOMIPS=softfloat \
+    go build -ldflags="$LDFLAGS" -o "$OUT/sirin-assist-mips" ./cmd/sirin-assistd
 
 # MIPSLE (little-endian, самый популярный для роутеров)
 CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat \
     go build -ldflags="$LDFLAGS" -o "$OUT/sirin-client-mipsle" .
+CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat \
+    go build -ldflags="$LDFLAGS" -o "$OUT/sirin-assist-mipsle" ./cmd/sirin-assistd
 
 # ARMv7
 CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 \
     go build -ldflags="$LDFLAGS" -o "$OUT/sirin-client-armv7" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 \
+    go build -ldflags="$LDFLAGS" -o "$OUT/sirin-assist-armv7" ./cmd/sirin-assistd
 
 # ARM64
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
     go build -ldflags="$LDFLAGS" -o "$OUT/sirin-client-arm64" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+    go build -ldflags="$LDFLAGS" -o "$OUT/sirin-assist-arm64" ./cmd/sirin-assistd
 
 # x86_64
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -ldflags="$LDFLAGS" -o "$OUT/sirin-client-x86_64" .
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -ldflags="$LDFLAGS" -o "$OUT/sirin-assist-x86_64" ./cmd/sirin-assistd
 
 echo ""
 echo "Sizes:"
-ls -lh "$OUT"/sirin-client-* | grep -vE '\.tar\.gz|\.ipk|\.apk' | awk '{print $9, $5}'
+ls -lh "$OUT"/sirin-client-* "$OUT"/sirin-assist-* | grep -vE '\.tar\.gz|\.ipk|\.apk' | awk '{print $9, $5}'
 
 # Упаковать в tar.gz (включаем client.toml.example как в корне архива, так и в configs/)
 for bin in "$OUT"/sirin-client-*; do
@@ -65,6 +75,10 @@ for bin in "$OUT"/sirin-client-*; do
              "$stage/www/luci-static/resources/view/sirin"
     cp "$bin" "$stage/usr/bin/sirin-client"
     chmod 755 "$stage/usr/bin/sirin-client"
+    if [ -f "$OUT/sirin-assist-$arch" ]; then
+        cp "$OUT/sirin-assist-$arch" "$stage/usr/bin/sirin-assist"
+        chmod 755 "$stage/usr/bin/sirin-assist"
+    fi
     tr -d '\r' < "$ROOT_DIR/init.d/sirin" > "$stage/etc/init.d/sirin"
     chmod 755 "$stage/etc/init.d/sirin"
     tr -d '\r' < "$ROOT_DIR/init.d/sirin-assist" > "$stage/etc/init.d/sirin-assist"

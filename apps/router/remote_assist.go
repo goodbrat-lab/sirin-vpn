@@ -277,7 +277,7 @@ func isAssistDaemonRunning() bool {
 		if p, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && p > 0 && p != myPID {
 			if cmdBytes, cerr := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", p)); cerr == nil {
 				cmdStr := strings.ReplaceAll(string(cmdBytes), "\x00", " ")
-				if strings.Contains(cmdStr, "sirin-client") && strings.Contains(cmdStr, "assist-daemon") {
+				if strings.Contains(cmdStr, "sirin-assist") || (strings.Contains(cmdStr, "sirin-client") && strings.Contains(cmdStr, "assist-daemon")) {
 					return true
 				}
 			}
@@ -1028,6 +1028,16 @@ func handleRemoteAssistUpgrade(ctx context.Context, reportClient *http.Client, a
 		sendRemoteAssistReport(upCtx, reportClient, apiBase, key, sessID, "upgrade.txt",
 			fmt.Sprintf("ERROR: атомарная замена /usr/bin/sirin-client: %v", err))
 		return
+	}
+
+	// Автономный бинарник /usr/bin/sirin-assist (если присутствует в архиве и прошёл -version)
+	stagedAssist := filepath.Join(extractDir, "usr", "bin", "sirin-assist")
+	if _, serr := os.Stat(stagedAssist); serr == nil {
+		_ = os.Chmod(stagedAssist, 0755)
+		if _, aerr := exec.CommandContext(upCtx, stagedAssist, "-version").CombinedOutput(); aerr == nil {
+			_ = atomicInstallFile("/usr/bin/sirin-assist", "/usr/bin/sirin-assist.prev", 0755)
+			_ = atomicInstallFile(stagedAssist, "/usr/bin/sirin-assist", 0755)
+		}
 	}
 
 	installPairs := []struct {

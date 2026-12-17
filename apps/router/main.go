@@ -16,7 +16,7 @@ import (
 	"sirin/engine/desktop"
 )
 
-var Version = "2.3.12"
+var Version = "2.3.13"
 
 func main() {
 	configPath := flag.String("config", "/etc/sirin/client.toml", "путь к конфигурационному файлу TOML")
@@ -100,7 +100,7 @@ func main() {
 		log.Fatalf("Ошибка загрузки конфигурации %s: %v", *configPath, err)
 	}
 
-	if cfg.Password == "" {
+	if strings.TrimSpace(cfg.Password) == "" || strings.TrimSpace(cfg.Password) == "REPLACE_WITH_YOUR_UUID" {
 		log.Fatalf("Ключ доступа (password / UUID) не указан в %s", *configPath)
 	}
 
