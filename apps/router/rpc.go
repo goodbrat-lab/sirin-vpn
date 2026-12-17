@@ -475,18 +475,14 @@ func rpcStatus(configPath string) map[string]any {
 	}
 
 	transport := ""
+	var rtState *RuntimeState
 	if running {
-		if out, err := exec.Command("sh", "-c", "(logread 2>/dev/null || cat /var/log/messages 2>/dev/null) | grep -i sirin | tail -n 80").Output(); err == nil {
-			low := strings.ToLower(string(out))
-			if strings.Contains(low, "xhttp") {
-				transport = "ZAPRET2 + XHTTP"
-			} else if strings.Contains(low, "vless") || strings.Contains(low, "поток") {
-				transport = "ZAPRET2 + VLESS"
-			} else if strings.Contains(low, "udp") || strings.Contains(low, "noise") {
-				transport = "ZAPRET2 + UDP"
-			} else if strings.Contains(low, "запущен") || strings.Contains(low, "zapret") {
-				transport = "ZAPRET2 (LAZY VPN)"
-			}
+		if rt := readRuntimeState(); rt != nil {
+			rtState = rt
+			transport = formatRuntimeTransportSummary(rt)
+		}
+		if transport == "" {
+			transport = "Подключение..."
 		}
 	}
 
@@ -498,6 +494,9 @@ func rpcStatus(configPath string) map[string]any {
 		"version":    Version,
 		"transport":  transport,
 		"uptime_sec": uptimeSec,
+	}
+	if rtState != nil {
+		res["runtime"] = rtState
 	}
 	if assistSt := readRemoteAssistStatus(); assistSt != nil {
 		// Remote Assist теперь работает как независимый Out-of-Band сервис (/etc/init.d/sirin-assist),

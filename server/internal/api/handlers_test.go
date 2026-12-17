@@ -636,3 +636,75 @@ func TestSelectBestRelay_AdaptiveLoadBalancing(t *testing.T) {
 	}
 }
 
+func TestHandleParamsEscalateFromRelay(t *testing.T) {
+	srv, storage := testServer(t)
+	dir := t.TempDir()
+	rStorage, err := relays.NewStorage(filepath.Join(dir, "relays.json"))
+	if err != nil {
+		t.Fatalf("relays storage: %v", err)
+	}
+	_ = rStorage.Update(relays.Relay{
+		ID:         1,
+		Name:       "Москва (Relay 1)",
+		Host:       "198.51.100.1",
+		PortVLESS:  443,
+		PortXHTTP:  8443,
+		MaxClients: 100,
+		Enabled:    true,
+	})
+	_, _ = rStorage.Add(relays.Relay{
+		ID:         2,
+		Name:       "Германия (Relay 2)",
+		Host:       "198.51.100.2",
+		PortVLESS:  443,
+		PortXHTTP:  8443,
+		MaxClients: 100,
+		Enabled:    true,
+	})
+	srv.SetRelaysStorage(rStorage)
+	srv.cfg.VLESSEnabled = true
+
+	srv.SetNodeStatusForTest("moscow", "ok", 25.0, 0.0)
+	srv.SetNodeStatusForTest("germany", "ok", 45.0, 0.0)
+	srv.SetNodeStatusForTest("nl", "degraded", 250.0, 50.0)
+
+	// Клиент привязан к Relay 1 (Москва)
+	c, _ := storage.AddWithRelay("RouterEscalate", 30, 1)
+
+	// Обычный запрос -> Relay 1 + метаданные RelayName
+	req1 := httptest.NewRequest(http.MethodGet, "/v1/params?key="+c.UUID, nil)
+	w1 := httptest.NewRecorder()
+	srv.HandleParams(w1, req1)
+	var p1 ParamsResponse
+	if err := json.Unmarshal(w1.Body.Bytes(), &p1); err != nil || len(p1.Entries) == 0 {
+		t.Fatalf("unmarshal p1 failed: %v", err)
+	}
+	if p1.Entries[0].RelayID != 1 || p1.Entries[0].RelayName != "Москва (Relay 1)" {
+		t.Fatalf("expected Relay 1 metadata, got id=%d name=%q", p1.Entries[0].RelayID, p1.Entries[0].RelayName)
+	}
+
+	// Запрос escalate=1&exclude_relay=1 -> должен перевести на Relay 2 (Германия)
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/params?key="+c.UUID+"&escalate=1&exclude_relay=1", nil)
+	w2 := httptest.NewRecorder()
+	srv.HandleParams(w2, req2)
+	if w2.Header().Get("X-Escalate-Available") != "true" {
+		t.Fatalf("expected X-Escalate-Available=true, got %q", w2.Header().Get("X-Escalate-Available"))
+	}
+	var p2 ParamsResponse
+	if err := json.Unmarshal(w2.Body.Bytes(), &p2); err != nil || len(p2.Entries) == 0 {
+		t.Fatalf("unmarshal p2 failed: %v", err)
+	}
+	if p2.Entries[0].RelayID != 2 || p2.Entries[0].Host != "198.51.100.2" {
+		t.Fatalf("expected Relay 2 after escalate, got id=%d host=%q", p2.Entries[0].RelayID, p2.Entries[0].Host)
+	}
+
+	// Если и Германия деградирована -> X-Escalate-Available=false
+	srv.SetNodeStatusForTest("germany", "degraded", 300.0, 40.0)
+	req3 := httptest.NewRequest(http.MethodGet, "/v1/params?key="+c.UUID+"&escalate=1&exclude_relay=1", nil)
+	w3 := httptest.NewRecorder()
+	srv.HandleParams(w3, req3)
+	if w3.Header().Get("X-Escalate-Available") != "false" {
+		t.Fatalf("expected X-Escalate-Available=false when all alternatives degraded, got %q", w3.Header().Get("X-Escalate-Available"))
+	}
+}
+

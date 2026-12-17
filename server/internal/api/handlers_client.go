@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"sirin/server/internal/relays"
@@ -175,23 +177,41 @@ func (s *Server) HandleParams(w http.ResponseWriter, r *http.Request) {
 	var relayLoadHeader string
 
 	effectiveRelayID := 0
+	effectiveRelayName := "Нидерланды (Direct)"
 	isFallbackActive := false
+	isEscalate := r.URL.Query().Get("escalate") == "1"
+	escalateAvailable := false
 
 	if client != nil {
 		c := client
 		effectiveRelayID = c.RelayID
 
-		// Проверяем, деградирован ли назначенный маршрут, либо запрошена авто-балансировка (relay_id < 0) или эскалация скорости (escalate=1)
-		isEscalate := r.URL.Query().Get("escalate") == "1"
-		if effectiveRelayID < 0 || s.IsRelayDegraded(effectiveRelayID) || (isEscalate && effectiveRelayID == 0) {
-			pref := effectiveRelayID
-			if isEscalate && effectiveRelayID <= 0 {
-				pref = -1 // при эскалации скорости с прямого NL оцениваем релеи нейтрально
+		excludeRelay := -1
+		if rawExcl := strings.TrimSpace(r.URL.Query().Get("exclude_relay")); rawExcl != "" {
+			if parsed, err := strconv.Atoi(rawExcl); err == nil && parsed >= 0 {
+				excludeRelay = parsed
 			}
-			bestID, reason := s.SelectBestRelay(pref)
+		}
+		excludeHost := strings.TrimSpace(r.URL.Query().Get("exclude_host"))
+
+		// Проверяем, деградирован ли назначенный маршрут, либо запрошена авто-балансировка (relay_id < 0) или эскалация скорости (escalate=1)
+		if isEscalate {
+			if excludeRelay < 0 && excludeHost == "" {
+				excludeRelay = effectiveRelayID
+			}
+			bestID, reason, foundAlt := s.SelectBestRelayExcluding(-1, excludeRelay, excludeHost)
+			if foundAlt && bestID != effectiveRelayID && !s.IsRelayDegraded(bestID) {
+				log.Printf("[WARN] /v1/params: client %s (orig relay_id=%d, exclude_relay=%d, exclude_host=%q) escalating to relay_id=%d (%s)",
+					c.UUID, effectiveRelayID, excludeRelay, excludeHost, bestID, reason)
+				isFallbackActive = true
+				escalateAvailable = true
+				effectiveRelayID = bestID
+			}
+		} else if effectiveRelayID < 0 || s.IsRelayDegraded(effectiveRelayID) {
+			bestID, reason := s.SelectBestRelay(effectiveRelayID)
 			if bestID != effectiveRelayID {
-				log.Printf("[WARN] /v1/params: client %s (orig relay_id=%d, escalate=%v) balancing to relay_id=%d (%s)",
-					c.UUID, effectiveRelayID, isEscalate, bestID, reason)
+				log.Printf("[WARN] /v1/params: client %s (orig relay_id=%d) balancing to relay_id=%d (%s)",
+					c.UUID, effectiveRelayID, bestID, reason)
 				isFallbackActive = true
 				effectiveRelayID = bestID
 			}
@@ -200,6 +220,7 @@ func (s *Server) HandleParams(w http.ResponseWriter, r *http.Request) {
 		if effectiveRelayID == 0 {
 			// Прямой NL выход (по умолчанию или fallback)
 			isRelayClient = false
+			effectiveRelayName = "Нидерланды (Direct)"
 		} else if s.relays != nil {
 			if r, found := s.relays.GetByID(effectiveRelayID); found && r.Enabled {
 				vlessHost = r.Host
@@ -209,6 +230,11 @@ func (s *Server) HandleParams(w http.ResponseWriter, r *http.Request) {
 				if r.PortXHTTP > 0 {
 					xhttpPort = r.PortXHTTP
 				}
+				if strings.TrimSpace(r.Name) != "" {
+					effectiveRelayName = strings.TrimSpace(r.Name)
+				} else {
+					effectiveRelayName = fmt.Sprintf("Relay %d", r.ID)
+				}
 				activeClients := s.storage.List()
 				activeOnRelay := relays.CountActiveOnRelay(activeClients, r.ID)
 				relayLoadHeader = fmt.Sprintf("%d/%d", activeOnRelay, r.MaxClients)
@@ -216,13 +242,23 @@ func (s *Server) HandleParams(w http.ResponseWriter, r *http.Request) {
 			} else {
 				log.Printf("[WARN] /v1/params: client %s has unknown or disabled relay_id=%d, fallback to direct NL", c.UUID, effectiveRelayID)
 				isRelayClient = false
+				effectiveRelayID = 0
+				effectiveRelayName = "Нидерланды (Direct)"
 			}
 		} else if effectiveRelayID == 1 && s.cfg.Relay1Host != "" {
 			vlessHost = s.cfg.Relay1Host
+			effectiveRelayName = "Москва (Relay 1)"
 			isRelayClient = true
 		}
 	}
 
+	if isEscalate {
+		if escalateAvailable {
+			w.Header().Set("X-Escalate-Available", "true")
+		} else {
+			w.Header().Set("X-Escalate-Available", "false")
+		}
+	}
 	if isFallbackActive {
 		w.Header().Set("X-Fallback-Active", "true")
 		w.Header().Set("X-Effective-Relay", fmt.Sprintf("%d", effectiveRelayID))
@@ -270,6 +306,11 @@ func (s *Server) HandleParams(w http.ResponseWriter, r *http.Request) {
 			Transport: "udp",
 			SNI:       "",
 		})
+	}
+
+	for i := range entries {
+		entries[i].RelayID = effectiveRelayID
+		entries[i].RelayName = effectiveRelayName
 	}
 
 	resp.Entries = entries

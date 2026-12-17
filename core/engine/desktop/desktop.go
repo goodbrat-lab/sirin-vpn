@@ -96,6 +96,10 @@ type Status struct {
 	LastTx       int64
 	LastRx       int64
 	MTU          int32
+	SpeedState   int32
+	SpeedKbps    int64
+	SpeedLossPct int32
+	SpeedRttMs   int32
 }
 
 // CurrentStatus — статус ТЕКУЩЕЙ (последней) сессии движка.
@@ -108,8 +112,18 @@ func CurrentStatus() Status {
 		LastTx:       engine.LastTx(),
 		LastRx:       engine.LastRx(),
 		MTU:          engine.MTU(),
+		SpeedState:   engine.SpeedProbeState(),
+		SpeedKbps:    engine.SpeedProbeKbps(),
+		SpeedLossPct: engine.SpeedProbeLossPct(),
+		SpeedRttMs:   engine.SpeedProbeRttMs(),
 	}
 }
+
+// SetSpeedProbe включает/выключает автоматический ICMP-замер скорости в новых сессиях.
+func SetSpeedProbe(on bool) { engine.SetSpeedProbe(on) }
+
+// TriggerSpeedProbe запускает повторный замер скорости в текущей активной сессии.
+func TriggerSpeedProbe() bool { return engine.TriggerSpeedProbe() }
 
 // TunnelInfo — то, что выдал шлюз в ответе на AUTH: всё нужное, чтобы
 // настроить интерфейс TUN (`ifconfig utunN inet <IP> <Gateway> netmask ...`).

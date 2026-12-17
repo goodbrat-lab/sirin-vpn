@@ -68,9 +68,11 @@ type speedResult struct {
 }
 
 type speedProbe struct {
-	active atomic.Bool
-	state  atomic.Int32
-	res    atomic.Pointer[speedResult]
+	active  atomic.Bool
+	running atomic.Bool
+	lastRun atomic.Int64
+	state   atomic.Int32
+	res     atomic.Pointer[speedResult]
 
 	mu       sync.Mutex
 	startAt  time.Time
@@ -111,14 +113,28 @@ func (p *speedProbe) got() int {
 	return len(p.arrivals)
 }
 
-// runSpeedProbe — одна проба за сессию. Зовётся из startPumps отдельной
-// горутиной; на остановке сессии тихо уходит.
+// runSpeedProbe — стартовая проба сессии с паузой probeDelay.
 func (s *session) runSpeedProbe(p *speedProbe) {
-	select {
-	case <-s.ctx.Done():
+	s.runSpeedProbeOnce(p, probeDelay)
+}
+
+func (s *session) runSpeedProbeOnce(p *speedProbe, initialDelay time.Duration) {
+	if p == nil {
 		return
-	case <-time.After(probeDelay):
 	}
+	if !p.running.CompareAndSwap(false, true) {
+		return
+	}
+	defer p.running.Store(false)
+
+	if initialDelay > 0 {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(initialDelay):
+		}
+	}
+	p.lastRun.Store(time.Now().UnixNano())
 
 	ipStr, _ := lastAuthIP.Load().(string)
 	gwStr, _ := lastAuthGateway.Load().(string)
@@ -297,4 +313,23 @@ func SpeedProbeRttMs() int32 {
 		}
 	}
 	return 0
+}
+
+// TriggerSpeedProbe запускает повторный замер скорости в текущей активной сессии
+// (не чаще раза в 15 секунд и без параллельного наложения). Возвращает true, если замер запущен.
+func TriggerSpeedProbe() bool {
+	mu.Lock()
+	s := current
+	mu.Unlock()
+	if s == nil || s.probe == nil {
+		return false
+	}
+	if s.probe.running.Load() {
+		return false
+	}
+	if last := s.probe.lastRun.Load(); last > 0 && time.Since(time.Unix(0, last)) < 15*time.Second {
+		return false
+	}
+	go s.runSpeedProbeOnce(s.probe, 0)
+	return true
 }

@@ -16,7 +16,7 @@ import (
 	"sirin/engine/desktop"
 )
 
-var Version = "2.3.11"
+var Version = "2.3.12"
 
 func main() {
 	configPath := flag.String("config", "/etc/sirin/client.toml", "путь к конфигурационному файлу TOML")
@@ -91,6 +91,9 @@ func main() {
 	}
 
 	log.Printf("Запуск Sirin VPN Client v%s...", Version)
+	desktop.SetSpeedProbe(true)
+	writeRuntimeState(RuntimeState{State: "connecting", Transport: "Подключение..."})
+	defer removeRuntimeState()
 
 	cfg, err := LoadConfig(*configPath)
 	if err != nil {
@@ -220,6 +223,20 @@ func main() {
 	var forceVPNActive bool
 	var directWANActive bool
 	var dohCanaryActive bool
+
+	watchdog := NewHealthWatchdog(
+		cfg,
+		&tunnelReady,
+		func() *AntiDPIServer {
+			extMu.Lock()
+			defer extMu.Unlock()
+			return antiDPIServer
+		},
+		func(reason string) {
+			log.Printf("[watchdog] Инициирован плавный перезапуск сессии для перехода на лучший сервер: %s", reason)
+			handle.Stop()
+		},
+	)
 
 	stopDnsExtensions := func() {
 		extMu.Lock()
@@ -456,6 +473,7 @@ func main() {
 				}
 				// Подтверждаем успешное OTA-обновление (снимаем 90s watchdog отката)
 				ConfirmPendingUpdate()
+				writeRuntimeState(watchdog.BuildRuntimeSnapshot("connected"))
 			case "log":
 				// Логи выводятся в реальном времени через desktopCfg.LogFunc
 			case "stopping":
@@ -478,6 +496,7 @@ func main() {
 	}()
 
 	go RunAutoUpdateLoop(ctx, cfg, *configPath)
+	go watchdog.Run(ctx)
 	// Если работает отдельный Out-of-Band сервис /etc/init.d/sirin-assist, не дублируем поллинг внутри VPN-демона.
 	// Встроенный цикл запускается только как страховка на старых/нестандартных установках без sirin-assist.
 	if !isAssistDaemonRunning() {

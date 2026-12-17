@@ -202,19 +202,42 @@ function formatUptime(sec) {
 	return parts.join(' ');
 }
 
-function formatTransportHuman(tr) {
-	if (!tr) return 'Определение...';
-	var u = tr.toUpperCase();
-	if (u.indexOf('ZAPRET2 (LAZY VPN)') !== -1) {
-		return 'Zapret 2 Активен (VPN в спящем режиме — 0 Байт на сервер)';
+function formatBytesHuman(b) {
+	b = Number(b) || 0;
+	if (b >= 1073741824) return (b / 1073741824).toFixed(1) + ' ГБ';
+	if (b >= 1048576) return (b / 1048576).toFixed(1) + ' МБ';
+	if (b >= 1024) return Math.round(b / 1024) + ' КБ';
+	return b + ' Б';
+}
+
+function formatTransportHuman(tr, rt) {
+	if (rt && typeof rt === 'object') {
+		if (rt.state === 'connecting') return 'Подключение к серверу...';
+		if (rt.state === 'switching') return 'Переключение на более быстрый сервер...';
+		var parts = [];
+		if (rt.transport) parts.push(rt.transport);
+		if (rt.relay_label) parts.push(rt.relay_label);
+		var line = parts.length ? parts.join(' • ') : (tr || 'Подключение...');
+		if (rt.antidpi_enabled) {
+			if (rt.antidpi_direct_bytes > 0) {
+				line += ' + Zapret 2 (экономия: ' + formatBytesHuman(rt.antidpi_direct_bytes) + ')';
+			} else {
+				line += ' + Zapret 2';
+			}
+		}
+		if (rt.speed_state === 2 && rt.speed_kbps > 0) {
+			var mbps = (rt.speed_kbps / 1000).toFixed(1);
+			var qIcon = (rt.quality === 'poor') ? '🔴' : (rt.quality === 'degraded' ? '🟡' : '🟢');
+			line += '  [' + qIcon + ' ' + rt.speed_rtt_ms + ' мс • ' + mbps + ' Мбит/с]';
+		} else if (rt.speed_state === 3) {
+			line += '  [🔴 Нет отклика шлюза]';
+		} else if (rt.speed_state === 1) {
+			line += '  [⏳ Замер канала...]';
+		}
+		return line;
 	}
-	if (u.indexOf('VLESS') !== -1) {
-		return 'Zapret 2 + Защищённый туннель VLESS Reality';
-	}
-	if (u.indexOf('UDP') !== -1) {
-		return 'Zapret 2 + Скоростной туннель Noise UDP';
-	}
-	return u;
+	if (!tr) return 'Подключение...';
+	return tr;
 }
 
 function clearEl(el) {
@@ -446,7 +469,7 @@ return view.extend({
 		var transportNode = E('span', {
 			id: 'sirin-transport',
 			style: 'font-weight: bold; color: #0069d9;'
-		}, status.transport ? formatTransportHuman(status.transport) : '—');
+		}, status.running ? formatTransportHuman(status.transport, status.runtime) : '—');
 
 		var uptimeNode = E('span', { id: 'sirin-uptime' }, formatUptime(status.uptime_sec));
 		var versionNode = E('span', { id: 'sirin-version', style: 'font-weight: bold;' }, status.version || '2.3.7');
@@ -520,18 +543,17 @@ return view.extend({
 			statusBadge.className = isRunning ? 'label success' : 'label warning';
 			statusBadge.textContent = isRunning ? ('Защита активна (PID: ' + (currentStatus.pid || '—') + ')') : 'Защита остановлена';
 
-			versionNode.textContent = currentStatus.version || '2.3.7';
-			transportNode.textContent = isRunning ? formatTransportHuman(currentStatus.transport) : '—';
+			versionNode.textContent = currentStatus.version || '2.3.12';
+			transportNode.textContent = isRunning ? formatTransportHuman(currentStatus.transport, currentStatus.runtime) : '—';
+			if (isRunning && currentStatus.runtime && currentStatus.runtime.last_switch_reason) {
+				transportNode.title = 'Последнее автопереключение: ' + currentStatus.runtime.last_switch_reason + (currentStatus.runtime.last_switch_at ? (' (' + currentStatus.runtime.last_switch_at + ')') : '');
+			} else {
+				transportNode.title = '';
+			}
 			uptimeNode.textContent = isRunning ? formatUptime(currentStatus.uptime_sec) : '—';
 
 			var ra = currentStatus.remote_assist || {};
-			if (!isRunning) {
-				assistBadge.className = 'label';
-				assistBadge.style.backgroundColor = '#6c757d';
-				assistBadge.style.color = '#fff';
-				assistBadge.textContent = 'Удалённая поддержка: остановлена';
-				assistBadge.title = 'Служба Sirin VPN остановлена';
-			} else if (ra.enabled === false) {
+			if (ra.enabled === false) {
 				assistBadge.className = 'label';
 				assistBadge.style.backgroundColor = '#6c757d';
 				assistBadge.style.color = '#fff';
@@ -542,7 +564,13 @@ return view.extend({
 				assistBadge.style.backgroundColor = '';
 				assistBadge.style.color = '';
 				assistBadge.textContent = '🔐 Удалённая поддержка: онлайн (' + (ra.auth || 'Ed25519') + ')';
-				assistBadge.title = 'Роутер на связи с сервером поддержки. Защита команд: ' + (ra.auth || 'Ed25519') + (ra.model ? (' | ' + ra.model) : '') + (ra.last_ok ? (' | ' + ra.last_ok) : '');
+				assistBadge.title = 'Независимый Out-of-Band сервис на связи с сервером поддержки. Защита команд: ' + (ra.auth || 'Ed25519') + (ra.model ? (' | ' + ra.model) : '') + (ra.last_ok ? (' | ' + ra.last_ok) : '');
+			} else if (!isRunning && !ra.enabled) {
+				assistBadge.className = 'label';
+				assistBadge.style.backgroundColor = '#6c757d';
+				assistBadge.style.color = '#fff';
+				assistBadge.textContent = 'Удалённая поддержка: остановлена';
+				assistBadge.title = 'Служба Sirin VPN остановлена';
 			} else {
 				assistBadge.className = 'label warning';
 				assistBadge.style.backgroundColor = '';

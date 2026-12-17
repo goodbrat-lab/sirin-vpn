@@ -257,22 +257,59 @@ func SplitTLSRecordAndSend(dst net.Conn, data []byte, splitPos int, sni string, 
 	return FragmentAndSend(dst, data, splitPos, sniOffset)
 }
 
+// AntiDPIStats — реальные счётчики работы Zapret 2 (Anti-DPI) на роутере.
+type AntiDPIStats struct {
+	DirectConns    int64
+	DirectBytes    int64
+	FallbackConns  int64
+	ThrottledConns int64
+}
+
 // AntiDPIServer — прозрачный прокси для прямого обхода ТСПУ для выбранных сервисов.
 type AntiDPIServer struct {
-	cfg              AntiDPIConfig
-	mu               sync.Mutex
-	listener         net.Listener
-	cancel           context.CancelFunc
-	stopped          atomic.Bool
-	wg               sync.WaitGroup
-	wanDialer        *net.Dialer
-	vpnDialer        *net.Dialer
-	bufferPool       sync.Pool
-	vpnFallbackCache sync.Map // ключ: sni или IP или "*.basedomain" (string) -> значение: time.Time (время истечения кэша)
-	wildcardFails    sync.Map // ключ: baseDomain (string) -> значение: *failCounter
-	promotedIPs      sync.Map // ключ: IP (string) -> значение: time.Time
-	promotedDomains  sync.Map // ключ: domain (string) -> значение: time.Time (истечение WildcardBlockedTTL)
-	dnsmasqMu        sync.Mutex
+	cfg                AntiDPIConfig
+	mu                 sync.Mutex
+	listener           net.Listener
+	cancel             context.CancelFunc
+	stopped            atomic.Bool
+	wg                 sync.WaitGroup
+	wanDialer          *net.Dialer
+	vpnDialer          *net.Dialer
+	bufferPool         sync.Pool
+	vpnFallbackCache   sync.Map // ключ: sni или IP или "*.basedomain" (string) -> значение: time.Time (время истечения кэша)
+	wildcardFails      sync.Map // ключ: baseDomain (string) -> значение: *failCounter
+	promotedIPs        sync.Map // ключ: IP (string) -> значение: time.Time
+	promotedDomains    sync.Map // ключ: domain (string) -> значение: time.Time (истечение WildcardBlockedTTL)
+	dnsmasqMu          sync.Mutex
+	statDirectConns    atomic.Int64
+	statDirectBytes    atomic.Int64
+	statFallbackConns  atomic.Int64
+	statThrottledConns atomic.Int64
+}
+
+func (s *AntiDPIServer) SnapshotStats() AntiDPIStats {
+	if s == nil {
+		return AntiDPIStats{}
+	}
+	return AntiDPIStats{
+		DirectConns:    s.statDirectConns.Load(),
+		DirectBytes:    s.statDirectBytes.Load(),
+		FallbackConns:  s.statFallbackConns.Load(),
+		ThrottledConns: s.statThrottledConns.Load(),
+	}
+}
+
+func isThrottleMonitoredDomain(sni string) bool {
+	low := strings.ToLower(strings.TrimSpace(sni))
+	if low == "" {
+		return false
+	}
+	for _, suffix := range []string{"googlevideo.com", "ytimg.com", "cdninstagram.com", "fbcdn.net"} {
+		if low == suffix || strings.HasSuffix(low, "."+suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *AntiDPIServer) getListener() net.Listener {
@@ -633,13 +670,32 @@ func (s *AntiDPIServer) handleConn(ctx context.Context, clientConn net.Conn) {
 			probeTimeout,
 		)
 		if desyncErr == nil && remoteConn != nil {
+			s.statDirectConns.Add(1)
 			if len(firstReply) > 0 {
+				s.statDirectBytes.Add(int64(len(firstReply)))
 				if _, werr := clientConn.Write(firstReply); werr != nil {
 					remoteConn.Close()
 					return
 				}
 			}
-			pipeConnWithStallDetect(clientConn, remoteConn, &s.bufferPool, len(firstReply), 3*time.Second, func(totalRx int64) {
+			var throttleOpts *throttleMonitorOpts
+			if isThrottleMonitoredDomain(sni) {
+				throttleOpts = &throttleMonitorOpts{
+					minBytesPerSec:       50 * 1024, // 400 кбит/с — отсекает ТСПУ-шейпинг YouTube (64–200 кбит/с)
+					minActiveBytesPerSec: 512,
+					lowWindowsTrigger:    4,
+					sampleInterval:       time.Second,
+					onThrottle: func(totalRx int64, avgKbps int64) {
+						s.statThrottledConns.Add(1)
+						s.recordFailure(exactKey, baseDomain)
+						zapret.GlobalEngine.RecordFailure(sni, targetAddr.IP.String(), baseDomain)
+						s.promoteIPToVPN(targetAddr.IP.String())
+						log.Printf("[antidpi] Обнаружен throttling ТСПУ (~%d кбит/с, получено %d Б) для %q (%s) -> перевод на VPN",
+							avgKbps, totalRx, sni, targetAddr)
+					},
+				}
+			}
+			pipeConnWithMonitors(clientConn, remoteConn, &s.bufferPool, len(firstReply), 3*time.Second, func(totalRx int64) {
 				s.recordFailure(exactKey, baseDomain)
 				zapret.GlobalEngine.RecordFailure(sni, targetAddr.IP.String(), baseDomain)
 				s.promoteIPToVPN(targetAddr.IP.String())
@@ -650,7 +706,7 @@ func (s *AntiDPIServer) handleConn(ctx context.Context, clientConn net.Conn) {
 				if tc, ok := clientConn.(*net.TCPConn); ok {
 					_ = tc.SetLinger(0) // мгновенный RST клиенту для переоткрытия через @force_vpn_cidrs
 				}
-			})
+			}, throttleOpts, &s.statDirectBytes)
 			remoteConn.Close()
 			return
 		}
@@ -670,6 +726,7 @@ func (s *AntiDPIServer) handleConn(ctx context.Context, clientConn net.Conn) {
 	s.promoteIPToVPN(targetAddr.IP.String())
 
 	// 2. Fallback через защищённый VPN-туннель (SO_MARK = 0x1), если провайдер глушит IP/соединение
+	s.statFallbackConns.Add(1)
 	vpnConn, verr := s.vpnDialer.DialContext(ctx, "tcp", targetAddr.String())
 	if verr != nil {
 		log.Printf("[antidpi] Ошибка подключения к %s (WAN и VPN fallback): %v", targetAddr, verr)
@@ -688,6 +745,13 @@ func pipeConn(c1, c2 net.Conn, pool *sync.Pool) {
 	pipeConnWithStallDetect(c1, c2, pool, 0, 0, nil)
 }
 
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
 func isConnResetErr(err error) bool {
 	if err == nil {
 		return false
@@ -699,11 +763,23 @@ func isConnResetErr(err error) bool {
 	return strings.Contains(msg, "connection reset by peer") || strings.Contains(msg, "forcibly closed by the remote host")
 }
 
+type throttleMonitorOpts struct {
+	minBytesPerSec       int64
+	minActiveBytesPerSec int64
+	lowWindowsTrigger    int
+	sampleInterval       time.Duration
+	onThrottle           func(totalRx int64, avgKbps int64)
+}
+
 // pipeConnWithStallDetect соединяет clientConn и remoteConn, дополнительно отслеживая:
 //  1. «тихую заморозку ТСПУ на 16 КБ» (клиент отправил запрос и ждёт ответа, totalRx в [1..64 КБ],
 //     а входящий поток от сервера замер на 0 Б/с дольше stallTimeout);
 //  2. ранний TCP RST (ECONNRESET) от ТСПУ после TLS handshake (totalRx <= 64 КБ).
 func pipeConnWithStallDetect(clientConn, remoteConn net.Conn, pool *sync.Pool, initialServerBytes int, stallTimeout time.Duration, onStall func(totalRx int64)) {
+	pipeConnWithMonitors(clientConn, remoteConn, pool, initialServerBytes, stallTimeout, onStall, nil, nil)
+}
+
+func pipeConnWithMonitors(clientConn, remoteConn net.Conn, pool *sync.Pool, initialServerBytes int, stallTimeout time.Duration, onStall func(totalRx int64), throttle *throttleMonitorOpts, directBytesCounter *atomic.Int64) {
 	errCh := make(chan error, 2)
 	done := make(chan struct{})
 
@@ -759,6 +835,52 @@ func pipeConnWithStallDetect(clientConn, remoteConn net.Conn, pool *sync.Pool, i
 		}()
 	}
 
+	if throttle != nil && throttle.onThrottle != nil && throttle.lowWindowsTrigger > 0 {
+		interval := throttle.sampleInterval
+		if interval <= 0 {
+			interval = time.Second
+		}
+		go func() {
+			t := time.NewTicker(interval)
+			defer t.Stop()
+			prevRx := totalServerRx.Load()
+			lowStreak := 0
+			var accBytes int64
+			for {
+				select {
+				case <-done:
+					return
+				case <-t.C:
+					curRx := totalServerRx.Load()
+					delta := curRx - prevRx
+					prevRx = curRx
+					// Детектор throttling включается только после прохождения начальной зоны 64 КБ
+					if curRx <= 64*1024 {
+						lowStreak = 0
+						accBytes = 0
+						continue
+					}
+					bytesPerSec := delta * int64(time.Second) / int64(interval)
+					if bytesPerSec >= throttle.minActiveBytesPerSec && bytesPerSec < throttle.minBytesPerSec {
+						lowStreak++
+						accBytes += delta
+						if lowStreak >= throttle.lowWindowsTrigger {
+							totalDur := time.Duration(lowStreak) * interval
+							avgKbps := (accBytes * 8) / maxInt64(int64(totalDur/time.Millisecond), 1)
+							throttle.onThrottle(curRx, avgKbps)
+							_ = remoteConn.Close()
+							_ = clientConn.Close()
+							return
+						}
+					} else {
+						lowStreak = 0
+						accBytes = 0
+					}
+				}
+			}
+		}()
+	}
+
 	// remote -> client
 	go func() {
 		bufPtr := pool.Get().(*[]byte)
@@ -768,6 +890,9 @@ func pipeConnWithStallDetect(clientConn, remoteConn net.Conn, pool *sync.Pool, i
 			nr, rerr := remoteConn.Read(buf)
 			if nr > 0 {
 				totalServerRx.Add(int64(nr))
+				if directBytesCounter != nil {
+					directBytesCounter.Add(int64(nr))
+				}
 				lastServerRxNano.Store(time.Now().UnixNano())
 				waitingForServer.Store(false)
 				if _, werr := clientConn.Write(buf[:nr]); werr != nil {

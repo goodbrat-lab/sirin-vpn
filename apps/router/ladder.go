@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,10 +21,24 @@ import (
 )
 
 const (
-	defaultVlessUUID  = "5f26ebc3-6eb0-45fb-a490-c8c92b86b644"
-	udpDemoteFlagPath = "/tmp/sirin_udp_demoted"
-	udpDemoteTTL      = 30 * time.Minute
+	defaultVlessUUID      = "5f26ebc3-6eb0-45fb-a490-c8c92b86b644"
+	udpDemoteFlagPath     = "/tmp/sirin_udp_demoted"
+	udpDemoteTTL          = 30 * time.Minute
+	escalatedParamsMaxTTL = 30 * time.Minute
 )
+
+var escalatedParamsPath = "/tmp/sirin_escalated_params.json"
+
+// LadderMeta хранит метаданные выбранного сервера/релея из последнего /v1/params
+// для честного отображения в RuntimeState и работы Health Watchdog.
+type LadderMeta struct {
+	RelayID     int
+	RelayName   string
+	PrimaryHost string
+	PrimaryPort int
+}
+
+var currentLadderMeta LadderMeta
 
 func resolveVLESSUUID(entryUUID string) string {
 	if u := strings.TrimSpace(entryUUID); u != "" {
@@ -112,6 +128,8 @@ type ParamsEntry struct {
 	SID        string   `json:"sid"`
 	Path       string   `json:"path,omitempty"`
 	Mode       string   `json:"mode,omitempty"`
+	RelayID    int      `json:"relay_id,omitempty"`
+	RelayName  string   `json:"relay_name,omitempty"`
 	TurnBackup string   `json:"turn_backup,omitempty"`
 	TurnRealm  string   `json:"turn_realm,omitempty"`
 	VKHashes   []string `json:"vk_hashes,omitempty"`
@@ -180,6 +198,13 @@ func buildLadder(cfg *Config) (*engine.Ladder, string, []string, error) {
 
 	useAPI := cfg.Password != "" && cfg.APIURL != "" &&
 		cfg.APIURL != "none" && cfg.APIURL != "off" && cfg.APIURL != "disabled"
+
+	// 0. Проверяем, не переключил ли нас Health Watchdog недавно на резервный сервер (< 30 мин)
+	if escResp := loadEscalatedParams(); escResp != nil && len(escResp.Entries) > 0 {
+		log.Printf("[ladder] Использование активного маршрута после автопереключения (%d узлов, relay=%q)",
+			len(escResp.Entries), escResp.Entries[0].RelayName)
+		return buildFromParams(escResp, cfg.Gateway, wlCfg)
+	}
 
 	// 1. Запрос к основному API
 	if useAPI {
@@ -277,6 +302,98 @@ func fetchOneParamsURL(client *http.Client, u string) (*ParamsResponse, error) {
 	return &paramsResp, nil
 }
 
+func saveEscalatedParams(resp *ParamsResponse) {
+	if resp == nil || len(resp.Entries) == 0 {
+		return
+	}
+	data, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	tmp := escalatedParamsPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err == nil {
+		_ = os.Rename(tmp, escalatedParamsPath)
+	}
+}
+
+func loadEscalatedParams() *ParamsResponse {
+	info, err := os.Stat(escalatedParamsPath)
+	if err != nil {
+		return nil
+	}
+	if time.Since(info.ModTime()) >= escalatedParamsMaxTTL {
+		_ = os.Remove(escalatedParamsPath)
+		return nil
+	}
+	data, err := os.ReadFile(escalatedParamsPath)
+	if err != nil {
+		return nil
+	}
+	var resp ParamsResponse
+	if err := json.Unmarshal(data, &resp); err != nil || len(resp.Entries) == 0 {
+		return nil
+	}
+	return &resp
+}
+
+// fetchEscalatedParams запрашивает альтернативный более быстрый маршрут у sirinapi через физический WAN (SO_MARK=0x2).
+func fetchEscalatedParams(ctx context.Context, apiBase, key string, excludeRelay int, excludeHost string) (*ParamsResponse, bool, error) {
+	client := newRemoteAssistHTTPClient(8 * time.Second)
+	cleanBase := strings.TrimRight(strings.TrimSpace(apiBase), "/")
+	if cleanBase == "" {
+		cleanBase = "https://crp.guseynovia.ru"
+	}
+	q := url.Values{}
+	q.Set("key", key)
+	q.Set("escalate", "1")
+	if excludeRelay >= 0 {
+		q.Set("exclude_relay", strconv.Itoa(excludeRelay))
+	}
+	if strings.TrimSpace(excludeHost) != "" {
+		q.Set("exclude_host", strings.TrimSpace(excludeHost))
+	}
+	u := cleanBase + "/v1/params?" + q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return nil, false, err
+	}
+	var parsed ParamsResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, false, err
+	}
+	avail := !strings.EqualFold(resp.Header.Get("X-Escalate-Available"), "false")
+	return &parsed, avail, nil
+}
+
+// probeTCPHostViaWAN выполняет быструю проверку TCP-доступности нового сервера напрямую через WAN (SO_MARK=0x2).
+func probeTCPHostViaWAN(ctx context.Context, host string, port int, timeout time.Duration) error {
+	if strings.TrimSpace(host) == "" || port <= 0 {
+		return fmt.Errorf("invalid target %s:%d", host, port)
+	}
+	d := &net.Dialer{
+		Timeout: timeout,
+		Control: markWanSocket,
+	}
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	return nil
+}
+
 func buildFromParams(resp *ParamsResponse, fallbackGw string, wlCfg WhitelistFallbackConfig) (*engine.Ladder, string, []string, error) {
 	if wlCfg.Enabled && strings.ToLower(wlCfg.Mode) == "always" {
 		log.Printf("[ladder] Режим Whitelist Fallback: ALWAYS (подключение только через отечественные WebRTC TURN VK/DION)")
@@ -297,6 +414,20 @@ func buildFromParams(resp *ParamsResponse, fallbackGw string, wlCfg WhitelistFal
 	}
 	if len(resp.Entries) > 0 && resp.Entries[0].Host != "" {
 		gateway = resp.Entries[0].Host
+		label := strings.TrimSpace(resp.Entries[0].RelayName)
+		if label == "" {
+			if resp.Entries[0].RelayID == 0 {
+				label = "Нидерланды (Direct)"
+			} else {
+				label = fmt.Sprintf("Relay %d", resp.Entries[0].RelayID)
+			}
+		}
+		currentLadderMeta = LadderMeta{
+			RelayID:     resp.Entries[0].RelayID,
+			RelayName:   label,
+			PrimaryHost: resp.Entries[0].Host,
+			PrimaryPort: resp.Entries[0].Port,
+		}
 	}
 
 	hasEntries := false

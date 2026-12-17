@@ -35,6 +35,8 @@ type ParamsEntry struct {
 	SID       string   `json:"sid,omitempty"`
 	Path      string   `json:"path,omitempty"`
 	Mode      string   `json:"mode,omitempty"`
+	RelayID   int      `json:"relay_id,omitempty"`
+	RelayName string   `json:"relay_name,omitempty"`
 }
 
 // ParamsRelay — секция relay в /v1/params.

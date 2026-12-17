@@ -254,6 +254,13 @@ func (s *Server) resolveRelayNodeKey(relayID int) string {
 // SelectBestRelay адаптивно выбирает лучший узел подключения (0 = Direct NL, >0 = Relay ID)
 // на основе RTT, потерь пакетов, статуса деградации и текущей загрузки.
 func (s *Server) SelectBestRelay(preferredID int) (int, string) {
+	id, reason, _ := s.SelectBestRelayExcluding(preferredID, -1, "")
+	return id, reason
+}
+
+// SelectBestRelayExcluding выбирает лучший узел подключения, исключая указанный excludeID и/или excludeHost.
+// Возвращает (bestID, reason, foundCandidate).
+func (s *Server) SelectBestRelayExcluding(preferredID int, excludeID int, excludeHost string) (int, string, bool) {
 	candidates := []int{0} // 0 = Direct NL всегда кандидат
 
 	if s.relays != nil {
@@ -267,6 +274,8 @@ func (s *Server) SelectBestRelay(preferredID int) (int, string) {
 	bestID := 0
 	bestScore := 1e9
 	bestReason := "direct"
+	foundAny := false
+	exclHost := strings.TrimSpace(excludeHost)
 
 	// Собираем активных клиентов для расчёта текущей нагрузки на релеи
 	var activeClients []*Client
@@ -279,6 +288,19 @@ func (s *Server) SelectBestRelay(preferredID int) (int, string) {
 	}
 
 	for _, id := range candidates {
+		if excludeID >= 0 && id == excludeID {
+			continue
+		}
+		if exclHost != "" {
+			if id == 0 && (strings.EqualFold(s.cfg.ServerHost, exclHost) || strings.EqualFold(s.cfg.VLESSHost, exclHost)) {
+				continue
+			}
+			if id > 0 && s.relays != nil {
+				if r, found := s.relays.GetByID(id); found && strings.EqualFold(r.Host, exclHost) {
+					continue
+				}
+			}
+		}
 		var nodeKey string
 		var maxClients int
 		var portVLESS int
@@ -362,10 +384,11 @@ func (s *Server) SelectBestRelay(preferredID int) (int, string) {
 			bestScore = score
 			bestID = id
 			bestReason = fmt.Sprintf("node=%s rtt=%.1f loss=%.1f%% score=%.1f", nodeKey, rtt, loss, score)
+			foundAny = true
 		}
 	}
 
-	return bestID, bestReason
+	return bestID, bestReason, foundAny
 }
 
 // IsNodeDegraded проверяет, помечен ли узел как degraded (с TTL 3 минуты).
