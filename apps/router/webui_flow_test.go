@@ -42,16 +42,16 @@ func TestNftablesPSNSTUNViaVPNAndDirectExcludes(t *testing.T) {
 	if !strings.Contains(rules, wantRule) {
 		t.Fatalf("expected PSN STUN VPN rule %q in nftables:\n%s", wantRule, rules)
 	}
-	for _, dom := range []string{"dl.playstation.net", "ena.net.playstation.net", "update.playstation.net"} {
+	for _, dom := range []string{"playstation.com", "playstation.net", "sonyentertainmentnetwork.com"} {
 		found := false
-		for _, ex := range PSNProxyDefaultExcludes {
+		for _, ex := range PlayStationDirectWANDomains {
 			if ex == dom {
 				found = true
 				break
 			}
 		}
 		if !found {
-			t.Fatalf("expected %q in PSNProxyDefaultExcludes: %v", dom, PSNProxyDefaultExcludes)
+			t.Fatalf("expected %q in PlayStationDirectWANDomains: %v", dom, PlayStationDirectWANDomains)
 		}
 	}
 }

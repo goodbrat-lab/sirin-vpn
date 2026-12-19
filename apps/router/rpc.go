@@ -905,7 +905,7 @@ func rpcGetForceVPNConfig(configPath string) (map[string]any, error) {
 		domains = cfg.ForceVPN.Domains
 		cidrs = cfg.ForceVPN.CIDRs
 	} else {
-		services = []string{"ai", "dev", "media", "spotify", "autodesk", "adobe", "jetbrains", "figma", "notion", "canva", "nvidia", "playstation"}
+		services = []string{"ai", "dev", "media", "spotify", "autodesk", "adobe", "jetbrains", "figma", "notion", "canva", "nvidia"}
 	}
 	if services == nil {
 		services = []string{}

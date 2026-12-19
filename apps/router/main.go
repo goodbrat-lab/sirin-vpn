@@ -518,6 +518,10 @@ func main() {
 					} else {
 						smartCfg.DirectWANDomains = append([]string(nil), PSNProxyDefaultExcludes...)
 					}
+				} else if psnCfg == nil && !hasPlayStationInFV && cfg.SplitTunnel != nil && cfg.SplitTunnel.UseRuDirect != nil && *cfg.SplitTunnel.UseRuDirect {
+					// По умолчанию весь PSN идёт единым прямым маршрутом через WAN (без прописывания MAC консолей),
+					// а зарубежный STUN (UDP 3478-3480) автоматически уходит через VPN для Тип NAT 2.
+					smartCfg.DirectWANDomains = append([]string(nil), PlayStationDirectWANDomains...)
 				}
 				smartCfg.DirectWANDomains = mergeDirectWANDomains(smartCfg.DirectWANDomains, AIUnlockerDirectWANDomains)
 				if cfg.GetSplitDomainOptions().Enabled && cfg.SplitTunnel != nil {

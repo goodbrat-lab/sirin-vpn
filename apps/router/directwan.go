@@ -17,6 +17,18 @@ var AIUnlockerDirectWANDomains = []string{
 	"nova.gratis",
 }
 
+// PlayStationDirectWANDomains — домены PlayStation Network, направляемые единым маршрутом
+// напрямую через WAN (mark 0x2), когда пользователь не включил playstation в [force_vpn]
+// или [service_proxy]. Исключает рассинхрон IP при тесте скорости PS4/PS5 и разгружает VPS.
+var PlayStationDirectWANDomains = []string{
+	"playstation.com",
+	"playstation.net",
+	"playstation.org",
+	"sonyentertainmentnetwork.com",
+	"sie.com",
+	"sony.com",
+}
+
 // AIUnlockerDirectWANStaticCIDRs — статические IPv4-адреса AI Unlocker (dns-ai-endpoints.json),
 // зашитые в статический nftables-сет @direct_wan_static (переживают reconcileRouting).
 var AIUnlockerDirectWANStaticCIDRs = []string{
