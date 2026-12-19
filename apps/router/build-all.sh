@@ -55,8 +55,7 @@ for bin in "$OUT"/sirin-client-*; do
     arch=$(basename "$bin" | sed 's/sirin-client-//')
     if [ -f "$OUT/sirin-assist-$arch" ]; then
         tar -czf "$OUT/sirin-client-$VERSION-$arch.tar.gz" \
-            -C "$OUT" "sirin-client-$arch" \
-            -C "$OUT" "sirin-assist-$arch" \
+            -C "$OUT" "sirin-client-$arch" "sirin-assist-$arch" \
             -C "$ROOT_DIR" "init.d/sirin" \
             -C "$ROOT_DIR" "init.d/sirin-assist" \
             -C "$ROOT_DIR" "hotplug.d/99-sirin" \
