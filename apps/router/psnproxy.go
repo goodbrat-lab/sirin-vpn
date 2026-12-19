@@ -65,6 +65,8 @@ var PSNProxyDefaultDomains = []string{
 // арендованный прокси не нужно, магазин и чекаут работают без них.
 var PSNProxyDefaultExcludes = []string{
 	"dl.playstation.net",
+	"ena.net.playstation.net",
+	"update.playstation.net",
 }
 
 // psnWarmHosts — ключевые хосты магазина, авторизации и чекаута для прогрева @psn_proxy_cidrs.
@@ -111,6 +113,8 @@ var ServiceProxyDefaultPresets = map[string]struct {
 		},
 		Excludes: []string{
 			"dl.playstation.net",
+			"ena.net.playstation.net",
+			"update.playstation.net",
 		},
 	},
 	"netflix": {

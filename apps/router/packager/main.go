@@ -21,7 +21,7 @@ type PackageFile struct {
 
 func main() {
 	distDir := flag.String("dist", "dist", "Path to dist directory")
-	version := flag.String("version", "2.3.20", "Package version")
+	version := flag.String("version", "2.3.21", "Package version")
 	flag.Parse()
 
 	absDist, err := filepath.Abs(*distDir)

@@ -954,6 +954,13 @@ func generateNftablesRules(tunName, lanIface, mode string, localCIDRs, splitCIDR
 	b.WriteString("        type filter hook prerouting priority -90; policy accept;\n")
 	b.WriteString(fmt.Sprintf("        iifname != \"%s\" return\n", lanIface))
 	b.WriteString("        ip daddr @local_cidrs return\n")
+	// Зарубежный STUN (PlayStation NAT check 3478-3480 / WebRTC) направляем через VPN (0x1),
+	// чтобы ТСПУ не блокировал AWS UDP-ответы и не вызывал «Тип NAT: сбой» на PS4/PS5 даже при прямом WAN.
+	if mode != "only" && len(splitCIDRs) > 0 {
+		b.WriteString("        ip daddr != @split_cidrs udp dport { 3478, 3479, 3480 } meta mark set 0x00000001 return\n")
+	} else {
+		b.WriteString("        udp dport { 3478, 3479, 3480 } meta mark set 0x00000001 return\n")
+	}
 	for _, dr := range deviceRules {
 		mac, err := normalizeMAC(dr.MAC)
 		if err != nil {
@@ -1418,8 +1425,18 @@ func generateFlowOffloadRules(lanIface, wanIface, tunName string, hwOffload bool
 	return b.String()
 }
 
+func isPPPoEOrTunnelWAN(wanIface string) bool {
+	w := strings.ToLower(strings.TrimSpace(wanIface))
+	return strings.HasPrefix(w, "pppoe-") || strings.HasPrefix(w, "pptp-") || strings.HasPrefix(w, "l2tp-")
+}
+
 func applyFlowOffloadNftables(lanIface, wanIface, tunName string) {
 	if lanIface == "" || wanIface == "" || lanIface == wanIface {
+		return
+	}
+	if isPPPoEOrTunnelWAN(wanIface) {
+		_ = exec.Command("nft", "delete", "table", "ip", "sirin_offload").Run()
+		log.Printf("[route] Flow Offload пропущен для %s (защита PPPoE MTU 1492 и исходящего TCP upload)", wanIface)
 		return
 	}
 	for _, hw := range []bool{true, false} {

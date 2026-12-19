@@ -7,7 +7,7 @@ ROOT_DIR="$(pwd)"
 OUT=dist
 mkdir -p "$OUT"
 
-VERSION=${VERSION:-2.3.20}
+VERSION=${VERSION:-2.3.21}
 LDFLAGS="-s -w -X main.Version=$VERSION"
 
 echo "Building sirin-client and standalone sirin-assist v$VERSION for 5 architectures..."

@@ -18,7 +18,7 @@ import (
 	"sirin/engine/desktop"
 )
 
-var Version = "2.3.20"
+var Version = "2.3.21"
 
 func main() {
 	configPath := flag.String("config", "/etc/sirin/client.toml", "путь к конфигурационному файлу TOML")
@@ -516,7 +516,7 @@ func main() {
 					if psnCfg != nil && len(psnCfg.Excludes()) > 0 {
 						smartCfg.DirectWANDomains = psnCfg.Excludes()
 					} else {
-						smartCfg.DirectWANDomains = []string{"dl.playstation.net"}
+						smartCfg.DirectWANDomains = append([]string(nil), PSNProxyDefaultExcludes...)
 					}
 				}
 				smartCfg.DirectWANDomains = mergeDirectWANDomains(smartCfg.DirectWANDomains, AIUnlockerDirectWANDomains)

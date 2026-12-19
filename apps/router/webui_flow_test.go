@@ -29,6 +29,31 @@ func TestFlowOffloadNftablesGeneration(t *testing.T) {
 	if strings.Contains(sw, "flags offload") {
 		t.Fatalf("software flow offload should not have flags offload:\n%s", sw)
 	}
+	if !isPPPoEOrTunnelWAN("pppoe-wan") || !isPPPoEOrTunnelWAN("l2tp-vpn") || isPPPoEOrTunnelWAN("eth1") {
+		t.Fatalf("isPPPoEOrTunnelWAN classification mismatch")
+	}
+}
+
+func TestNftablesPSNSTUNViaVPNAndDirectExcludes(t *testing.T) {
+	ad := DefaultAntiDPIConfig()
+	ad.Enabled = false
+	rules := generateNftablesRules("sirin0", "br-lan", "bypass", []string{"192.168.1.0/24"}, []string{"77.88.8.0/24"}, "", nil, nil, DefaultOpSecOptions(), ad)
+	wantRule := `ip daddr != @split_cidrs udp dport { 3478, 3479, 3480 } meta mark set 0x00000001 return`
+	if !strings.Contains(rules, wantRule) {
+		t.Fatalf("expected PSN STUN VPN rule %q in nftables:\n%s", wantRule, rules)
+	}
+	for _, dom := range []string{"dl.playstation.net", "ena.net.playstation.net", "update.playstation.net"} {
+		found := false
+		for _, ex := range PSNProxyDefaultExcludes {
+			if ex == dom {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected %q in PSNProxyDefaultExcludes: %v", dom, PSNProxyDefaultExcludes)
+		}
+	}
 }
 
 func TestNftablesInputProtectsWebUI8090(t *testing.T) {
