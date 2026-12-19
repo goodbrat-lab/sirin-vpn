@@ -66,6 +66,7 @@ var PSNProxyDefaultDomains = []string{
 var PSNProxyDefaultExcludes = []string{
 	"dl.playstation.net",
 	"ena.net.playstation.net",
+	"post.net.playstation.net",
 	"update.playstation.net",
 }
 
@@ -114,6 +115,7 @@ var ServiceProxyDefaultPresets = map[string]struct {
 		Excludes: []string{
 			"dl.playstation.net",
 			"ena.net.playstation.net",
+			"post.net.playstation.net",
 			"update.playstation.net",
 		},
 	},
