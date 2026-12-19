@@ -321,13 +321,28 @@ func main() {
 			oldH.Stop()
 		}
 
-		// 3. Поднимаем новую сессию поверх того же живого HotSwapTun
+		// 3. Поднимаем новую сессию поверх того же живого HotSwapTun.
+		// engine.Stop() освобождает глобальную сессию асинхронно (reap goroutine, обычно 5-50ms),
+		// поэтому при ошибке "сессия уже поднята" коротко ждём освобождения слота (до 2s).
 		usedStream.Store(false)
-		newFlow := hotTun.NewSessionFlow()
-		newH, newEv, serr := desktop.Start(ctx, makeDesktopCfg(newGw, newLadder), newFlow)
+		var newFlow *HotSwapSessionFlow
+		var newH *desktop.Handle
+		var newEv <-chan desktop.Event
+		var serr error
+		for attempt := 0; attempt < 20; attempt++ {
+			newFlow = hotTun.NewSessionFlow()
+			newH, newEv, serr = desktop.Start(ctx, makeDesktopCfg(newGw, newLadder), newFlow)
+			if serr == nil {
+				break
+			}
+			newFlow.Detach()
+			if !strings.Contains(serr.Error(), "уже поднята") || ctx.Err() != nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 		if serr != nil {
 			log.Printf("[hot-swap] Ошибка старта новой сессии (%v) — автоматический откат на прежний сервер %s!", serr, prevGw)
-			newFlow.Detach()
 			setCurrentLadderMeta(prevMeta)
 			clearEscalatedParams()
 			rbFlow := hotTun.NewSessionFlow()
