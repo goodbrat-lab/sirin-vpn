@@ -356,9 +356,10 @@ func loadEscalatedParams() *ParamsResponse {
 	return &resp
 }
 
-// fetchEscalatedParams запрашивает альтернативный более быстрый маршрут у sirinapi через физический WAN (SO_MARK=0x2).
+// fetchEscalatedParams запрашивает альтернативный более быстрый маршрут у sirinapi:
+// сначала через физический WAN (SO_MARK=0x2), а при сетевой ошибке (например, блокировка TCP 443 на WAN) —
+// автоматически пробует через активный VPN-туннель.
 func fetchEscalatedParams(ctx context.Context, apiBase, key string, excludeRelay int, excludeHost string) (*ParamsResponse, bool, error) {
-	client := newRemoteAssistHTTPClient(8 * time.Second)
 	cleanBase := strings.TrimRight(strings.TrimSpace(apiBase), "/")
 	if cleanBase == "" {
 		cleanBase = "https://crp.guseynovia.ru"
@@ -373,28 +374,46 @@ func fetchEscalatedParams(ctx context.Context, apiBase, key string, excludeRelay
 		q.Set("exclude_host", strings.TrimSpace(excludeHost))
 	}
 	u := cleanBase + "/v1/params?" + q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, false, err
+
+	doFetch := func(client *http.Client) (*ParamsResponse, bool, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, false, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, false, fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		if err != nil {
+			return nil, false, err
+		}
+		var parsed ParamsResponse
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return nil, false, err
+		}
+		avail := !strings.EqualFold(resp.Header.Get("X-Escalate-Available"), "false")
+		return &parsed, avail, nil
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, false, err
+
+	wanClient := newRemoteAssistHTTPClient(5 * time.Second)
+	parsed, avail, err := doFetch(wanClient)
+	if err == nil {
+		return parsed, avail, nil
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, false, fmt.Errorf("HTTP %d", resp.StatusCode)
+	// Fallback через активный VPN-туннель (если WAN :443 режется ТСПУ, а туннель по XHTTP :8443 / UDP жив)
+	if ctx.Err() == nil {
+		vpnClient := &http.Client{Timeout: 5 * time.Second}
+		if p2, a2, err2 := doFetch(vpnClient); err2 == nil {
+			log.Printf("[watchdog] /v1/params получен через VPN-туннель (WAN недоступен: %v)", err)
+			return p2, a2, nil
+		}
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	if err != nil {
-		return nil, false, err
-	}
-	var parsed ParamsResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, false, err
-	}
-	avail := !strings.EqualFold(resp.Header.Get("X-Escalate-Available"), "false")
-	return &parsed, avail, nil
+	return nil, false, err
 }
 
 // probeTCPHostViaWAN выполняет быструю проверку TCP-доступности нового сервера напрямую через WAN (SO_MARK=0x2).

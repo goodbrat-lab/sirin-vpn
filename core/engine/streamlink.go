@@ -35,7 +35,8 @@ type streamLink struct {
 	// wmu держит упаковку и запись одним неделимым куском: номер, который
 	// wrap присвоил кадру, и порядок его ухода в поток совпадают. Тот же
 	// смысл, что у obfsPacketConn.wmu на UDP.
-	wmu sync.Mutex
+	wmu  sync.Mutex
+	wbuf []byte
 
 	// Буферы чтения. Насос чтения один (net→tun), поэтому их
 	// переиспользование между вызовами Read безопасно.
@@ -65,7 +66,13 @@ type streamLink struct {
 const tcpFrameMax = 2048
 
 func newStreamLink(conn net.Conn, state *obfsState, logf func(string, ...interface{})) *streamLink {
-	sl := &streamLink{conn: conn, state: state, logf: logf, rbuf: make([]byte, tcpFrameMax)}
+	sl := &streamLink{
+		conn: conn,
+		state: state,
+		logf: logf,
+		rbuf: make([]byte, tcpFrameMax),
+		wbuf: make([]byte, 2+tcpFrameMax),
+	}
 	sl.rxState.Store(&obfsState{aead: state.aead})
 	return sl
 }
@@ -148,7 +155,7 @@ func (l *streamLink) Write(p []byte) (int, error) {
 		return 0, fmt.Errorf("кадр TCP: пакет %d байт больше потолка %d", len(wire), tcpFrameMax)
 	}
 
-	frame := make([]byte, 2+len(wire))
+	frame := l.wbuf[:2+len(wire)]
 	binary.BigEndian.PutUint16(frame[:2], uint16(len(wire)))
 	copy(frame[2:], wire)
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,9 +17,38 @@ const (
 	watchdogProbeInterval      = 3 * time.Minute
 	watchdogConfirmDelay       = 15 * time.Second
 	watchdogSwitchCooldown     = 3 * time.Minute
+	watchdogUDPRetryCooldown   = 10 * time.Minute
 	watchdogMinKbps            = 2000 // < 2 Мбит/с считается деградацией канала
 	watchdogMaxLossPct         = 30   // > 30% потерь считается деградацией канала
 )
+
+// isStreamFallbackTransport возвращает true, если активный транспорт — резервный TCP/XHTTP/VLESS,
+// а не основной быстрый UDP Noise NK.
+func isStreamFallbackTransport(winner string) bool {
+	tr := strings.ToUpper(classifyTransportFromWinner(winner))
+	return strings.Contains(tr, "VLESS") || strings.Contains(tr, "XHTTP") || strings.Contains(tr, "TCP")
+}
+
+// collectTCPProbePorts выбирает TCP-порты для pre-flight проверки нового хоста.
+// UDP-порты (например 56005) исключаются, чтобы не получать ложный "connection refused" при TCP dial.
+func collectTCPProbePorts(entries []ParamsEntry, host string) []int {
+	var ports []int
+	seen := make(map[int]struct{})
+	for _, e := range entries {
+		if strings.TrimSpace(e.Host) != strings.TrimSpace(host) || e.Port <= 0 {
+			continue
+		}
+		tr := strings.ToLower(strings.TrimSpace(e.Transport))
+		if tr == "udp" || tr == "noise" || tr == "dtls" || tr == "relay" {
+			continue
+		}
+		if _, ok := seen[e.Port]; !ok {
+			seen[e.Port] = struct{}{}
+			ports = append(ports, e.Port)
+		}
+	}
+	return ports
+}
 
 // isProbeDegraded определяет, является ли замер SpeedProbe признаком серьёзной деградации канала.
 func isProbeDegraded(st desktop.Status) (bool, string) {
@@ -44,12 +74,14 @@ type HealthWatchdog struct {
 	getAntiDPI    func() *AntiDPIServer
 	getSmartDNS   func() *SmartDNSServer
 	onSwitch      func(reason string, nextParams *ParamsResponse)
+	onRetryUDP    func(reason string)
 	fetchEscalate func(ctx context.Context, apiBase, key string, excludeRelay int, excludeHost string) (*ParamsResponse, bool, error)
 	probeTarget   func(ctx context.Context, host string, port int, timeout time.Duration) error
 
 	mu               sync.Mutex
 	badConsecutive   int
 	lastSwitchAt     time.Time
+	lastUDPRetryAt   time.Time
 	lastSwitchReason string
 	lastSwitchTime   string
 }
@@ -187,29 +219,67 @@ func (w *HealthWatchdog) EvaluateAndMaybeSwitch(ctx context.Context, st desktop.
 	escCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
+	tryUDPRetry := func(cause string) (bool, string) {
+		if w.onRetryUDP == nil || !isStreamFallbackTransport(st.Winner) {
+			return false, why
+		}
+		w.mu.Lock()
+		udpInCooldown := !w.lastUDPRetryAt.IsZero() && now.Sub(w.lastUDPRetryAt) < watchdogUDPRetryCooldown
+		if !udpInCooldown {
+			w.badConsecutive = 0
+			w.lastUDPRetryAt = now
+			w.lastSwitchAt = now
+			w.lastSwitchReason = fmt.Sprintf("UDP-upgrade (%s)", why)
+			w.lastSwitchTime = now.UTC().Format(time.RFC3339)
+		}
+		w.mu.Unlock()
+		if udpInCooldown {
+			return false, why
+		}
+		reason := fmt.Sprintf("возврат с резервного %s на UDP (%s; %s)", classifyTransportFromWinner(st.Winner), why, cause)
+		writeRuntimeState(w.BuildRuntimeSnapshot("switching"))
+		log.Printf("[watchdog] Make-Before-Break %s", reason)
+		w.onRetryUDP(reason)
+		return true, reason
+	}
+
 	resp, avail, err := w.fetchEscalate(escCtx, resolveRemoteAssistAPI(w.cfg), w.cfg.Password, meta.RelayID, meta.PrimaryHost)
 	if err != nil {
 		log.Printf("[watchdog] Не удалось запросить альтернативный сервер: %v (остаёмся на текущем)", err)
-		return false, why
+		return tryUDPRetry("API недоступен")
 	}
 	if !avail || resp == nil || len(resp.Entries) == 0 {
 		log.Printf("[watchdog] Альтернативных здоровых серверов сейчас нет — сохраняем текущее соединение без разрыва")
-		return false, why
+		return tryUDPRetry("альтернатив нет")
 	}
 
 	next := resp.Entries[0]
 	if next.Host == meta.PrimaryHost && next.Port == meta.PrimaryPort {
 		log.Printf("[watchdog] Сервер вернул тот же маршрут (%s:%d) — переключение не требуется", next.Host, next.Port)
-		return false, why
+		return tryUDPRetry("тот же маршрут")
 	}
 
 	if w.probeTarget != nil {
-		probeCtx, pCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-		perr := w.probeTarget(probeCtx, next.Host, next.Port, 2*time.Second)
-		pCancel()
-		if perr != nil {
-			log.Printf("[watchdog] Альтернативный сервер %s:%d не прошёл TCP pre-flight (%v) — отмена переключения", next.Host, next.Port, perr)
-			return false, why
+		tcpPorts := collectTCPProbePorts(resp.Entries, next.Host)
+		if len(tcpPorts) > 0 {
+			var lastErr error
+			reachable := false
+			for _, p := range tcpPorts {
+				probeCtx, pCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+				perr := w.probeTarget(probeCtx, next.Host, p, 2*time.Second)
+				pCancel()
+				if perr == nil {
+					reachable = true
+					break
+				}
+				lastErr = perr
+			}
+			if !reachable {
+				log.Printf("[watchdog] Альтернативный сервер %s (TCP порты %v) не прошёл pre-flight (%v) — отмена переключения", next.Host, tcpPorts, lastErr)
+				return tryUDPRetry("альтернатива не прошла pre-flight")
+			}
+		} else {
+			log.Printf("[watchdog] Альтернативный сервер %s:%d использует только UDP — пропускаем TCP pre-flight", next.Host, next.Port)
 		}
 	}
 

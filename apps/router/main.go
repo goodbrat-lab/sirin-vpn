@@ -277,26 +277,11 @@ func main() {
 	var startEventLoop func(curH *desktop.Handle, curEv <-chan desktop.Event, curHosts []string, superseded *atomic.Bool, pendingEscalated *ParamsResponse)
 
 	performHotSwap := func(reason string, nextParams *ParamsResponse) {
-		if nextParams == nil || len(nextParams.Entries) == 0 {
-			log.Printf("[hot-swap] Нет параметров нового сервера — отмена переключения")
-			return
-		}
 		if !swapping.CompareAndSwap(false, true) {
 			log.Printf("[hot-swap] Переключение уже выполняется — пропуск")
 			return
 		}
 		defer swapping.Store(false)
-
-		// 1. MAKE: собираем новую лестницу ДО остановки текущего туннеля
-		prevMeta := getCurrentLadderMeta()
-		wlCfg := cfg.GetWhitelistFallbackConfig()
-		newLadder, newGw, newHosts, err := buildFromParams(nextParams, cfg.Gateway, wlCfg)
-		if err != nil {
-			setCurrentLadderMeta(prevMeta)
-			log.Printf("[hot-swap] Ошибка сборки новой лестницы (%v) — остаёмся на текущем сервере без разрыва", err)
-			return
-		}
-		newLadder.SetLazyZapret(false)
 
 		sessMu.Lock()
 		oldH := activeHandle
@@ -306,6 +291,28 @@ func main() {
 		prevGw := activeGateway
 		prevHosts := activeServerHosts
 		sessMu.Unlock()
+
+		// 1. MAKE: собираем новую лестницу ДО остановки текущего туннеля.
+		// Если nextParams == nil — выполняем Make-Before-Break реконнект на текущую лестницу
+		// (например, возврат с резервного XHTTP/VLESS обратно на быстрый UDP 56005).
+		prevMeta := getCurrentLadderMeta()
+		newLadder := prevLadder
+		newGw := prevGw
+		newHosts := prevHosts
+		if nextParams != nil && len(nextParams.Entries) > 0 {
+			wlCfg := cfg.GetWhitelistFallbackConfig()
+			var err error
+			newLadder, newGw, newHosts, err = buildFromParams(nextParams, cfg.Gateway, wlCfg)
+			if err != nil {
+				setCurrentLadderMeta(prevMeta)
+				log.Printf("[hot-swap] Ошибка сборки новой лестницы (%v) — остаёмся на текущем сервере без разрыва", err)
+				return
+			}
+			newLadder.SetLazyZapret(false)
+		} else if newLadder == nil {
+			log.Printf("[hot-swap] Нет активной лестницы для реконнекта — отмена переключения")
+			return
+		}
 
 		// 2. HOT-SWAP: помечаем старую сессию как superseded ДО остановки, чтобы её event-loop
 		// завершился тихо без сноса DNS/маршрутов и без конкурирующего чтения oldEv.
@@ -396,6 +403,9 @@ func main() {
 		extMu.Lock()
 		defer extMu.Unlock()
 		return smartDNSServer
+	}
+	watchdog.onRetryUDP = func(reason string) {
+		go performHotSwap(reason, nil)
 	}
 
 	stopDnsExtensions := func() {

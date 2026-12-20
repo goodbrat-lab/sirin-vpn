@@ -168,16 +168,15 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 		return nil, fmt.Errorf("encode vless header: %w", err)
 	}
 
-	pr, pw := io.Pipe()
+	bp := newBufferedPipe(256 * 1024)
 
 	// Отдельный контекст жизни HTTP/2-стрима: отмена dial ctx (например raceCtx после победы в гонке)
 	// обрывает только начальный RoundTrip, но не убивает уже установленный XHTTP-туннель.
 	streamCtx, streamCancel := context.WithCancel(context.Background())
-	req, err := buildXHTTPRequest(streamCtx, cfg, pr)
+	req, err := buildXHTTPRequest(streamCtx, cfg, bp)
 	if err != nil {
 		streamCancel()
-		_ = pr.Close()
-		_ = pw.Close()
+		_ = bp.Close()
 		_ = cc.Close()
 		_ = conn.Close()
 		return nil, err
@@ -187,7 +186,7 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 	stopCancel := context.AfterFunc(ctx, streamCancel)
 	hdrDone := make(chan error, 1)
 	go func() {
-		_, werr := pw.Write(hdr)
+		_, werr := bp.Write(hdr)
 		hdrDone <- werr
 	}()
 
@@ -202,8 +201,7 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 	}
 	if err != nil {
 		streamCancel()
-		_ = pr.Close()
-		_ = pw.Close()
+		_ = bp.Close()
 		_ = cc.Close()
 		_ = conn.Close()
 		return nil, fmt.Errorf("xhttp roundtrip: %w", err)
@@ -212,8 +210,7 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 	if resp.StatusCode != http.StatusOK {
 		streamCancel()
 		_ = resp.Body.Close()
-		_ = pr.Close()
-		_ = pw.Close()
+		_ = bp.Close()
 		_ = cc.Close()
 		_ = conn.Close()
 		return nil, fmt.Errorf("xhttp unexpected status: %s", resp.Status)
@@ -222,13 +219,110 @@ func DialXHTTP(ctx context.Context, uuid [16]byte, target string, cfg *XHTTPConf
 	xc := &XHTTPConn{
 		uConn:        conn,
 		h2Conn:       cc,
-		pr:           pr,
-		pw:           pw,
+		pr:           bp,
+		pw:           bp,
 		respBody:     resp.Body,
 		hdrDone:      hdrDone,
 		streamCancel: streamCancel,
 	}
 	return xc, nil
+}
+
+// bufferedPipe — потокобезопасный буферизованный io.ReadWriteCloser вместо синхронного io.Pipe().
+// Позволяет XHTTPConn.Write не блокироваться на каждом 1280-байтном пакете и даёт http2.ClientConn
+// агрегировать пакеты в крупные 16 КБ HTTP/2 DATA-фреймы (устраняет мелкую фрагментацию и падение скорости).
+type bufferedPipe struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	buf    []byte
+	maxBuf int
+	rClosed bool
+	wClosed bool
+}
+
+func newBufferedPipe(maxBuf int) *bufferedPipe {
+	bp := &bufferedPipe{
+		buf:    make([]byte, 0, 32*1024),
+		maxBuf: maxBuf,
+	}
+	bp.cond = sync.NewCond(&bp.mu)
+	return bp
+}
+
+func (bp *bufferedPipe) Read(p []byte) (int, error) {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	for len(bp.buf) == 0 {
+		if bp.rClosed {
+			return 0, io.ErrClosedPipe
+		}
+		if bp.wClosed {
+			return 0, io.EOF
+		}
+		bp.cond.Wait()
+	}
+	n := copy(p, bp.buf)
+	if n == len(bp.buf) {
+		bp.buf = bp.buf[:0]
+	} else {
+		copy(bp.buf, bp.buf[n:])
+		bp.buf = bp.buf[:len(bp.buf)-n]
+	}
+	bp.cond.Broadcast()
+	return n, nil
+}
+
+func (bp *bufferedPipe) Write(p []byte) (int, error) {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	written := 0
+	for written < len(p) {
+		if bp.rClosed || bp.wClosed {
+			return written, io.ErrClosedPipe
+		}
+		for len(bp.buf) >= bp.maxBuf && !bp.rClosed && !bp.wClosed {
+			bp.cond.Wait()
+		}
+		if bp.rClosed || bp.wClosed {
+			return written, io.ErrClosedPipe
+		}
+		space := bp.maxBuf - len(bp.buf)
+		chunk := len(p) - written
+		if chunk > space {
+			chunk = space
+		}
+		bp.buf = append(bp.buf, p[written:written+chunk]...)
+		written += chunk
+		bp.cond.Signal()
+	}
+	return written, nil
+}
+
+func (bp *bufferedPipe) CloseRead() error {
+	bp.mu.Lock()
+	bp.rClosed = true
+	bp.buf = nil
+	bp.cond.Broadcast()
+	bp.mu.Unlock()
+	return nil
+}
+
+func (bp *bufferedPipe) CloseWrite() error {
+	bp.mu.Lock()
+	bp.wClosed = true
+	bp.cond.Broadcast()
+	bp.mu.Unlock()
+	return nil
+}
+
+func (bp *bufferedPipe) Close() error {
+	bp.mu.Lock()
+	bp.rClosed = true
+	bp.wClosed = true
+	bp.buf = nil
+	bp.cond.Broadcast()
+	bp.mu.Unlock()
+	return nil
 }
 
 type streamReadResult struct {
@@ -262,7 +356,8 @@ func (r *streamDeadlineReader) ensureStarted() (chan streamReadResult, chan stru
 	}
 	if !r.started {
 		r.started = true
-		r.ch = make(chan streamReadResult, 4)
+		// 32 × 16 КБ = 512 КБ буфер чтения под BDP на 80-150 мс RTT (устраняет искусственный backpressure HTTP/2)
+		r.ch = make(chan streamReadResult, 32)
 		r.done = make(chan struct{})
 		src, ch, done := r.src, r.ch, r.done
 		go func() {
@@ -396,8 +491,8 @@ func (r *streamDeadlineReader) Read(b []byte) (int, error) {
 type XHTTPConn struct {
 	uConn        net.Conn
 	h2Conn       *http2.ClientConn
-	pr           *io.PipeReader
-	pw           *io.PipeWriter
+	pr           io.ReadCloser
+	pw           io.WriteCloser
 	respBody     io.ReadCloser
 	hdrDone      <-chan error
 	hdrWaited    bool
@@ -478,7 +573,7 @@ func (c *XHTTPConn) Close() error {
 	if c.pr != nil {
 		_ = c.pr.Close()
 	}
-	if c.pw != nil {
+	if c.pw != nil && any(c.pw) != any(c.pr) {
 		_ = c.pw.Close()
 	}
 	if c.respBody != nil {

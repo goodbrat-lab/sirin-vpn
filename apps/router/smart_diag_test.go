@@ -338,3 +338,99 @@ func TestCurrentLadderMetaConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestWatchdogUDPPreFlightSkipAndMultiPort(t *testing.T) {
+	origMeta := getCurrentLadderMeta()
+	setCurrentLadderMeta(LadderMeta{
+		RelayID:     2,
+		RelayName:   "Франция",
+		PrimaryHost: "198.51.100.2",
+		PrimaryPort: 9443,
+	})
+	defer func() { setCurrentLadderMeta(origMeta) }()
+
+	var ready atomic.Bool
+	ready.Store(true)
+	var switched atomic.Int32
+	var probedPorts []int
+
+	cfg := &Config{Password: "11111111-2222-4333-8444-555555555555", APIURL: "https://crp.guseynovia.ru"}
+	w := NewHealthWatchdog(cfg, &ready, nil, func(reason string, nextParams *ParamsResponse) {
+		switched.Add(1)
+	})
+	w.fetchEscalate = func(ctx context.Context, apiBase, key string, excludeRelay int, excludeHost string) (*ParamsResponse, bool, error) {
+		return &ParamsResponse{
+			Entries: []ParamsEntry{
+				{ID: "main-udp", Transport: "udp", Host: "198.51.100.1", Port: 56005, RelayID: 1, RelayName: "Москва"},
+				{ID: "main-vless", Transport: "vless", Host: "198.51.100.1", Port: 443, RelayID: 1, RelayName: "Москва"},
+				{ID: "main-xhttp", Transport: "xhttp", Host: "198.51.100.1", Port: 8443, RelayID: 1, RelayName: "Москва"},
+			},
+		}, true, nil
+	}
+	w.probeTarget = func(ctx context.Context, host string, port int, timeout time.Duration) error {
+		probedPorts = append(probedPorts, port)
+		if port == 56005 {
+			t.Fatalf("TCP pre-flight must NOT be called on UDP port 56005")
+		}
+		if port == 443 {
+			return fmt.Errorf("blocked 443")
+		}
+		return nil // 8443 доступен
+	}
+
+	bad := desktop.Status{SpeedState: 2, SpeedKbps: 400, SpeedLossPct: 0, SpeedRttMs: 120}
+	now := time.Now()
+	w.EvaluateAndMaybeSwitch(context.Background(), bad, now)
+	if sw, _ := w.EvaluateAndMaybeSwitch(context.Background(), bad, now.Add(15*time.Second)); !sw {
+		t.Fatalf("expected switch when 443 is blocked but 8443 is reachable (probed=%v)", probedPorts)
+	}
+	if switched.Load() != 1 {
+		t.Fatalf("expected switched=1, got %d", switched.Load())
+	}
+}
+
+func TestWatchdogUDPRetryOnDegradedXHTTP(t *testing.T) {
+	origMeta := getCurrentLadderMeta()
+	setCurrentLadderMeta(LadderMeta{
+		RelayID:     0,
+		RelayName:   "Direct",
+		PrimaryHost: "198.51.100.1",
+		PrimaryPort: 56005,
+	})
+	defer func() { setCurrentLadderMeta(origMeta) }()
+
+	var ready atomic.Bool
+	ready.Store(true)
+	var udpRetries atomic.Int32
+
+	cfg := &Config{Password: "11111111-2222-4333-8444-555555555555", APIURL: "https://crp.guseynovia.ru"}
+	w := NewHealthWatchdog(cfg, &ready, nil, nil)
+	w.onRetryUDP = func(reason string) {
+		udpRetries.Add(1)
+	}
+	w.fetchEscalate = func(ctx context.Context, apiBase, key string, excludeRelay int, excludeHost string) (*ParamsResponse, bool, error) {
+		return nil, false, nil // альтернатив нет
+	}
+
+	badXHTTP := desktop.Status{
+		Winner:       "sirin-main-xhttp",
+		SpeedState:   2,
+		SpeedKbps:    500,
+		SpeedLossPct: 0,
+		SpeedRttMs:   95,
+	}
+	now := time.Now()
+	w.EvaluateAndMaybeSwitch(context.Background(), badXHTTP, now)
+	if sw, _ := w.EvaluateAndMaybeSwitch(context.Background(), badXHTTP, now.Add(15*time.Second)); !sw {
+		t.Fatalf("expected UDP upgrade retry when degraded on XHTTP with no alternatives")
+	}
+	if udpRetries.Load() != 1 {
+		t.Fatalf("expected udpRetries=1, got %d", udpRetries.Load())
+	}
+
+	// В пределах 10m cooldown повторный UDP-retry не должен срабатывать
+	w.EvaluateAndMaybeSwitch(context.Background(), badXHTTP, now.Add(4*time.Minute))
+	if sw, _ := w.EvaluateAndMaybeSwitch(context.Background(), badXHTTP, now.Add(5*time.Minute)); sw {
+		t.Fatalf("expected UDP retry cooldown to prevent immediate re-trigger")
+	}
+}
