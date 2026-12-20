@@ -405,6 +405,41 @@ func buildLocalCidrs(serverHosts []string) []string {
 	return mergeCIDRs(locals)
 }
 
+// parseTunIPv4Addrs извлекает список IPv4 CIDR-адресов из вывода `ip -4 -o addr show dev <tun>`.
+func parseTunIPv4Addrs(out string) []string {
+	var addrs []string
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		for i := 0; i < len(fields)-1; i++ {
+			if fields[i] == "inet" {
+				addrs = append(addrs, fields[i+1])
+				break
+			}
+		}
+	}
+	return addrs
+}
+
+// syncTunIPv4 гарантирует, что wantCIDR является ЕДИНСТВЕННЫМ (primary) IPv4-адресом на TUN-интерфейсе.
+// При hot-swap сервер может выдать новый IP в той же /24 подсети: простой `ip addr replace`
+// добавляет его как `secondary`, из-за чего masquerade и локальные сокеты продолжают слать пакеты
+// со старого (мёртвого) primary IP. Возвращает true, если адреса на интерфейсе были пересозданы.
+func syncTunIPv4(dev, wantCIDR string) bool {
+	out, err := exec.Command("ip", "-4", "-o", "addr", "show", "dev", dev).Output()
+	if err == nil {
+		cur := parseTunIPv4Addrs(string(out))
+		if len(cur) == 1 && cur[0] == wantCIDR {
+			return false
+		}
+		if len(cur) > 0 {
+			log.Printf("[route] Смена IP на %s: %v -> %s (удаляем устаревший primary IP)", dev, cur, wantCIDR)
+			runCmd("ip", "-4", "addr", "flush", "dev", dev)
+		}
+	}
+	runCmd("ip", "addr", "replace", wantCIDR, "dev", dev)
+	return true
+}
+
 // setupRouting настраивает виртуальный интерфейс TUN, маршруты в обход к серверу,
 // правила маркировки split tunneling через nftables и policy routing (таблицы 100 и 200).
 func setupRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serverHosts []string, wan wanInfo) error {
@@ -430,9 +465,9 @@ func setupRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serverHo
 	// 1. Идемпотентный сброс предыдущих правил
 	cleanupRouting(cfg, tun, serverHosts, wan)
 
-	// 2. Поднять TUN-интерфейс и задать IP
+	// 2. Поднять TUN-интерфейс и задать IP (удалив устаревший primary IP, если он остался)
 	runCmd("ip", "link", "set", tun.name, "up", "mtu", fmt.Sprintf("%d", mtu))
-	runCmd("ip", "addr", "replace", fmt.Sprintf("%s/%d", tunIP, prefix), "dev", tun.name)
+	syncTunIPv4(tun.name, fmt.Sprintf("%s/%d", tunIP, prefix))
 
 	// 3. Прямые host-маршруты к серверу через WAN (в таблице main)
 	for _, host := range serverHosts {
@@ -636,7 +671,7 @@ func reconcileRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serv
 	}
 
 	runCmd("ip", "link", "set", tun.name, "up", "mtu", fmt.Sprintf("%d", mtu))
-	runCmd("ip", "addr", "replace", fmt.Sprintf("%s/%d", tunIP, prefix), "dev", tun.name)
+	ipChanged := syncTunIPv4(tun.name, fmt.Sprintf("%s/%d", tunIP, prefix))
 
 	// Обновляем прямые /32 маршруты к серверам через актуальный WAN (ip route replace не рвёт сокеты)
 	for _, host := range serverHosts {
@@ -655,7 +690,7 @@ func reconcileRouting(cfg *Config, tun *tunDevice, info desktop.TunnelInfo, serv
 		}
 	}
 
-	if !h.table100OK {
+	if !h.table100OK || ipChanged {
 		runCmd("ip", "route", "replace", "default", "dev", tun.name, "table", "100")
 	}
 	if !h.table200OK || curWan != prevWan {
