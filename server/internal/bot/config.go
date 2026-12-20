@@ -27,7 +27,8 @@ type Config struct {
 	GeminiAPIKey  string        `toml:"gemini_api_key"` // Google Gemini API Key
 	APIURL        string        `toml:"api_url"`         // http://127.0.0.1:8080
 	APIAdminToken string        `toml:"api_admin_token"` // Bearer для /v1/admin/*
-	StoragePath   string        `toml:"storage_path"`   // /etc/sirin/bot_users.json
+	AssistKeyPath string        `toml:"assist_key_path"` // Приватный Ed25519 ключ для Remote Assist (/etc/sirin/assist_ed25519)
+	StoragePath   string        `toml:"storage_path"`    // /etc/sirin/bot_users.json
 	ClientsPath   string        `toml:"clients_path"`   // /etc/sirin/clients.json
 	RelaysPath    string        `toml:"relays_path"`    // /etc/sirin/relays.json
 	TicketsPath   string        `toml:"tickets_path"`   // /etc/sirin/tickets.json
@@ -50,6 +51,9 @@ func (c *Config) Validate() error {
 	}
 	if c.APIURL == "" {
 		c.APIURL = "http://127.0.0.1:8080"
+	}
+	if c.AssistKeyPath == "" {
+		c.AssistKeyPath = "/etc/sirin/assist_ed25519"
 	}
 	if c.StoragePath == "" {
 		c.StoragePath = "/etc/sirin/bot_users.json"

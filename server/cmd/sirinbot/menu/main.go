@@ -71,6 +71,9 @@ func (m *Manager) registerRoutes() {
 	tb.Handle("/status", m.bot.AdminOnly(m.handleStatusCommand))
 	tb.Handle("/report", m.bot.AdminOnly(m.handleReportCommand))
 	tb.Handle("/setrelay", m.bot.AdminOnly(m.handleSetRelayCommand))
+	tb.Handle("/routers", m.bot.AdminOnly(func(c tele.Context) error {
+		return m.ShowRoutersMenu(c, false)
+	}))
 
 	// Перехват текстовых сообщений для FSM и ReplyKeyboard
 	tb.Handle(tele.OnText, m.handleText)
@@ -139,6 +142,7 @@ func (m *Manager) ShowMainMenu(c tele.Context, edit bool) error {
 	btnNew := markup.Data("➕ Новый клиент", "menu", "new")
 
 	btnRelays := markup.Data("📡 Релеи", "menu", "relays")
+	btnRouters := markup.Data("🛰 Роутеры", "menu", "routers")
 	btnStats := markup.Data("📊 Статистика", "menu", "stats")
 
 	btnTicketsLabel := fmt.Sprintf("🆘 Тикеты (%d)", openTicketsCount)
@@ -151,9 +155,10 @@ func (m *Manager) ShowMainMenu(c tele.Context, edit bool) error {
 	markup.Inline(
 		markup.Row(btnDailyReport),
 		markup.Row(btnClients, btnNew),
-		markup.Row(btnRelays, btnStats),
-		markup.Row(btnTickets, btnSearch),
-		markup.Row(btnSettings, btnHelp),
+		markup.Row(btnRelays, btnRouters),
+		markup.Row(btnStats, btnSearch),
+		markup.Row(btnTickets, btnSettings),
+		markup.Row(btnHelp),
 	)
 
 	if edit {
@@ -286,6 +291,8 @@ func (m *Manager) handleCallback(c tele.Context) error {
 			return m.ShowClientsList(c, 1, "", true)
 		case "relays":
 			return m.ShowRelaysMenu(c, true)
+		case "routers":
+			return m.ShowRoutersMenu(c, true)
 		case "new":
 			return m.StartNewClientWizard(c, true)
 		case "stats":
@@ -296,6 +303,20 @@ func (m *Manager) handleCallback(c tele.Context) error {
 			return m.ShowSettings(c, true)
 		case "help":
 			return m.ShowHelp(c, true)
+		}
+
+	case "router":
+		switch action {
+		case "view":
+			if len(args) > 0 {
+				return m.ShowRouterCard(c, args[0], true)
+			}
+		case "upgrade":
+			if len(args) > 0 {
+				return m.HandleRouterUpgrade(c, args[0])
+			}
+		case "upgrade_all":
+			return m.HandleRouterUpgradeAll(c)
 		}
 
 	case "relay":
