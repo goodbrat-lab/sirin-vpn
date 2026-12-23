@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -77,8 +78,9 @@ type nftBatchItem struct {
 // SmartDNSServer — единый высокопроизводительный DNS-резолвер Sirin с in-memory кэшем,
 // фильтрацией AAAA/DoH/рекламы и асинхронным батчевым обновлением nftables (nft -f -).
 type SmartDNSServer struct {
-	cfg      SmartDNSConfig
-	conn     *net.UDPConn
+	cfg       SmartDNSConfig
+	ispWANDNS string // родной IPv4 DNS провайдера из resolv.conf.auto (для оптимальной геолокации Akamai/PSN CDN)
+	conn      *net.UDPConn
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
 	sem      chan struct{}
@@ -135,6 +137,37 @@ func matchDomainSet(qname string, set map[string]bool) bool {
 	}
 }
 
+// parseISPWANDNSFromResolv извлекает первый валидный внешний IPv4 nameserver из resolv.conf.auto.
+func parseISPWANDNSFromResolv(content string) string {
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "nameserver" {
+			ip := net.ParseIP(strings.TrimSpace(fields[1]))
+			if ip == nil {
+				continue
+			}
+			v4 := ip.To4()
+			if v4 == nil || v4.IsLoopback() || v4.IsUnspecified() {
+				continue
+			}
+			return v4.String()
+		}
+	}
+	return ""
+}
+
+func detectISPWANDNS(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return parseISPWANDNSFromResolv(string(data))
+}
+
 func NewSmartDNSServer(cfg SmartDNSConfig) *SmartDNSServer {
 	if cfg.Port <= 0 {
 		cfg.Port = DefaultSmartDNSPort
@@ -145,6 +178,7 @@ func NewSmartDNSServer(cfg SmartDNSConfig) *SmartDNSServer {
 	if strings.TrimSpace(cfg.DirectWANDNS) == "" {
 		cfg.DirectWANDNS = "77.88.8.8"
 	}
+	ispDNS := detectISPWANDNS("/tmp/resolv.conf.d/resolv.conf.auto")
 
 	blockList := append([]string(nil), cfg.BlockDomains...)
 	if cfg.BlockDoH {
@@ -153,6 +187,7 @@ func NewSmartDNSServer(cfg SmartDNSConfig) *SmartDNSServer {
 
 	s := &SmartDNSServer{
 		cfg:         cfg,
+		ispWANDNS:   ispDNS,
 		sem:         make(chan struct{}, smartDNSMaxConcurrency),
 		blockSet:    normalizeDomainSet(blockList),
 		psnSet:      normalizeDomainSet(cfg.PSNProxyDomains),
@@ -272,8 +307,8 @@ func (s *SmartDNSServer) Start(ctx context.Context) error {
 	go s.serveLoop(runCtx)
 	go s.nftBatchLoop(runCtx)
 
-	log.Printf("[smartdns] Запущен единый DNS-движок 127.0.0.1:%d (block=%d, psn=%d, direct=%d, force_vpn=%d, antidpi=%d, split=%d)",
-		s.cfg.Port, len(s.blockSet), len(s.psnSet), len(s.directSet), len(s.forceVPNSet), len(s.antiDPISet), len(s.splitSet))
+	log.Printf("[smartdns] Запущен единый DNS-движок 127.0.0.1:%d (block=%d, psn=%d, direct=%d, force_vpn=%d, antidpi=%d, split=%d, isp_dns=%q)",
+		s.cfg.Port, len(s.blockSet), len(s.psnSet), len(s.directSet), len(s.forceVPNSet), len(s.antiDPISet), len(s.splitSet), s.ispWANDNS)
 	return nil
 }
 
@@ -371,7 +406,11 @@ func (s *SmartDNSServer) handleQuery(ctx context.Context, req []byte, clientAddr
 		timeoutStr = "30m"
 		GlobalLiveFeed.Record("", qname, "psn_proxy", "Региональный прокси")
 	case dnsRouteDirectWAN:
-		upstream = s.cfg.DirectWANDNS + ":53"
+		if s.ispWANDNS != "" {
+			upstream = s.ispWANDNS + ":53"
+		} else {
+			upstream = s.cfg.DirectWANDNS + ":53"
+		}
 		useWAN = true
 		targetSet = "direct_wan_cidrs"
 		timeoutStr = "12h"
@@ -390,7 +429,11 @@ func (s *SmartDNSServer) handleQuery(ctx context.Context, req []byte, clientAddr
 		targetSet = "split_domain_cidrs"
 		timeoutStr = "30m"
 		if strings.ToLower(s.cfg.SplitMode) == "bypass" {
-			upstream = s.cfg.DirectWANDNS + ":53"
+			if s.ispWANDNS != "" {
+				upstream = s.ispWANDNS + ":53"
+			} else {
+				upstream = s.cfg.DirectWANDNS + ":53"
+			}
 			useWAN = true
 			GlobalLiveFeed.Record("", qname, "direct", "Split bypass")
 		} else {

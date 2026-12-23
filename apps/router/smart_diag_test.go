@@ -434,3 +434,13 @@ func TestWatchdogUDPRetryOnDegradedXHTTP(t *testing.T) {
 		t.Fatalf("expected UDP retry cooldown to prevent immediate re-trigger")
 	}
 }
+
+func TestParseISPWANDNSFromResolv(t *testing.T) {
+	sample := "# Interface wan\nnameserver 127.0.0.1\nnameserver ::1\nnameserver 46.61.250.143\nnameserver 46.61.250.142\n"
+	if got := parseISPWANDNSFromResolv(sample); got != "46.61.250.143" {
+		t.Fatalf("expected 46.61.250.143, got %q", got)
+	}
+	if got := parseISPWANDNSFromResolv("nameserver 127.0.0.1\nnameserver 2a00:56c0::1\n"); got != "" {
+		t.Fatalf("expected empty for loopback/ipv6 only, got %q", got)
+	}
+}
